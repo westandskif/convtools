@@ -25,13 +25,32 @@ lazy iterator or a concrete collection.
 
 Uses `c.iter` to express a per‑row transform and `.as_type(list)` to collect.
 
-### 2) Group & aggregate
+### 2) Group and aggregate { #build-the-report-your-caller-selects }
 
---8<-- "docs/examples-md/welcome_3.md"
+Start with one dashboard report: paid sales per merchant. Then let the caller
+choose the grouping columns and metrics. Both versions use the same
+`paid_total` expression and consume the orders once per report. A group with
+no timestamp (`ts`) has no latest order.
 
-Reducers support `where` filters and sensible defaults.
-`c.group_by(...).aggregate(...)` returns a list you can sort, filter, or map
-further.
+--8<-- "docs/examples-md/welcome_report.md"
+
+/// details | See the generated loop for the paid-total report
+
+```python
+for row_ in data_:
+    agg_data_ = signature_to_agg_data_[row_["merchant"]]
+    if row_["status"] == "paid":
+        if agg_data_.v0 is _none:
+            agg_data_.v0 = row_["cents"] or 0
+        else:
+            agg_data_.v0 = agg_data_.v0 + (row_["cents"] or 0)
+```
+
+The loop reads only the merchant, status, and cents.
+///
+
+Metric selection happens once, before any orders arrive. See the [report benchmark](./benefits.md#configurable-report)
+for the cost of building the function and reusing it.
 
 ### 3) Join two sequences
 

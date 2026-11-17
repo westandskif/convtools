@@ -46,44 +46,40 @@ Requires Python 3.6+ (CI tests CPython 3.8–3.15, including free-threaded 3.15t
 * 🤖 LLM-friendly docs: [llms.txt](https://convtools.readthedocs.io/en/latest/llms.txt) — a concise, machine-readable overview of convtools for AI assistants and code generators
 
 
-## Group by example
+## Build a report from the caller's selection
+
+A dashboard lets merchants choose grouping columns and metrics. Define the
+metrics once, then compile a function for each report shape you need:
 
 ```python
 from convtools import conversion as c
 
-input_data = [
-    {"a": 5, "b": "foo"},
-    {"a": 10, "b": "foo"},
-    {"a": 10, "b": "bar"},
-    {"a": 10, "b": "bar"},
-    {"a": 20, "b": "bar"},
-]
-
-conv = (
-    c.group_by(c.item("b"))
-    .aggregate(
-        {
-            "b": c.item("b"),
-            "a_first": c.ReduceFuncs.First(c.item("a")),
-            "a_max": c.ReduceFuncs.Max(c.item("a")),
-        }
-    )
-    .pipe(
-        c.aggregate({
-            "b_values": c.ReduceFuncs.Array(c.item("b")),
-            "mode_a_first": c.ReduceFuncs.Mode(c.item("a_first")),
-            "median_a_max": c.ReduceFuncs.Median(c.item("a_max")),
-        })
-    )
-    .gen_converter()
-)
-
-assert conv(input_data) == {
-    'b_values': ['foo', 'bar'],
-    'mode_a_first': 5,
-    'median_a_max': 15.0
+metrics = {
+    "paid_total": c.ReduceFuncs.Sum(
+        c.item("cents"), where=c.item("status") == "paid"
+    ),
+    "refund_count": c.ReduceFuncs.Count(where=c.item("status") == "refunded"),
 }
+
+
+def build_report(dimensions, metric_names):
+    keys = {name: c.item(name) for name in dimensions}
+    fields = {name: metrics[name] for name in metric_names}
+    return c.group_by(*keys.values()).aggregate({**keys, **fields}).gen_converter()
+
+
+sales = build_report(["merchant"], ["paid_total"])
+refunds = build_report(["merchant", "currency"], ["refund_count"])
+
+orders = [dict(merchant="A", currency="USD", status="paid", cents=250)]
+assert sales(iter(orders)) == [{"merchant": "A", "paid_total": 250}]
+assert refunds(iter(orders)) == [
+    {"merchant": "A", "currency": "USD", "refund_count": 0}
+]
 ```
+
+Each function runs only its selected metrics. See the [full report example and
+generated loop](https://convtools.readthedocs.io/en/latest/#build-the-report-your-caller-selects).
 
 ##### Built-in reducers like `c.ReduceFuncs.First`
 

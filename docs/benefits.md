@@ -72,3 +72,40 @@ for full definitions):
 * `DateParse*` / `DatetimeParse*` / `DateFormat*` / `DatetimeFormat*`:
   `c.date_parse`, `c.datetime_parse`, and `c.format_dt` on common date/datetime
   formats vs. `datetime.strptime` and `datetime.strftime`.
+
+## Configurable report
+
+The [order report](./README.md#build-the-report-your-caller-selects) has two
+selections. **Sales** sums paid cents per merchant in one currency.
+**Activity** counts refunds and finds the latest dated order per merchant and
+currency. Each has a dedicated handwritten loop. The configurable Python
+baseline selects its key getter and metric functions once and calls the
+selected updates for each row.
+
+Building and compiling the sales and activity functions took **0.282 and
+0.498 ms** on CPython 3.10.19, and **0.348 and 0.579 ms** on CPython 3.14.0.
+The table shows execution time per batch in milliseconds on the same arm64
+machine, with all three functions ready to run.
+
+| CPython | Report | Orders | Compiled | Handwritten | Configurable Python |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 3.10.19 | Sales | 100 | 0.0080 | 0.0066 | 0.0156 |
+| 3.10.19 | Sales | 10,000 | 0.6058 | 0.5345 | 1.1246 |
+| 3.10.19 | Activity | 100 | 0.0179 | 0.0182 | 0.0314 |
+| 3.10.19 | Activity | 10,000 | 0.9247 | 1.5720 | 2.0380 |
+| 3.14.0 | Sales | 100 | 0.0085 | 0.0074 | 0.0157 |
+| 3.14.0 | Sales | 10,000 | 0.5769 | 0.6142 | 0.9965 |
+| 3.14.0 | Activity | 100 | 0.0193 | 0.0191 | 0.0321 |
+| 3.14.0 | Activity | 10,000 | 0.9659 | 1.4909 | 1.9450 |
+
+Against configurable Python, both reports recovered their extra setup cost in
+**one batch of 10,000 orders** on both interpreters. At 100 orders per batch,
+the estimates ranged from 37 to 49 batches. Against handwritten Python, the
+compiled activity report was faster at 10,000 orders on both versions. For
+sales at that size, handwritten Python led on 3.10 and convtools led on 3.14.
+
+Run `python -m benchmarks.configurable_report` from the checkout to measure
+your interpreter. Each implementation gets a fresh iterator over the same
+in-memory orders for 20 merchants. The benchmark checks all outputs for
+equality and reports the median of five runs after calibrating the iteration
+count. Input construction and file I/O are outside the timings.
