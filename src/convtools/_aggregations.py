@@ -90,6 +90,7 @@ class _ReplaceKeys(ast.NodeTransformer):
         self.shadowed: FrozenSet[str] = frozenset()
         self.free_names = set()
         self.changed = False
+        self.has_deferred_expression = False
 
     def visit(self, node):
         if isinstance(node, ast.expr):
@@ -113,6 +114,8 @@ class _ReplaceKeys(ast.NodeTransformer):
                 )
             if isinstance(node, _STRING_TEMPLATES):
                 return self._visit_string_template(node)
+            if isinstance(node, (ast.Lambda, ast.GeneratorExp)):
+                self.has_deferred_expression = True
             if isinstance(node, ast.Lambda):
                 return self._visit_lambda(node)
             if isinstance(
@@ -450,6 +453,7 @@ class GroupBy:
             not self.by
             and isinstance(reducer, BaseReducer)
             and isinstance(reducer.initial, _None)
+            and not (reducer.contents & BaseConversion.ContentTypes.NEW_LABEL)
         ):
             conv = reducer.get_single_agg_reduction()
             if conv is not None:
@@ -640,6 +644,14 @@ class Grouper(BaseConversion):
                         ast_unparse(result_tree)
                         if isinstance(result_tree, _DISPLAY_ATOMS)
                         else _fmt_expr(result_tree)
+                    )
+                if self.by and replacer.has_deferred_expression:
+                    # Give closures their own bindings for this group's loop
+                    # variables, even if consumed after the loop finishes.
+                    group_args = f"{var_signature}, {var_agg_data}"
+                    code_agg_result = (
+                        f"(lambda {group_args}: ({code_agg_result}))"
+                        f"({group_args})"
                     )
 
                 with NamespaceCtx(

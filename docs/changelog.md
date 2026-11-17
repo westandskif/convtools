@@ -1,3 +1,13 @@
+## Unreleased
+
+**Bugfix**
+
+- generators and lambdas returned by `group_by` now retain their group's
+  key and reducer values when evaluated after iteration advances
+- `c.aggregate` with a single `Array` or `DictLast` reducer now raises
+  `ConversionException` at compile time when one argument reads a label
+  written by another argument of that reducer
+
 ## 1.18.1 (2026-11-10)
 
 **Changed**

@@ -91,6 +91,20 @@ def test_label_names_with_quotes_and_escapes(name):
     )
 
 
+@pytest.mark.parametrize(
+    "reducer",
+    [
+        c.ReduceFuncs.Array(c.label("x"), where=c.this.add_label("x") > 0),
+        c.ReduceFuncs.DictLast(c.this.add_label("x"), c.label("x")),
+    ],
+)
+def test_single_reducer_label_scope(reducer):
+    with pytest.raises(
+        c.ConversionException, match="within that same argument"
+    ):
+        c.aggregate(reducer).gen_converter()
+
+
 def test_reducer_label_scope():
     R = c.ReduceFuncs
     scope_msg = "can only be read within that same argument"

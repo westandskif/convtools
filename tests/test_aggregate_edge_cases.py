@@ -1694,6 +1694,31 @@ def test_group_by_key_substitution_ast_shapes():
         ).execute(data) == [{"b": "1", "n": 2}, {"b": "2", "n": 1}]
 
 
+def test_deferred_group_results_keep_their_group():
+    key = c.item("k")
+    total = c.ReduceFuncs.Sum(c.item("v"))
+    rows = [{"k": "a", "v": 1}, {"k": "b", "v": 4}, {"k": "a", "v": 2}]
+
+    generators = (
+        c.group_by(key)
+        .aggregate(
+            c.inline_expr("(({k}, {v}) for _ in range(1))").pass_args(
+                k=key, v=total
+            )
+        )
+        .execute(rows)
+    )
+    assert [list(gen) for gen in generators] == [[("a", 3)], [("b", 4)]]
+
+    callbacks = list(
+        c.group_by(key)
+        .aggregate(c.inline_expr("(lambda: {v})").pass_args(v=total))
+        .to_iter()
+        .execute(rows)
+    )
+    assert [callback() for callback in callbacks] == [3, 4]
+
+
 def test_group_by_key_substitution_respects_binder_scopes():
     # a binder that rebinds the row / a name a key reads hides that key
     assert c.group_by(c.this).aggregate(
