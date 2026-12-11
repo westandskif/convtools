@@ -2322,3 +2322,186 @@ def test_unknown_columns_raise_missing_columns():
     with pytest.raises(ValueError) as exc:
         left.join(right, on=["b"], how="inner")
     assert exc.value.args == ("missing columns", {"b"})
+
+
+def test_table_cumulative_update_and_reset():
+    def cum(col="a"):
+        return c.col(col).cumulative(c.this, c.this + c.PREV)
+
+    assert list(
+        Table.from_rows([{"a": 1}, {"a": 2}, {"a": 3}])
+        .update(total=cum())
+        .into_iter_rows(dict)
+    ) == [
+        {"a": 1, "total": 1},
+        {"a": 2, "total": 3},
+        {"a": 3, "total": 6},
+    ]
+
+    assert list(
+        Table.from_rows([("a",), (1,), (2,), (3,)], header=True)
+        .update(total=cum())
+        .into_iter_rows(tuple, include_header=True)
+    ) == [
+        ("a", "total"),
+        (1, 1),
+        (2, 3),
+        (3, 6),
+    ]
+
+    assert list(
+        Table.from_rows([(1,), (2,), (3,)], header=False)
+        .update(total=cum("COLUMN_0"))
+        .into_iter_rows(tuple)
+    ) == [(1, 1), (2, 3), (3, 6)]
+
+    assert list(
+        Table.from_rows([[1], [2], [3]], header=["a"])
+        .update(total=cum())
+        .into_iter_rows(dict)
+    ) == [
+        {"a": 1, "total": 1},
+        {"a": 2, "total": 3},
+        {"a": 3, "total": 6},
+    ]
+
+    assert list(
+        Table.from_rows(
+            [
+                {"a": 1, "r": False},
+                {"a": 2, "r": False},
+                {"a": 10, "r": True},
+                {"a": 5, "r": False},
+            ]
+        )
+        .update(
+            total=c.if_(
+                c.col("r"),
+                c.col("a").cumulative_reset("run"),
+                c.col("a"),
+            ).cumulative(c.this, c.this + c.PREV, label_name="run")
+        )
+        .into_iter_rows(dict)
+    ) == [
+        {"a": 1, "r": False, "total": 1},
+        {"a": 2, "r": False, "total": 3},
+        {"a": 10, "r": True, "total": 10},
+        {"a": 5, "r": False, "total": 15},
+    ]
+
+
+def test_table_cumulative_filter_and_chained_updates():
+    assert list(
+        Table.from_rows([{"a": 2}, {"a": 2}, {"a": 1}])
+        .filter(c.col("a").cumulative(c.this, c.this + c.PREV) <= 3)
+        .into_iter_rows(dict)
+    ) == [{"a": 2}]
+
+    assert list(
+        Table.from_rows([{"a": 1}, {"a": 2}, {"a": 3}])
+        .update(total=c.col("a").cumulative(c.this, c.this + c.PREV))
+        .update(doubled=c.col("total") * 2)
+        .into_iter_rows(dict)
+    ) == [
+        {"a": 1, "total": 1, "doubled": 2},
+        {"a": 2, "total": 3, "doubled": 6},
+        {"a": 3, "total": 6, "doubled": 12},
+    ]
+
+
+def test_table_cumulative_from_csv_and_outputs(monkeypatch, tmp_path):
+    import json
+
+    csv_path = tmp_path / "nums.csv"
+    csv_path.write_text("a\n1\n2\n3\n", encoding="utf-8")
+
+    closed = _patch_open_tracking(monkeypatch)
+    it = (
+        Table.from_csv(str(csv_path), header=True)
+        .update(
+            total=c.col("a").as_type(int).cumulative(c.this, c.this + c.PREV)
+        )
+        .into_iter_rows(dict)
+    )
+    assert not closed
+    assert list(it) == [
+        {"a": "1", "total": 1},
+        {"a": "2", "total": 3},
+        {"a": "3", "total": 6},
+    ]
+    assert closed
+
+    csv_out = io.StringIO()
+    Table.from_rows([{"a": 1}, {"a": 2}, {"a": 3}]).update(
+        total=c.col("a").cumulative(c.this, c.this + c.PREV)
+    ).into_csv(csv_out)
+    assert csv_out.getvalue().splitlines() == ["a,total", "1,1", "2,3", "3,6"]
+
+    jsonl_out = io.StringIO()
+    Table.from_rows([{"a": 1}, {"a": 2}, {"a": 3}]).update(
+        total=c.col("a").cumulative(c.this, c.this + c.PREV)
+    ).into_jsonl(jsonl_out)
+    assert [
+        json.loads(line) for line in jsonl_out.getvalue().splitlines()
+    ] == [
+        {"a": 1, "total": 1},
+        {"a": 2, "total": 3},
+        {"a": 3, "total": 6},
+    ]
+
+
+def test_table_cumulative_across_chain():
+    t1 = Table.from_rows([{"a": 1}, {"a": 2}])
+    t2 = Table.from_rows([{"a": 3}, {"a": 4}])
+    assert list(
+        t1.chain(t2)
+        .update(total=c.col("a").cumulative(c.this, c.this + c.PREV))
+        .into_iter_rows(dict)
+    ) == [
+        {"a": 1, "total": 1},
+        {"a": 2, "total": 3},
+        {"a": 3, "total": 6},
+        {"a": 4, "total": 10},
+    ]
+
+    t3 = Table.from_rows([{"a": 1, "b": "x"}, {"a": 2, "b": "y"}])
+    t4 = Table.from_rows([{"a": 3, "c": "z"}, {"a": 4, "c": "w"}])
+    assert list(
+        t3.chain(t4)
+        .update(total=c.col("a").cumulative(c.this, c.this + c.PREV))
+        .into_iter_rows(dict)
+    ) == [
+        {"a": 1, "b": "x", "c": None, "total": 1},
+        {"a": 2, "b": "y", "c": None, "total": 3},
+        {"a": 3, "b": None, "c": "z", "total": 6},
+        {"a": 4, "b": None, "c": "w", "total": 10},
+    ]
+
+
+def test_table_cumulative_empty_and_passthrough():
+    import itertools
+
+    assert (
+        list(
+            Table.from_rows([], header=["a"])
+            .update(total=c.col("a").cumulative(c.this, c.this + c.PREV))
+            .into_iter_rows(dict)
+        )
+        == []
+    )
+    assert list(
+        Table.from_rows([], header=["a"])
+        .update(total=c.col("a").cumulative(c.this, c.this + c.PREV))
+        .into_iter_rows(tuple, include_header=True)
+    ) == [("a", "total")]
+
+    chunks = Table.from_rows(
+        [{"a": 1}, {"a": 2}, {"a": 3}]
+    ).into_list_of_iterables(dict)
+    assert len(chunks) == 2
+    assert not any(isinstance(chunk, itertools.chain) for chunk in chunks)
+    assert list(itertools.chain.from_iterable(chunks)) == [
+        {"a": 1},
+        {"a": 2},
+        {"a": 3},
+    ]

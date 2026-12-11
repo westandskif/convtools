@@ -1468,9 +1468,11 @@ class Table:
 
         if conversion:
             converter = conversion.gen_converter()
-            rows_objects = [
-                converter(chunk) for chunk in self.move_rows_objects()
-            ]
+            rows_objects = self.move_rows_objects()
+            if len(rows_objects) > 1:
+                rows_objects = [converter(chain.from_iterable(rows_objects))]
+            elif rows_objects:
+                rows_objects = [converter(rows_objects[0])]
         else:
             rows_objects = self.move_rows_objects()
 
