@@ -18,7 +18,7 @@ converter = c(
         "a <= b": c.item(0) <= c.item(1),
         "a < b": c.item(0) < c.item(1),
         "a > b": c.item(0) > c.item(1),
-        # `|`, `&`, `~` compile to Python's logical `or`, `and`, `not` (not bitwise)
+        # `|`, `&`, `~` compile to Python's logical `or`, `and`, `not`.
         "or": c.or_(c.item(0), c.item(1)),
         "or_pipe": c.item(0) | c.item(1),
         "and": c.and_(c.item(0), c.item(1)),
@@ -32,14 +32,14 @@ converter = c(
     }
 ).gen_converter()
 
-assert converter((6, 2, [2, 6])) == {
+assert converter((6, 3, [3, 6])) == {
     "-a": -6,
-    "a + b": 8,
-    "a - b": 4,
-    "a * b": 12,
-    "a ** b": 36,
-    "a / b": 3.0,
-    "a // b": 3,
+    "a + b": 9,
+    "a - b": 3,
+    "a * b": 18,
+    "a ** b": 216,
+    "a / b": 2.0,
+    "a // b": 2,
     "a % b": 0,
     "a == b": False,
     "a != b": True,
@@ -49,11 +49,11 @@ assert converter((6, 2, [2, 6])) == {
     "a < b": False,
     "a > b": True,
     "or": 6,
-    "or_pipe": 6,  # `6 or 2` -> 6 (logical `or`, not `6 | 2`)
-    "and": 2,
-    "and_amp": 2,  # `6 and 2` -> 2 (logical `and`, not `6 & 2`)
+    "or_pipe": 6,  # `6 or 3` -> 6 (bitwise `6 | 3` -> 7)
+    "and": 3,
+    "and_amp": 3,  # `6 and 3` -> 3 (bitwise `6 & 3` -> 2)
     "not": False,
-    "not_tilde": False,  # `not 6` -> False (logical `not`, not `~6`)
+    "not_tilde": False,  # `not 6` -> False (bitwise `~6` -> -7)
     "a is None": False,
     "a is not None": True,
     "a in b": True,
