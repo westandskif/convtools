@@ -110,9 +110,6 @@ class _JoinConditions:
         if isinstance(condition, Namespace):
             condition = condition.conversion
 
-        if isinstance(condition, NaiveConversion) and condition.value is True:
-            return join_conditions
-
         if isinstance(condition, Eq):
             join_conditions.consume_eq(condition)
         elif isinstance(condition, And):
@@ -163,6 +160,8 @@ class _JoinConditions:
                 self.pre_filter.append(eq_conversion)
 
     def consume_other(self, other: BaseConversion):
+        if isinstance(other, NaiveConversion) and other.value is True:
+            return
         deps = self._get_join_deps(other)
         deps_length = len(deps)
         if deps_length > 1:
@@ -178,6 +177,11 @@ class _JoinConditions:
     def consume_and(self, and_conversion: And):
         if not isinstance(and_conversion, And):
             raise AssertionError
+
+        if not and_conversion.args:
+            if not and_conversion.default:
+                self.pre_filter.append(and_conversion)
+            return
 
         for arg in and_conversion.args:
             if isinstance(arg, Eq):

@@ -1,7 +1,7 @@
 import pytest
 
 from convtools import conversion as c
-from convtools._base import Eq
+from convtools._base import Eq, NaiveConversion
 from convtools._conversion import _JoinConditions
 
 from .utils import get_code_str
@@ -1186,3 +1186,153 @@ def test_join_condition_with_aggregate_adds_none_arg_once():
         .execute(([{"xs": [1, 2]}], [3]))
     )
     assert result == [({"xs": [1, 2]}, 3)]
+
+
+def test_join_conditions_empty_and_classification():
+    for falsy_default in (False, 0, "", []):
+        cond = c.and_(default=falsy_default)
+        jc = _JoinConditions.from_condition(cond)
+        assert len(jc.pre_filter) == 1
+        assert jc.pre_filter[0] is cond
+
+        nested = c.and_(c.and_(default=falsy_default))
+        jc_nested = _JoinConditions.from_condition(nested)
+        assert len(jc_nested.pre_filter) == 1
+        assert jc_nested.pre_filter[0] is nested.args[0]
+
+        mixed = c.and_(c.LEFT == c.RIGHT, c.and_(default=falsy_default))
+        jc_mixed = _JoinConditions.from_condition(mixed)
+        assert len(jc_mixed.pre_filter) == 1
+        assert jc_mixed.pre_filter[0] is mixed.args[1]
+        assert len(jc_mixed.left_row_hashers) == 1
+
+        chained_op = (c.LEFT == c.RIGHT) & c.and_(default=falsy_default)
+        jc_chained_op = _JoinConditions.from_condition(chained_op)
+        assert len(jc_chained_op.pre_filter) == 1
+        assert isinstance(jc_chained_op.pre_filter[0], NaiveConversion)
+        assert jc_chained_op.pre_filter[0].value is False
+        assert len(jc_chained_op.left_row_hashers) == 1
+
+        chained_method = (c.LEFT == c.RIGHT).and_(
+            c.and_(default=falsy_default)
+        )
+        jc_chained_method = _JoinConditions.from_condition(chained_method)
+        assert len(jc_chained_method.pre_filter) == 1
+        assert isinstance(jc_chained_method.pre_filter[0], NaiveConversion)
+        assert jc_chained_method.pre_filter[0].value is False
+        assert len(jc_chained_method.left_row_hashers) == 1
+
+    for truthy_default in (True, 1, "x"):
+        for cond in (
+            c.and_(default=truthy_default),
+            c.and_(c.and_(default=truthy_default)),
+            c.and_(default=truthy_default) & c.and_(default=truthy_default),
+        ):
+            jc = _JoinConditions.from_condition(cond)
+            assert jc.pre_filter == []
+
+        for cond in (
+            c.and_(c.LEFT == c.RIGHT, c.and_(default=truthy_default)),
+            (c.LEFT == c.RIGHT) & c.and_(default=truthy_default),
+            c.and_(default=truthy_default).and_(c.LEFT == c.RIGHT),
+        ):
+            jc = _JoinConditions.from_condition(cond)
+            assert jc.pre_filter == []
+            assert len(jc.left_row_hashers) == 1
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full", "outer"])
+@pytest.mark.parametrize(
+    "condition",
+    [
+        c.and_(default=False),
+        c.and_(default=0),
+        c.and_(default=""),
+        c.and_(default=[]),
+        c.and_(c.and_(default=False)),
+        c.and_(c.and_(default=True), c.and_(default=False)),
+        c.and_(c.LEFT == c.RIGHT, c.and_(default=False)),
+        (c.LEFT == c.RIGHT) & c.and_(default=False),
+        (c.LEFT == c.RIGHT).and_(c.and_(default=[])),
+        c.and_(c.LEFT > 0, c.RIGHT < 10, c.and_(default=False)),
+    ],
+)
+def test_join_empty_and_falsy_default(how, condition):
+    expected_by_how = {
+        "inner": [],
+        "left": [(1, None), (2, None)],
+        "right": [(None, 2), (None, 3)],
+        "full": [(1, None), (2, None), (None, 2), (None, 3)],
+        "outer": [(1, None), (2, None), (None, 2), (None, 3)],
+    }
+    result = (
+        c.join(c.item(0), c.item(1), condition, how=how)
+        .as_type(list)
+        .execute(([1, 2], [2, 3]))
+    )
+    assert result == expected_by_how[how]
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full", "outer"])
+@pytest.mark.parametrize(
+    "condition",
+    [
+        c.and_(c.input_arg("flag"), c.and_(default=False)),
+        c.and_(c.and_(default=False), c.input_arg("flag")),
+        c.and_(c.LEFT == c.RIGHT, c.input_arg("flag"), c.and_(default=False)),
+    ],
+)
+def test_join_empty_and_falsy_default_with_dynamic_pre_filter(how, condition):
+    expected_by_how = {
+        "inner": [],
+        "left": [(1, None), (2, None)],
+        "right": [(None, 2), (None, 3)],
+        "full": [(1, None), (2, None), (None, 2), (None, 3)],
+        "outer": [(1, None), (2, None), (None, 2), (None, 3)],
+    }
+    conv = (
+        c.join(c.item(0), c.item(1), condition, how=how)
+        .as_type(list)
+        .gen_converter()
+    )
+    for flag in (True, False):
+        assert conv(([1, 2], [2, 3]), flag=flag) == expected_by_how[how]
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full", "outer"])
+@pytest.mark.parametrize("default", [True, 1, "x"])
+def test_join_empty_and_truthy_default(how, default):
+    data = ([1, 2], [2, 3])
+    expected_cross = (
+        c.join(c.item(0), c.item(1), True, how=how).as_type(list).execute(data)
+    )
+    for cond in (
+        c.and_(default=default),
+        c.and_(c.and_(default=default)),
+        c.and_(default=default) & c.and_(default=default),
+    ):
+        conv = (
+            c.join(c.item(0), c.item(1), cond, how=how)
+            .as_type(list)
+            .gen_converter()
+        )
+        assert conv(data) == expected_cross
+        assert "if (True)" not in get_code_str(conv)
+
+    expected_eq = (
+        c.join(c.item(0), c.item(1), c.LEFT == c.RIGHT, how=how)
+        .as_type(list)
+        .execute(data)
+    )
+    for cond in (
+        c.and_(c.LEFT == c.RIGHT, c.and_(default=default)),
+        (c.LEFT == c.RIGHT) & c.and_(default=default),
+        c.and_(default=default).and_(c.LEFT == c.RIGHT),
+    ):
+        conv = (
+            c.join(c.item(0), c.item(1), cond, how=how)
+            .as_type(list)
+            .gen_converter()
+        )
+        assert conv(data) == expected_eq
+        assert "if (True)" not in get_code_str(conv)
