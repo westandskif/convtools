@@ -2835,10 +2835,15 @@ class GeneratorComp(BaseComp):
 
     def iter(self, element_conv, *, where=None) -> "BaseConversion":
         where = _none if (where is None or where is _none) else where
+        element_conv = ensure_conversion(element_conv)
+        is_callable_naive = isinstance(
+            element_conv, NaiveConversion
+        ) and callable(element_conv.value)
 
         cannot_consume = self.generator_item.item is not This and (
             where is not _none
-            or ensure_conversion(element_conv).number_of_input_uses >= 2
+            or element_conv.number_of_input_uses >= 2
+            or is_callable_naive
         )
         if cannot_consume:
             return super().iter(element_conv, where=where)
@@ -2849,14 +2854,17 @@ class GeneratorComp(BaseComp):
         if where is not _none:
             where_conditions.append(where)
 
+        if element_conv is This:
+            new_item = self.generator_item
+        elif self.generator_item.item is This:
+            new_item = self.generator_item._replace(element_conv)
+        else:
+            new_item = self.generator_item._replace(
+                self.generator_item.item.pipe(element_conv)
+            )
+
         return GeneratorComp(
-            (
-                self.generator_item
-                if element_conv is This
-                else self.generator_item._replace(
-                    self.generator_item.item.pipe(element_conv)
-                )
-            ),
+            new_item,
             And(*where_conditions) if where_conditions else _none,
             self.self_conv,
         )

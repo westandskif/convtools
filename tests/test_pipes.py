@@ -668,3 +668,34 @@ def test_pipe_reducer_initial_if_multiple_shortcut():
         ).execute([1, 2, 3])
         == 6
     )
+
+
+def test_iter_fusion_preserves_callable_values():
+    for conv in (
+        c.iter(c.naive(str)),
+        c.iter(str),
+        c.iter(c.this + 1).iter(c.naive(str)),
+        c.iter(c.this + 1).iter(str),
+        c.iter(c.this + 1).iter(c.naive(str), where=True),
+        c.iter(c.this).iter(c.naive(str)),
+        c.iter(c.this).iter(str),
+        c.iter(c.this).iter(c.naive(str), where=True),
+        c.list_comp(c.this + 1).iter(c.naive(str)),
+        c.tuple_comp(c.this + 1).iter(c.naive(str)),
+    ):
+        assert conv.as_type(list).execute([1, 2]) == [str, str]
+
+    assert c.iter(c.this).iter(c.naive(str), where=c.this > 1).as_type(
+        list
+    ).execute([1, 2]) == [str]
+
+    assert c.group_by(c.item(0)).aggregate(c.ReduceFuncs.Sum(c.item(1))).iter(
+        c.naive(str)
+    ).as_type(list).execute([("a", 1), ("b", 2)]) == [str, str]
+
+    with pytest.raises(KeyError):
+        c.iter(c.item("a")).iter(c.naive(str)).as_type(list).execute([{}])
+
+    assert c.iter(c.this + 1).iter(c.this.pipe(str)).as_type(list).execute(
+        [1, 2]
+    ) == ["2", "3"]
