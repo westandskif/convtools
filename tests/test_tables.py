@@ -1,4 +1,5 @@
 import io
+from collections import OrderedDict, deque, namedtuple
 from unittest.mock import MagicMock
 
 import pytest
@@ -2690,3 +2691,120 @@ def test_table_cumulative_empty_and_passthrough():
         {"a": 2},
         {"a": 3},
     ]
+
+
+def test_table_join_non_exact_row_types():
+    Row = namedtuple("Row", ["k", "v"])
+
+    # Filtered namedtuple join: filter drops a key present on both sides
+    left = Table.from_rows(
+        [Row(1, 10), Row(2, 20)], header=["id", "val"]
+    ).filter(c.col("id") != 2)
+    right = Table.from_rows([Row(1, "x"), Row(2, "y")], header=["id", "tag"])
+    assert list(
+        left.join(right, on=["id"], how="inner").into_iter_rows(dict)
+    ) == [{"id": 1, "val": 10, "tag": "x"}]
+
+    # Default positional headers (header=None) on namedtuple rows
+    assert list(
+        Table.from_rows([Row(1, 10)])
+        .join(Table.from_rows([Row(1, "x")]), on=["COLUMN_0"], how="inner")
+        .into_iter_rows(tuple)
+    ) == [(1, 10, "x")]
+
+    # OrderedDict joined with deque using explicit conversion condition
+    od_left = Table.from_rows([OrderedDict([("id", 1), ("a", "p")])])
+    dq_right = Table.from_rows([deque([1, 100])], header=["rid", "score"])
+    assert list(
+        od_left.join(
+            dq_right,
+            on=c.LEFT.col("id") == c.RIGHT.col("rid"),
+            how="inner",
+        ).into_iter_rows(dict)
+    ) == [{"id": 1, "a": "p", "rid": 1, "score": 100}]
+
+
+@pytest.mark.parametrize(
+    "kind,apply_filter,expected",
+    [
+        (
+            "namedtuple",
+            False,
+            [{"dept": "eng", "USD - sum": 10, "EUR - sum": 20}],
+        ),
+        ("namedtuple", True, [{"dept": "eng", "EUR - sum": 20}]),
+        (
+            "ordered_dict",
+            False,
+            [{"dept": "eng", "USD - sum": 10, "EUR - sum": 20}],
+        ),
+        (
+            "deque",
+            False,
+            [{"dept": "eng", "USD - sum": 10, "EUR - sum": 20}],
+        ),
+    ],
+)
+def test_table_pivot_non_exact_row_types(kind, apply_filter, expected):
+    PivotRow = namedtuple("PivotRow", ["dept", "ccy", "rev"])
+    raw = [("eng", "USD", 10), ("eng", "EUR", 20)]
+    if kind == "namedtuple":
+        rows, header = [PivotRow(*r) for r in raw], ["dept", "ccy", "rev"]
+    elif kind == "ordered_dict":
+        rows = [OrderedDict(zip(["dept", "ccy", "rev"], r)) for r in raw]
+        header = None
+    else:
+        rows, header = [deque(r) for r in raw], ["dept", "ccy", "rev"]
+
+    table = Table.from_rows(rows, header=header)
+    if apply_filter:
+        table = table.filter(c.col("rev") > 10)
+    assert (
+        list(
+            table.pivot(
+                rows=["dept"],
+                columns=["ccy"],
+                values={"sum": c.ReduceFuncs.Sum(c.col("rev"))},
+            ).into_iter_rows(dict)
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "rows,header,target_type,expected",
+    [
+        (
+            [namedtuple("Row", ["id", "val"])(1, 2)],
+            ["id", "val"],
+            tuple,
+            (1, 2),
+        ),
+        ([OrderedDict([("a", 1)])], None, dict, {"a": 1}),
+        ([deque([1, 2])], ["id", "val"], list, [1, 2]),
+    ],
+)
+def test_into_iter_rows_casts_non_exact_row_types(
+    rows, header, target_type, expected
+):
+    out = list(
+        Table.from_rows(rows, header=header).into_iter_rows(target_type)
+    )
+    assert out == [expected] and type(out[0]) is target_type
+
+
+def test_table_failed_join_pivot_preserves_pending_rename():
+    t1 = Table.from_rows([{"a": 1, "b": 2}]).rename({"a": "x"})
+    t2 = Table.from_rows([{"x": 1}])
+    with pytest.raises(ValueError, match="missing columns"):
+        t1.join(t2, on=["missing"], how="inner")
+    assert list(t1.into_iter_rows(dict)) == [{"x": 1, "b": 2}]
+
+    t3 = Table.from_rows([{"a": 1, "b": 2}]).rename({"a": "x"})
+    with pytest.raises(ValueError, match="missing columns"):
+        t3.pivot(
+            rows=["missing"],
+            columns=["b"],
+            values={"cnt": c.ReduceFuncs.Count()},
+        )
+    assert list(t3.into_iter_rows(dict)) == [{"x": 1, "b": 2}]

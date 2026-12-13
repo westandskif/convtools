@@ -573,12 +573,6 @@ class Table:
 
         return self
 
-    def _align_indexes_to_rows(self) -> "Table":
-        """Make ColumnDef.index valid for into_iter_rows(self.row_type)."""
-        self.embed_conversions()
-        self.pending_changes = 0
-        return self
-
     def _set_col_indexes(self, name_to_column, conversions):
         refs = []
         needs_embedding = False
@@ -929,9 +923,8 @@ class Table:
             an iterable of strings, these columns are excluded from suffixing.
         """
         how = JoinConversion.validate_how(how)
-        left = self._align_indexes_to_rows()
-        # pylint: disable-next=protected-access
-        right = table._align_indexes_to_rows()
+        left = self.embed_conversions()
+        right = table.embed_conversions()
 
         left_join_conversion = LeftJoinCondition()
         right_join_conversion = RightJoinCondition()
@@ -1067,8 +1060,8 @@ class Table:
         if mapping:
             join_conversion = ColumnScope(join_conversion, mapping)
         new_rows = join_conversion.execute(
-            left.into_iter_rows(left.row_type),
-            right=right.into_iter_rows(right.row_type),
+            left._iter_aligned_rows(),  # pylint: disable=protected-access
+            right=right._iter_aligned_rows(),  # pylint: disable=protected-access
             debug=ConverterOptionsCtx.get_option_value("debug"),
         )
         new_columns = MetaColumns(
@@ -1359,7 +1352,7 @@ class Table:
                 raise ValueError("such column already exists", col_name)
             name_to_index_cols[col_name] = col_ref
 
-        self._align_indexes_to_rows()
+        self.embed_conversions()
 
         name_to_column = self.meta_columns.get_name_to_column()
         column_refs = [ColumnRef(col_name) for col_name in columns]
@@ -1384,7 +1377,7 @@ class Table:
                 )
             ),
             mapping,
-        ).execute(self.into_iter_rows(self.row_type))
+        ).execute(self._iter_aligned_rows())
 
         index_ = len(name_to_index_cols)
         new_col_keys = list(
@@ -1422,7 +1415,9 @@ class Table:
             pending_changes=ColumnChanges.MUTATE | ColumnChanges.REARRANGE,
         )
 
-    def move_rows_objects(self) -> "List[Iterable]":
+    def move_rows_objects(
+        self, conversion: "Optional[BaseConversion]" = None
+    ) -> "List[Iterable]":
         """For internal use.
 
         Moves out rows objects including files to be closed later.
@@ -1430,13 +1425,28 @@ class Table:
         if self.rows_objects is None:
             raise AssertionError("move_rows called the 2nd time")
 
+        converter = (
+            conversion.gen_converter() if conversion is not None else None
+        )
         rows_objects = self.rows_objects
         self.rows_objects = None
 
         if self.file_to_close:
             rows_objects.append(CloseFileIterator(self.file_to_close))
             self.file_to_close = None
+
+        if converter is not None and rows_objects:
+            rows = (
+                rows_objects[0]
+                if len(rows_objects) == 1
+                else chain.from_iterable(rows_objects)
+            )
+            return [converter(rows)]
         return rows_objects
+
+    def _iter_aligned_rows(self) -> "Iterable[Any]":
+        """Iterate rows matching ColumnDef.index after embed_conversions()."""
+        return chain.from_iterable(self.move_rows_objects(self.pipeline))
 
     supported_types = (tuple, list, dict)
 
@@ -1477,15 +1487,7 @@ class Table:
                 )
             conversion = (self.pipeline or This()).iter(row_conversion)
 
-        if conversion:
-            converter = conversion.gen_converter()
-            rows_objects = self.move_rows_objects()
-            if len(rows_objects) > 1:
-                rows_objects = [converter(chain.from_iterable(rows_objects))]
-            elif rows_objects:
-                rows_objects = [converter(rows_objects[0])]
-        else:
-            rows_objects = self.move_rows_objects()
+        rows_objects = self.move_rows_objects(conversion)
 
         if type_ is not dict and include_header:
             header = type_(self.get_columns())
