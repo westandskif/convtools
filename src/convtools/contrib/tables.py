@@ -1352,12 +1352,16 @@ class Table:
         """
         if not rows:
             raise ValueError("pivot requires at least one column in rows")
+        name_to_index_cols = {}
+        for col_name in rows:
+            col_ref = ColumnRef(col_name)
+            if col_name in name_to_index_cols:
+                raise ValueError("such column already exists", col_name)
+            name_to_index_cols[col_name] = col_ref
+
         self._align_indexes_to_rows()
 
         name_to_column = self.meta_columns.get_name_to_column()
-        name_to_index_cols = {
-            col_name: ColumnRef(col_name) for col_name in rows
-        }
         column_refs = [ColumnRef(col_name) for col_name in columns]
         del columns
 
@@ -1387,28 +1391,35 @@ class Table:
             {key: 0 for row in aggregated_data for key in row[index_]}
         )
 
-        agg_data_col = "7b51817c-c2d2-4f9c-a708-65d776ed2ddd"
         value_name_to_aggregator = {
             key: ColumnScope(Aggregate(value), mapping).gen_converter()
             for key, value in values.items()
         }
-        return (
-            Table.from_rows(
-                aggregated_data,
-                header=tuple(name_to_index_cols) + (agg_data_col,),
-            )
-            .update(
-                **{
-                    prepare_column_names(
-                        new_col_key + (value_name,)
-                    ): ColumnRef(agg_data_col)
+
+        new_columns = MetaColumns(duplicate_columns="raise")
+        for col_index, col_name in enumerate(name_to_index_cols):
+            new_columns.add(col_name, col_index, None)
+
+        for new_col_key in new_col_keys:
+            for value_name, aggregator in value_name_to_aggregator.items():
+                col_name = prepare_column_names(new_col_key + (value_name,))
+                if not isinstance(col_name, str):
+                    raise TypeError(
+                        "prepare_column_names must return str", col_name
+                    )
+                new_columns.add(
+                    col_name,
+                    None,
+                    GetItem(index_)
                     .call_method("get", NaiveConversion(new_col_key))
-                    .and_then(CallFunc(aggregator, This()))
-                    for new_col_key in new_col_keys
-                    for value_name, aggregator in value_name_to_aggregator.items()
-                }
-            )
-            .drop(agg_data_col)
+                    .and_then(CallFunc(aggregator, This())),
+                )
+
+        return Table(
+            row_type=tuple,
+            rows_objects=[aggregated_data],
+            meta_columns=new_columns,
+            pending_changes=ColumnChanges.MUTATE | ColumnChanges.REARRANGE,
         )
 
     def move_rows_objects(self) -> "List[Iterable]":

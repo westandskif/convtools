@@ -1604,6 +1604,191 @@ def test_table_pivot():
     assert consumed == ["first"]
 
 
+def test_table_pivot_column_collisions_and_edge_cases():
+    # Generated-vs-generated collision: int 1 vs str "1"
+    with pytest.raises(ValueError) as exc:
+        Table.from_rows(
+            [("x", 1, 4), ("x", "1", 7)], header=("id", "k", "v")
+        ).pivot(
+            rows=["id"],
+            columns=["k"],
+            values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
+        )
+    assert exc.value.args == ("such column already exists", "1 - sum")
+
+    # Generated-vs-generated collision across multi-column keys
+    with pytest.raises(ValueError) as exc:
+        Table.from_rows(
+            [("x", "a - b", "c", 1), ("x", "a", "b - c", 2)],
+            header=("id", "k1", "k2", "v"),
+        ).pivot(
+            rows=["id"],
+            columns=["k1", "k2"],
+            values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
+        )
+    assert exc.value.args == ("such column already exists", "a - b - c - sum")
+
+    # Generated-vs-generated collision via custom prepare_column_names
+    with pytest.raises(ValueError) as exc:
+        Table.from_rows(
+            [("x", "a", 1), ("x", "b", 2)], header=("id", "k", "v")
+        ).pivot(
+            rows=["id"],
+            columns=["k"],
+            values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
+            prepare_column_names=lambda parts: "same",
+        )
+    assert exc.value.args == ("such column already exists", "same")
+
+    # Generated-vs-grouping (rows) collision with default and custom names
+    with pytest.raises(ValueError) as exc:
+        Table.from_rows([("x", 1, 4)], header=("1 - sum", "k", "v")).pivot(
+            rows=["1 - sum"],
+            columns=["k"],
+            values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
+        )
+    assert exc.value.args == ("such column already exists", "1 - sum")
+
+    with pytest.raises(ValueError) as exc:
+        Table.from_rows([("x", "a", 4)], header=("id", "k", "v")).pivot(
+            rows=["id"],
+            columns=["k"],
+            values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
+            prepare_column_names=lambda parts: "id",
+        )
+    assert exc.value.args == ("such column already exists", "id")
+
+    # Collision always raises even when source table uses mangle/keep/drop
+    for policy in ("mangle", "keep", "drop"):
+        with pytest.raises(ValueError) as exc:
+            Table.from_rows(
+                [("x", 1, 4), ("x", "1", 7)],
+                header=("id", "k", "v"),
+                duplicate_columns=policy,
+            ).pivot(
+                rows=["id"],
+                columns=["k"],
+                values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
+            )
+        assert exc.value.args == ("such column already exists", "1 - sum")
+
+    # Duplicate rows raises before consuming input
+    consumed = []
+
+    def gen():
+        consumed.append("first")
+        yield {"id": "x", "k": "a", "v": 1}
+        consumed.append("second")
+        yield {"id": "y", "k": "b", "v": 2}
+
+    table = Table.from_rows(gen())
+    assert consumed == ["first"]
+    with pytest.raises(ValueError) as exc:
+        table.pivot(
+            rows=["id", "id"],
+            columns=["k"],
+            values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
+        )
+    assert exc.value.args == ("such column already exists", "id")
+    assert consumed == ["first"]
+
+    # Non-string return from prepare_column_names raises TypeError
+    for bad_name in (None, 123):
+        with pytest.raises(TypeError):
+            Table.from_rows([("x", "a", 1)], header=("id", "k", "v")).pivot(
+                rows=["id"],
+                columns=["k"],
+                values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
+                prepare_column_names=lambda parts, n=bad_name: n,
+            )
+
+    # Empty input table
+    empty_pivoted = Table.from_rows([], header=("id", "k", "v")).pivot(
+        rows=["id"],
+        columns=["k"],
+        values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
+    )
+    assert empty_pivoted.columns == ["id"]
+    assert list(empty_pivoted.into_iter_rows(tuple, include_header=True)) == [
+        ("id",)
+    ]
+    assert (
+        list(
+            Table.from_rows([], header=("id", "k", "v"))
+            .pivot(
+                rows=["id"],
+                columns=["k"],
+                values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
+            )
+            .into_iter_rows(dict)
+        )
+        == []
+    )
+
+    # Empty values={} never leaks internal dict slot even after embed_conversions
+    no_values = Table.from_rows(
+        [("x", "a", 1), ("y", "b", 2)], header=("id", "k", "v")
+    ).pivot(rows=["id"], columns=["k"], values={})
+    no_values.embed_conversions()
+    assert list(no_values.into_iter_rows(tuple, include_header=True)) == [
+        ("id",),
+        ("x",),
+        ("y",),
+    ]
+    assert list(
+        Table.from_rows(
+            [("x", "a", 1), ("y", "b", 2)], header=("id", "k", "v")
+        )
+        .pivot(rows=["id"], columns=["k"], values={})
+        .into_iter_rows(dict)
+    ) == [{"id": "x"}, {"id": "y"}]
+
+    # Downstream chaining: update, filter, take, join, and second pivot
+    base_rows = [
+        ("g1", "a", "p", 10),
+        ("g1", "a", "q", 20),
+        ("g2", "b", "p", 30),
+    ]
+    chained = (
+        Table.from_rows(base_rows, header=("g", "sub", "k", "v"))
+        .pivot(
+            rows=["g", "sub"],
+            columns=["k"],
+            values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
+        )
+        .update(total=c.col("p - sum") + (c.col("q - sum").or_(0)))
+        .filter(c.col("total") >= 30)
+        .take("g", "total")
+        .join(
+            Table.from_rows([("g1", "L1"), ("g2", "L2")], header=("g", "lbl")),
+            on=["g"],
+            how="inner",
+        )
+    )
+    assert list(chained.into_iter_rows(dict)) == [
+        {"g": "g1", "total": 30, "lbl": "L1"},
+        {"g": "g2", "total": 30, "lbl": "L2"},
+    ]
+
+    double_pivoted = (
+        Table.from_rows(base_rows, header=("g", "sub", "k", "v"))
+        .pivot(
+            rows=["g", "sub"],
+            columns=["k"],
+            values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
+        )
+        .pivot(
+            rows=["g"],
+            columns=["sub"],
+            values={"p": c.ReduceFuncs.Sum(c.col("p - sum"))},
+        )
+    )
+    assert list(double_pivoted.into_iter_rows(dict)) == [
+        {"g": "g1", "a - p": 10, "b - p": None},
+        {"g": "g2", "a - p": None, "b - p": 30},
+    ]
+
+
 def test_join_after_take_drop():
     expected = [{"c": 3, "a": 1, "d": 4}]
 
