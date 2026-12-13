@@ -292,25 +292,17 @@ class AppliedWindow(BaseConversion):
                 )
 
         start, end = self.frame_start, self.frame_end
-        start_current = start.current_row or (
-            start.offset is not None and not start.offset
-        )
-        end_current = end.current_row or (
-            end.offset is not None and not end.offset
-        )
-        start_following = (
-            start.offset is not None
-            and start.offset_sign_as_str == "+"
-            and not start_current
-        )
-        end_preceding = (
-            end.offset is not None
-            and end.offset_sign_as_str == "-"
-            and not end_current
-        )
-        if start_current and end_preceding:
+        for bound in (start, end):
+            if bound.offset is not None and not bound.offset:
+                bound.current_row = True
+                bound.offset = None
+                bound.offset_sign_as_str = None
+
+        start_following = start.offset_sign_as_str == "+"
+        end_preceding = end.offset_sign_as_str == "-"
+        if start.current_row and end_preceding:
             raise ValueError("frame start cannot be after frame end")
-        if start_following and (end_current or end_preceding):
+        if start_following and (end.current_row or end_preceding):
             raise ValueError("frame start cannot be after frame end")
 
     def gen_code_and_update_ctx(self, code_input, ctx):

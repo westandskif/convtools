@@ -832,6 +832,21 @@ def test_window_bounded_frame_exclusions_with_ties(
             },
             "offsets should be non-negative",
         ),
+        (
+            {
+                "frame_mode": "RANGE",
+                "frame_start": (0, "PRECEDING"),
+            },
+            "require 'order_by'",
+        ),
+        (
+            {
+                "frame_mode": "RANGE",
+                "order_by": (c.item(0), c.item(1)),
+                "frame_end": (0, "FOLLOWING"),
+            },
+            "single 'order_by'",
+        ),
     ],
 )
 def test_window_frame_offset_validation(kwargs, match):
@@ -926,6 +941,97 @@ def test_window_zero_offset_is_current_row(over_kwargs):
     else:
         peer_counts = [2, 2, 1]
     assert result == expected == peer_counts
+
+
+@pytest.mark.parametrize(
+    "a, b, frame_start, frame_end",
+    [
+        ("a", "b", (0, "PRECEDING"), (0, "FOLLOWING")),
+        ("a", "b", (0, "FOLLOWING"), "CURRENT ROW"),
+        (
+            date(2020, 1, 1),
+            date(2020, 1, 2),
+            (0, "PRECEDING"),
+            (0, "FOLLOWING"),
+        ),
+        (
+            Decimal("1.0"),
+            Decimal("2.0"),
+            (0.0, "PRECEDING"),
+            (Decimal(0), "FOLLOWING"),
+        ),
+        (1, 2, (timedelta(0), "PRECEDING"), (timedelta(0), "FOLLOWING")),
+    ],
+)
+def test_window_range_zero_offset_avoids_arithmetic(
+    a, b, frame_start, frame_end
+):
+    result = (
+        c.this.window(c.ReduceFuncs.Array(c.this))
+        .over(
+            order_by=c.this,
+            frame_mode="RANGE",
+            frame_start=frame_start,
+            frame_end=frame_end,
+        )
+        .execute([a, a, b])
+    )
+    assert result == [[a, a], [a, a], [b]]
+
+
+def test_window_range_float_zero_offset_large_ints():
+    data = [2**53 + 3, 10**20, 10**20 + 1]
+    result = (
+        c.this.window(c.ReduceFuncs.Array(c.this))
+        .over(
+            order_by=c.this,
+            frame_mode="RANGE",
+            frame_start=(0.0, "PRECEDING"),
+            frame_end=(0.0, "FOLLOWING"),
+        )
+        .execute(data)
+    )
+    assert result == [[2**53 + 3], [10**20], [10**20 + 1]]
+
+
+@pytest.mark.parametrize(
+    "frame_start, frame_end, expected",
+    [
+        (
+            (0, "PRECEDING"),
+            (timedelta(days=1), "FOLLOWING"),
+            [
+                [date(2020, 1, 1), date(2020, 1, 2)],
+                [date(2020, 1, 2)],
+                [date(2020, 1, 4)],
+            ],
+        ),
+        (
+            (timedelta(days=1), "PRECEDING"),
+            (0, "FOLLOWING"),
+            [
+                [date(2020, 1, 1)],
+                [date(2020, 1, 1), date(2020, 1, 2)],
+                [date(2020, 1, 4)],
+            ],
+        ),
+    ],
+)
+def test_window_range_mixed_zero_and_nonzero_offset(
+    frame_start, frame_end, expected
+):
+    data = [date(2020, 1, 1), date(2020, 1, 2), date(2020, 1, 4)]
+    result = (
+        c.this.window(c.ReduceFuncs.Array(c.this))
+        .over(
+            order_by=c.this,
+            frame_mode="RANGE",
+            frame_start=frame_start,
+            frame_end=frame_end,
+        )
+        .execute(data)
+    )
+    assert result == expected
 
 
 @pytest.mark.parametrize(
