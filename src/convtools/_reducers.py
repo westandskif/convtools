@@ -1,11 +1,13 @@
 """Built-in reducers and the Reduce primitive."""
 
 import io
+import sys
 import tokenize
 import warnings
 from collections import deque
 from decimal import Decimal
-from math import ceil
+from fractions import Fraction
+from math import ceil, isinf
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -597,21 +599,26 @@ def _interpolate(left, right, fraction):
     return left + (right - left) * fraction
 
 
-class WelfordAccumulator:
-    """Online accumulator for mean and variance using Welford's algorithm."""
+_FLOAT_MIN = sys.float_info.min
 
-    __slots__ = ["count", "mean", "m2"]
+
+class WelfordAccumulator:
+    """Online accumulator for mean and variance using shifted Welford."""
+
+    __slots__ = ["count", "origin", "mean", "m2"]
 
     def __init__(self, value):
         self.count = 1
-        self.mean = value
+        self.origin = value
+        self.mean = 0
         self.m2 = 0
 
     def update(self, value):
         self.count += 1
-        delta = value - self.mean
-        self.mean += delta / self.count
-        self.m2 += delta * (value - self.mean)
+        dx = (value - self.origin) - self.mean
+        dx_n = dx / self.count
+        self.mean += dx_n
+        self.m2 += dx * (dx - dx_n)
 
     def get_variance(self):  # sample variance, None for n<2
         return self.m2 / (self.count - 1) if self.count > 1 else None
@@ -621,31 +628,43 @@ class WelfordAccumulator:
 
 
 class WelfordCovarianceAccumulator:
-    """Online accumulator for covariance/correlation using Welford's algo."""
+    """Online accumulator for covariance/correlation using shifted Welford."""
 
-    __slots__ = ["count", "mean_x", "mean_y", "m2_x", "m2_y", "c"]
+    __slots__ = [
+        "count",
+        "origin_x",
+        "origin_y",
+        "mean_x",
+        "mean_y",
+        "m2_x",
+        "m2_y",
+        "c",
+    ]
 
     def __init__(self, x, y):
         self.count = 1
-        self.mean_x = x
-        self.mean_y = y
+        self.origin_x = x
+        self.origin_y = y
+        self.mean_x = 0
+        self.mean_y = 0
         self.m2_x = 0
         self.m2_y = 0
         self.c = 0  # co-moment
 
     def update(self, x, y):
         self.count += 1
-        dx = x - self.mean_x
-        self.mean_x += dx / self.count
-        dx2 = x - self.mean_x
+        dx = (x - self.origin_x) - self.mean_x
+        dx_n = dx / self.count
+        self.mean_x += dx_n
 
-        dy = y - self.mean_y
-        self.mean_y += dy / self.count
-        dy2 = y - self.mean_y
+        dy = (y - self.origin_y) - self.mean_y
+        dy_n = dy / self.count
+        self.mean_y += dy_n
+        dy_w = dy - dy_n
 
-        self.m2_x += dx * dx2
-        self.m2_y += dy * dy2
-        self.c += dx * dy2
+        self.m2_x += dx * (dx - dx_n)
+        self.m2_y += dy * dy_w
+        self.c += dx * dy_w
 
     def get_covariance(self):  # sample covariance, None for n<2
         return self.c / (self.count - 1) if self.count > 1 else None
@@ -653,13 +672,37 @@ class WelfordCovarianceAccumulator:
     def get_correlation(self):
         if self.count < 2:
             return None
-        var_x = self.m2_x / (self.count - 1)
-        var_y = self.m2_y / (self.count - 1)
-        if var_x == 0 or var_y == 0:
+        m2_x = self.m2_x
+        m2_y = self.m2_y
+        if m2_x == 0 or m2_y == 0:
             return None  # undefined when one variable is constant
-        if isinstance(var_x, Decimal):
-            return self.c / (self.count - 1) / (var_x.sqrt() * var_y.sqrt())
-        return self.c / (self.count - 1) / (var_x**0.5 * var_y**0.5)
+        if isinstance(m2_x, Decimal):
+            dec_denom = m2_x if m2_x == m2_y else m2_x.sqrt() * m2_y.sqrt()
+            dec_corr = self.c / dec_denom
+            if not dec_corr.is_nan():
+                if dec_corr > 1:
+                    return Decimal(1)
+                if dec_corr < -1:
+                    return Decimal(-1)
+            return dec_corr
+        if isinstance(m2_x, Fraction) and isinstance(m2_y, Fraction):
+            frac_corr = float((self.c * self.c) / (m2_x * m2_y)) ** 0.5
+            return -frac_corr if self.c < 0 else frac_corr
+        if m2_x == m2_y:
+            corr = self.c / m2_x
+        else:
+            prod = m2_x * m2_y
+            if prod >= _FLOAT_MIN and not isinf(prod):
+                corr = self.c / prod**0.5
+            else:
+                if m2_x < m2_y:
+                    m2_x, m2_y = m2_y, m2_x
+                corr = (self.c / m2_x**0.5) / m2_y**0.5
+        if corr > 1.0:
+            return 1.0
+        if corr < -1.0:
+            return -1.0
+        return corr
 
 
 class ArraySortedReducer(SingleExpressionReducer):

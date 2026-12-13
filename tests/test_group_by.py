@@ -1662,6 +1662,240 @@ def test_covariance_and_correlation_with_decimal():
     assert abs(result - Decimal("-1")) < Decimal("0.0000000001")
 
 
+def test_welford_large_offsets():
+    from decimal import Decimal
+    from math import isclose
+
+    corr_f = c.aggregate(
+        c.ReduceFuncs.Correlation(c.item(0), c.item(1))
+    ).gen_converter()
+    cov_f = c.aggregate(
+        c.ReduceFuncs.Covariance(c.item(0), c.item(1))
+    ).gen_converter()
+    var_f = c.aggregate(c.ReduceFuncs.Variance(c.this)).gen_converter()
+    pvar_f = c.aggregate(
+        c.ReduceFuncs.PopulationVariance(c.this)
+    ).gen_converter()
+    std_f = c.aggregate(c.ReduceFuncs.StdDev(c.this)).gen_converter()
+    pstd_f = c.aggregate(
+        c.ReduceFuncs.PopulationStdDev(c.this)
+    ).gen_converter()
+
+    # Reproducer: large offset 2**52 (both column orders and negative slope)
+    assert corr_f([(0, 2**52), (1, 2**52 + 1)]) == 1.0
+    assert corr_f([(2**52, 0), (2**52 + 1, 1)]) == 1.0
+    assert corr_f([(0, 2**52 + 1), (1, 2**52)]) == -1.0
+    assert cov_f([(0, 2**52), (1, 2**52 + 1)]) == 0.5
+    assert cov_f([(2**52, 0), (2**52 + 1, 1)]) == 0.5
+
+    # Large-offset int (2**52, 2**53, 2**100)
+    for base in (2**52, 2**53, 2**100):
+        vals = [base, base + 1]
+        assert var_f(vals) == 0.5
+        assert pvar_f(vals) == 0.25
+        assert isclose(std_f(vals), 0.5**0.5)
+        assert pstd_f(vals) == 0.5
+    assert corr_f([(0, 2**100), (1, 2**100 + 1), (2, 2**100 + 2)]) == 1.0
+    assert cov_f([(0, 2**100), (1, 2**100 + 1), (2, 2**100 + 2)]) == 1.0
+
+    # Large-offset float where midpoint (1e15 + 0.0625) rounds to 1e15
+    f_vals = [1e15, 1e15 + 0.125]
+    assert var_f(f_vals) == 0.125**2 / 2
+    assert pvar_f(f_vals) == 0.125**2 / 4
+    assert isclose(std_f(f_vals), (0.125**2 / 2) ** 0.5)
+    assert pstd_f(f_vals) == 0.0625
+    assert cov_f([(0.0, 1e15), (0.125, 1e15 + 0.125)]) == 0.125**2 / 2
+    assert cov_f([(1e15, 0.0), (1e15 + 0.125, 0.125)]) == 0.125**2 / 2
+    assert corr_f([(0.0, 1e15), (0.125, 1e15 + 0.125)]) == 1.0
+    assert corr_f([(1e15, 0.0), (1e15 + 0.125, 0.125)]) == 1.0
+
+    # Large-offset Decimal
+    dec_base = Decimal(10**30)
+    dec_next = Decimal(10**30 + 1)
+    assert var_f([dec_base, dec_next]) == Decimal("0.5")
+    assert pvar_f([dec_base, dec_next]) == Decimal("0.25")
+    dec_std = std_f([dec_base, dec_next])
+    dec_pstd = pstd_f([dec_base, dec_next])
+    assert isinstance(dec_std, Decimal) and dec_std == Decimal("0.5").sqrt()
+    assert isinstance(dec_pstd, Decimal) and dec_pstd == Decimal("0.5")
+    assert cov_f([(Decimal(0), dec_base), (Decimal(1), dec_next)]) == Decimal(
+        "0.5"
+    )
+    dec_r = corr_f([(Decimal(0), dec_base), (Decimal(1), dec_next)])
+    assert isinstance(dec_r, Decimal) and dec_r == Decimal(1)
+
+
+def test_correlation_bounds_and_swap_symmetry():
+    from decimal import Decimal
+    from math import isclose
+
+    corr_f = c.aggregate(
+        c.ReduceFuncs.Correlation(c.item(0), c.item(1))
+    ).gen_converter()
+    cov_f = c.aggregate(
+        c.ReduceFuncs.Covariance(c.item(0), c.item(1))
+    ).gen_converter()
+
+    # Swap symmetry within floating-point precision
+    for pairs in (
+        [(1.0, 3.0), (2.3, 7.1), (4.7, 2.9), (8.1, 15.3), (0.3, -4.2)],
+        [(0, 10), (3, 1), (7, 4), (2, 9)],
+        [(0.0, 0.0), (1.0, -1.0), (3.0, -3.0)],
+    ):
+        swapped = [(y, x) for x, y in pairs]
+        assert isclose(cov_f(pairs), cov_f(swapped), rel_tol=1e-14)
+        assert isclose(corr_f(pairs), corr_f(swapped), rel_tol=1e-14)
+
+    dec_pairs = [
+        (Decimal("1.1"), Decimal("3.7")),
+        (Decimal("2.9"), Decimal("0.4")),
+        (Decimal("5.3"), Decimal("8.2")),
+    ]
+    dec_swapped = [(y, x) for x, y in dec_pairs]
+    assert abs(cov_f(dec_pairs) - cov_f(dec_swapped)) < Decimal("1e-25")
+    assert abs(corr_f(dec_pairs) - corr_f(dec_swapped)) < Decimal("1e-25")
+
+    # Clamping finite correlation within [-1, 1] for both float and Decimal
+    collinear_f = [(i * 0.1, i * 0.9 + 1.0) for i in range(1, 30)]
+    assert corr_f(collinear_f) == 1.0
+    assert corr_f([(x, -y) for x, y in collinear_f]) == -1.0
+
+    collinear_d = [
+        (Decimal(i), Decimal(i) * Decimal(4) / Decimal(3))
+        for i in range(1, 10)
+    ]
+    res_pos_d = corr_f(collinear_d)
+    res_neg_d = corr_f([(x, -y) for x, y in collinear_d])
+    assert isinstance(res_pos_d, Decimal) and res_pos_d == Decimal(1)
+    assert isinstance(res_neg_d, Decimal) and res_neg_d == Decimal(-1)
+
+
+@pytest.mark.parametrize(
+    "pairs,expected",
+    [
+        ([(0.0, 0.0), (1.8e-81, 1.8e-81)], 1.0),
+        ([(0.0, 0.0), (2e-81, 2e-81)], 1.0),
+        ([(0.0, 0.0), (1.8e-81, 3.6e-81)], 1.0),
+        ([(0.0, 0.0), (3e-162, 3e-162)], 1.0),
+        ([(0.0, 0.0), (1e100, 1e100)], 1.0),
+        ([(0.0, 0.0), (1e100, 2e100)], 1.0),
+        ([(0.0, 0.0), (1e-100, 1e-100)], 1.0),
+        ([(0.0, 0.0), (1e-100, 2e-100)], 1.0),
+        ([(0.0, 0.0), (1.5e154, 1.5e154)], 1.0),
+    ],
+)
+def test_correlation_extreme_float_scales(pairs, expected):
+    from math import isclose
+
+    corr_f = c.aggregate(
+        c.ReduceFuncs.Correlation(c.item(0), c.item(1))
+    ).gen_converter()
+    assert isclose(corr_f(pairs), expected, rel_tol=1e-14)
+
+
+def test_correlation_subnormal_decimal_fraction_and_nan():
+    import decimal
+    from decimal import Decimal
+    from fractions import Fraction
+    from math import isclose, isnan
+
+    corr_f = c.aggregate(
+        c.ReduceFuncs.Correlation(c.item(0), c.item(1))
+    ).gen_converter()
+    cov_f = c.aggregate(
+        c.ReduceFuncs.Covariance(c.item(0), c.item(1))
+    ).gen_converter()
+    var_f = c.aggregate(c.ReduceFuncs.Variance(c.this)).gen_converter()
+
+    # Subnormal moments (equal and unequal) and near-overflow covariance
+    assert cov_f([(0.0, 0.0), (3e-162, 3e-162)]) > 0.0
+    assert cov_f([(0.0, 0.0), (1.5e154, 1.5e154)]) == 1.1250000000000002e308
+    sub_a = 2.0**-537
+    sub_pairs = [
+        (sub_a, sub_a),
+        (-sub_a, -sub_a),
+        (0.0, 2 * sub_a),
+        (0.0, -2 * sub_a),
+    ]
+    assert isclose(corr_f(sub_pairs), 5.0**-0.5, rel_tol=1e-14)
+    assert isclose(
+        corr_f([(y, x) for x, y in sub_pairs]), 5.0**-0.5, rel_tol=1e-14
+    )
+
+    # Tight Decimal context (Python 3.8+ compatible localcontext mutation)
+    with decimal.localcontext() as ctx:
+        ctx.Emax = 99
+        ctx.Emin = -99
+        for pairs in (
+            [(Decimal(0), Decimal(0)), (Decimal("1e30"), Decimal("1e30"))],
+            [(Decimal(0), Decimal(0)), (Decimal("1e-30"), Decimal("1e-30"))],
+            [(Decimal(0), Decimal(0)), (Decimal("1e30"), Decimal("2e30"))],
+            [(Decimal(0), Decimal(0)), (Decimal("1e-30"), Decimal("2e-30"))],
+        ):
+            r = corr_f(pairs)
+            assert isinstance(r, Decimal) and r == Decimal(1)
+
+    # Fraction inputs across normal, huge, tiny, and negative-slope scales
+    assert var_f([Fraction(2**52), Fraction(2**52 + 1)]) == Fraction(1, 2)
+    assert cov_f(
+        [(Fraction(0), Fraction(2**52)), (Fraction(1), Fraction(2**52 + 1))]
+    ) == Fraction(1, 2)
+    for pairs, expected in (
+        (
+            [
+                (Fraction(0), Fraction(2**52)),
+                (Fraction(1), Fraction(2**52 + 1)),
+            ],
+            1.0,
+        ),
+        (
+            [
+                (Fraction(-(10**154)), Fraction(-(10**154))),
+                (Fraction(0), Fraction(0)),
+                (Fraction(10**154), Fraction(10**154)),
+            ],
+            1.0,
+        ),
+        (
+            [
+                (Fraction(0), Fraction(0)),
+                (Fraction(1, 10**200), Fraction(1, 10**200)),
+            ],
+            1.0,
+        ),
+        (
+            [(Fraction(0), Fraction(1)), (Fraction(1), Fraction(0))],
+            -1.0,
+        ),
+    ):
+        assert corr_f(pairs) == expected
+
+    # Mixed (Fraction, float) columns use the float path symmetrically
+    for pairs in (
+        [(Fraction(0), 0.0), (Fraction(2**300), 2.0**300)],
+        [(Fraction(0), 0.0), (Fraction(10), 1.5e154)],
+        [(Fraction(0), 0.0), (Fraction(1, 2**300), 2.0**-300)],
+    ):
+        assert isclose(corr_f(pairs), 1.0, rel_tol=1e-14)
+        assert isclose(corr_f([(y, x) for x, y in pairs]), 1.0, rel_tol=1e-14)
+    mixed_sub = [(Fraction(0), 0.0), (Fraction(1), 3e-162)]
+    assert isclose(
+        corr_f(mixed_sub),
+        corr_f([(y, x) for x, y in mixed_sub]),
+        rel_tol=1e-14,
+    )
+
+    # NaN propagation without clamping or Decimal InvalidOperation
+    assert isnan(corr_f([(1.0, float("nan")), (2.0, 3.0)]))
+    assert isnan(corr_f([(float("nan"), 1.0), (3.0, 2.0)]))
+    dec_nan = corr_f([(Decimal(1), Decimal("NaN")), (Decimal(2), Decimal(3))])
+    assert isinstance(dec_nan, Decimal) and dec_nan.is_nan()
+    dec_nan_swap = corr_f(
+        [(Decimal("NaN"), Decimal(1)), (Decimal(3), Decimal(2))]
+    )
+    assert isinstance(dec_nan_swap, Decimal) and dec_nan_swap.is_nan()
+
+
 def test_median_and_percentile_with_decimal():
     from decimal import Decimal
 
