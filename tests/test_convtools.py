@@ -565,6 +565,64 @@ def test_item_attr_zero_indexes_with_default():
     assert converter(None, 7) == 7
 
 
+@pytest.mark.parametrize("get", [c.BaseConversion.item, c.BaseConversion.attr])
+def test_item_attr_zero_indexes_preserve_dependencies(get):
+    assert get(c.aggregate(c.ReduceFuncs.Sum(c.this))).execute([1, 2]) == 3
+
+    labeled = get(c.this.add_label("x"))
+    assert labeled.execute(1) == 1
+    assert labeled.pipe((c.label("x"), c.this)).execute(7) == (7, 7)
+
+    assert get(c.naive(1)).ignores_input() is True
+
+    with pytest.raises(ValueError):
+        c.ReduceFuncs.Sum(get(c.ReduceFuncs.Sum(c.this)))
+
+    breakpoint_flag = c.BaseConversion.ContentTypes.BREAKPOINT
+    assert get(c.this.breakpoint()).contents & breakpoint_flag
+
+    expr = c.call_func(int, c.this)
+    assert get(expr).total_weight == expr.total_weight
+
+    class Strict(GetItem):
+        def __bool__(self):
+            raise TypeError("ambiguous")
+
+    assert get(Strict("x")).execute({"x": 5}) == 5
+
+    class Falsy(NaiveConversion):
+        def __bool__(self):
+            return False
+
+    falsy = Falsy(1)
+    assert get(falsy).contents == falsy.contents
+    falsy_with_default = get(falsy, default=0)
+    assert falsy_with_default.contents == falsy.contents
+    assert falsy_with_default.total_weight == falsy.total_weight
+    assert falsy_with_default.execute(None) == 1
+
+
+def test_item_attr_hardcoded_version_single_codegen(monkeypatch):
+    for make_conv in (
+        lambda base: base.item(),
+        lambda base: base.attr(),
+        lambda base: base.item(default=0),
+        lambda base: base.attr(default=0),
+    ):
+        base = c.item("x")
+        spy = Mock(wraps=base.gen_code_and_update_ctx)
+        monkeypatch.setattr(base, "gen_code_and_update_ctx", spy)
+        assert make_conv(base).execute({"x": 5}) == 5
+        assert spy.call_count == 1
+
+    if GetItem.getter_default_simple is not None:
+        base = c.item("x")
+        spy = Mock(wraps=base.gen_code_and_update_ctx)
+        monkeypatch.setattr(base, "gen_code_and_update_ctx", spy)
+        assert base.item("y", default=0).execute({"x": {"y": 5}}) == 5
+        assert spy.call_count == 1
+
+
 def test_item():
     assert c.item("key1").as_type(int).execute({"key1": "15"}) == 15
 

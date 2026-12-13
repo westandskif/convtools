@@ -2513,7 +2513,7 @@ class GetItem(BaseMethodConversion):
             self.default is None or self.default.contents & simple_mask == 0
         )
         self.hardcoded_version = self.get_hardcoded_version()
-        if self.hardcoded_version:
+        if self.hardcoded_version is not None:
             self.total_weight = self.hardcoded_version.total_weight
             self.contents = self.hardcoded_version.contents
         elif self.default is not None and (
@@ -2527,11 +2527,8 @@ class GetItem(BaseMethodConversion):
                 self.number_of_input_uses += 1
 
     def get_hardcoded_version(self):
-        indexes_length = len(self.indexes)
-        if indexes_length == 0:
-            if self.default is not None and self.self_conv is not self._none:
-                return self.self_conv
-            return This
+        if not self.indexes:
+            return This if self.self_conv is self._none else self.self_conv
 
         if (
             self.default is None
@@ -2576,6 +2573,11 @@ class GetItem(BaseMethodConversion):
         return f"{code_input}[{path_item}]"
 
     def gen_code_and_update_ctx(self, code_input, ctx):
+        if self.hardcoded_version is not None:
+            return self.hardcoded_version.gen_code_and_update_ctx(
+                code_input, ctx
+            )
+
         code_self, code_input = self.get_self_and_input_code(code_input, ctx)
         if self.default is None:
             code_output = code_self
@@ -2583,11 +2585,6 @@ class GetItem(BaseMethodConversion):
                 code_index = index.gen_code_and_update_ctx(code_input, ctx)
                 code_output = self.wrap_path_item(code_output, code_index)
             return code_output
-
-        if self.hardcoded_version is not None:
-            return self.hardcoded_version.gen_code_and_update_ctx(
-                code_input, ctx
-            )
 
         function_ctx = self.as_function_ctx(ctx, optimize_naive=True)
         with function_ctx:
