@@ -1188,76 +1188,116 @@ def test_join_condition_with_aggregate_adds_none_arg_once():
     assert result == [({"xs": [1, 2]}, 3)]
 
 
-def test_join_conditions_empty_and_classification():
+@pytest.mark.parametrize("op", [c.and_, c.eq], ids=["and", "eq"])
+def test_join_conditions_empty_op_classification(op):
     for falsy_default in (False, 0, "", []):
-        cond = c.and_(default=falsy_default)
+        cond = op(default=falsy_default)
         jc = _JoinConditions.from_condition(cond)
         assert len(jc.pre_filter) == 1
         assert jc.pre_filter[0] is cond
 
-        nested = c.and_(c.and_(default=falsy_default))
+        nested = c.and_(op(default=falsy_default))
         jc_nested = _JoinConditions.from_condition(nested)
         assert len(jc_nested.pre_filter) == 1
         assert jc_nested.pre_filter[0] is nested.args[0]
 
-        mixed = c.and_(c.LEFT == c.RIGHT, c.and_(default=falsy_default))
+        mixed = c.and_(c.LEFT == c.RIGHT, op(default=falsy_default))
         jc_mixed = _JoinConditions.from_condition(mixed)
         assert len(jc_mixed.pre_filter) == 1
         assert jc_mixed.pre_filter[0] is mixed.args[1]
         assert len(jc_mixed.left_row_hashers) == 1
 
-        chained_op = (c.LEFT == c.RIGHT) & c.and_(default=falsy_default)
-        jc_chained_op = _JoinConditions.from_condition(chained_op)
-        assert len(jc_chained_op.pre_filter) == 1
-        assert isinstance(jc_chained_op.pre_filter[0], NaiveConversion)
-        assert jc_chained_op.pre_filter[0].value is False
-        assert len(jc_chained_op.left_row_hashers) == 1
-
-        chained_method = (c.LEFT == c.RIGHT).and_(
-            c.and_(default=falsy_default)
-        )
-        jc_chained_method = _JoinConditions.from_condition(chained_method)
-        assert len(jc_chained_method.pre_filter) == 1
-        assert isinstance(jc_chained_method.pre_filter[0], NaiveConversion)
-        assert jc_chained_method.pre_filter[0].value is False
-        assert len(jc_chained_method.left_row_hashers) == 1
+        for chained in (
+            (c.LEFT == c.RIGHT) & op(default=falsy_default),
+            (c.LEFT == c.RIGHT).and_(op(default=falsy_default)),
+        ):
+            jc_chained = _JoinConditions.from_condition(chained)
+            assert len(jc_chained.pre_filter) == 1
+            if op is c.and_:
+                assert isinstance(jc_chained.pre_filter[0], NaiveConversion)
+                assert jc_chained.pre_filter[0].value is False
+            else:
+                assert jc_chained.pre_filter[0] is chained.args[1]
+            assert len(jc_chained.left_row_hashers) == 1
 
     for truthy_default in (True, 1, "x"):
         for cond in (
-            c.and_(default=truthy_default),
-            c.and_(c.and_(default=truthy_default)),
-            c.and_(default=truthy_default) & c.and_(default=truthy_default),
+            op(default=truthy_default),
+            c.and_(op(default=truthy_default)),
+            op(default=truthy_default) & op(default=truthy_default),
         ):
             jc = _JoinConditions.from_condition(cond)
             assert jc.pre_filter == []
 
         for cond in (
-            c.and_(c.LEFT == c.RIGHT, c.and_(default=truthy_default)),
-            (c.LEFT == c.RIGHT) & c.and_(default=truthy_default),
-            c.and_(default=truthy_default).and_(c.LEFT == c.RIGHT),
+            c.and_(c.LEFT == c.RIGHT, op(default=truthy_default)),
+            (c.LEFT == c.RIGHT) & op(default=truthy_default),
+            op(default=truthy_default).and_(c.LEFT == c.RIGHT),
         ):
             jc = _JoinConditions.from_condition(cond)
             assert jc.pre_filter == []
             assert len(jc.left_row_hashers) == 1
 
 
+def test_join_conditions_single_arg_eq_classification():
+    jc_left = _JoinConditions.from_condition(c.eq(c.LEFT.item("ok")))
+    assert len(jc_left.left_collection_filters) == 1
+    assert not (
+        jc_left.right_collection_filters
+        or jc_left.inner_loop_conditions
+        or jc_left.pre_filter
+    )
+
+    jc_right = _JoinConditions.from_condition(c.eq(c.RIGHT.item("ok")))
+    assert len(jc_right.right_collection_filters) == 1
+    assert not (
+        jc_right.left_collection_filters
+        or jc_right.inner_loop_conditions
+        or jc_right.pre_filter
+    )
+
+    jc_both = _JoinConditions.from_condition(c.eq(c.LEFT < c.RIGHT))
+    assert len(jc_both.inner_loop_conditions) == 1
+    assert jc_both.pre_filter == []
+
+    assert (
+        len(_JoinConditions.from_condition(c.eq(c.input_arg("f"))).pre_filter)
+        == 1
+    )
+    assert _JoinConditions.from_condition(c.eq(True)).pre_filter == []
+    assert len(_JoinConditions.from_condition(c.eq(False)).pre_filter) == 1
+
+    jc_nested_eq = _JoinConditions.from_condition(c.eq(c.LEFT == c.RIGHT))
+    assert len(jc_nested_eq.left_row_hashers) == 1
+    assert len(jc_nested_eq.right_row_hashers) == 1
+    assert jc_nested_eq.inner_loop_conditions == []
+
+    jc_nested_and = _JoinConditions.from_condition(
+        c.eq(c.and_(c.LEFT == c.RIGHT, c.LEFT > 0))
+    )
+    assert len(jc_nested_and.left_row_hashers) == 1
+    assert len(jc_nested_and.right_row_hashers) == 1
+    assert len(jc_nested_and.left_collection_filters) == 1
+
+
 @pytest.mark.parametrize("how", ["inner", "left", "right", "full", "outer"])
+@pytest.mark.parametrize("op", [c.and_, c.eq], ids=["and", "eq"])
 @pytest.mark.parametrize(
-    "condition",
+    "make_condition",
     [
-        c.and_(default=False),
-        c.and_(default=0),
-        c.and_(default=""),
-        c.and_(default=[]),
-        c.and_(c.and_(default=False)),
-        c.and_(c.and_(default=True), c.and_(default=False)),
-        c.and_(c.LEFT == c.RIGHT, c.and_(default=False)),
-        (c.LEFT == c.RIGHT) & c.and_(default=False),
-        (c.LEFT == c.RIGHT).and_(c.and_(default=[])),
-        c.and_(c.LEFT > 0, c.RIGHT < 10, c.and_(default=False)),
+        lambda op: op(default=False),
+        lambda op: op(default=0),
+        lambda op: op(default=""),
+        lambda op: op(default=[]),
+        lambda op: c.and_(op(default=False)),
+        lambda op: c.and_(op(default=True), op(default=False)),
+        lambda op: c.and_(c.LEFT == c.RIGHT, op(default=False)),
+        lambda op: (c.LEFT == c.RIGHT) & op(default=False),
+        lambda op: (c.LEFT == c.RIGHT).and_(op(default=[])),
+        lambda op: c.and_(c.LEFT > 0, c.RIGHT < 10, op(default=False)),
     ],
 )
-def test_join_empty_and_falsy_default(how, condition):
+def test_join_empty_op_falsy_default(how, op, make_condition):
     expected_by_how = {
         "inner": [],
         "left": [(1, None), (2, None)],
@@ -1266,7 +1306,7 @@ def test_join_empty_and_falsy_default(how, condition):
         "outer": [(1, None), (2, None), (None, 2), (None, 3)],
     }
     result = (
-        c.join(c.item(0), c.item(1), condition, how=how)
+        c.join(c.item(0), c.item(1), make_condition(op), how=how)
         .as_type(list)
         .execute(([1, 2], [2, 3]))
     )
@@ -1274,15 +1314,20 @@ def test_join_empty_and_falsy_default(how, condition):
 
 
 @pytest.mark.parametrize("how", ["inner", "left", "right", "full", "outer"])
+@pytest.mark.parametrize("op", [c.and_, c.eq], ids=["and", "eq"])
 @pytest.mark.parametrize(
-    "condition",
+    "make_condition",
     [
-        c.and_(c.input_arg("flag"), c.and_(default=False)),
-        c.and_(c.and_(default=False), c.input_arg("flag")),
-        c.and_(c.LEFT == c.RIGHT, c.input_arg("flag"), c.and_(default=False)),
+        lambda op: c.and_(c.input_arg("flag"), op(default=False)),
+        lambda op: c.and_(op(default=False), c.input_arg("flag")),
+        lambda op: c.and_(
+            c.LEFT == c.RIGHT, c.input_arg("flag"), op(default=False)
+        ),
     ],
 )
-def test_join_empty_and_falsy_default_with_dynamic_pre_filter(how, condition):
+def test_join_empty_op_falsy_default_with_dynamic_pre_filter(
+    how, op, make_condition
+):
     expected_by_how = {
         "inner": [],
         "left": [(1, None), (2, None)],
@@ -1291,7 +1336,7 @@ def test_join_empty_and_falsy_default_with_dynamic_pre_filter(how, condition):
         "outer": [(1, None), (2, None), (None, 2), (None, 3)],
     }
     conv = (
-        c.join(c.item(0), c.item(1), condition, how=how)
+        c.join(c.item(0), c.item(1), make_condition(op), how=how)
         .as_type(list)
         .gen_converter()
     )
@@ -1300,16 +1345,17 @@ def test_join_empty_and_falsy_default_with_dynamic_pre_filter(how, condition):
 
 
 @pytest.mark.parametrize("how", ["inner", "left", "right", "full", "outer"])
+@pytest.mark.parametrize("op", [c.and_, c.eq], ids=["and", "eq"])
 @pytest.mark.parametrize("default", [True, 1, "x"])
-def test_join_empty_and_truthy_default(how, default):
+def test_join_empty_op_truthy_default(how, op, default):
     data = ([1, 2], [2, 3])
     expected_cross = (
         c.join(c.item(0), c.item(1), True, how=how).as_type(list).execute(data)
     )
     for cond in (
-        c.and_(default=default),
-        c.and_(c.and_(default=default)),
-        c.and_(default=default) & c.and_(default=default),
+        op(default=default),
+        c.and_(op(default=default)),
+        op(default=default) & op(default=default),
     ):
         conv = (
             c.join(c.item(0), c.item(1), cond, how=how)
@@ -1325,9 +1371,9 @@ def test_join_empty_and_truthy_default(how, default):
         .execute(data)
     )
     for cond in (
-        c.and_(c.LEFT == c.RIGHT, c.and_(default=default)),
-        (c.LEFT == c.RIGHT) & c.and_(default=default),
-        c.and_(default=default).and_(c.LEFT == c.RIGHT),
+        c.and_(c.LEFT == c.RIGHT, op(default=default)),
+        (c.LEFT == c.RIGHT) & op(default=default),
+        op(default=default).and_(c.LEFT == c.RIGHT),
     ):
         conv = (
             c.join(c.item(0), c.item(1), cond, how=how)
@@ -1336,3 +1382,54 @@ def test_join_empty_and_truthy_default(how, default):
         )
         assert conv(data) == expected_eq
         assert "if (True)" not in get_code_str(conv)
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full", "outer"])
+def test_join_single_arg_eq(how):
+    data = ([0, 1, 2], [0, 2, 3])
+    for inner in (
+        c.LEFT,
+        c.RIGHT,
+        c.LEFT < c.RIGHT,
+        True,
+        False,
+        c.LEFT == c.RIGHT,
+        c.and_(c.LEFT == c.RIGHT, c.LEFT > 0),
+    ):
+        expected = (
+            c.join(c.item(0), c.item(1), inner, how=how)
+            .as_type(list)
+            .execute(data)
+        )
+        for wrapped in (c.eq(inner), c.and_(c.eq(inner))):
+            assert (
+                c.join(c.item(0), c.item(1), wrapped, how=how)
+                .as_type(list)
+                .execute(data)
+                == expected
+            )
+
+    conv = (
+        c.join(c.item(0), c.item(1), c.eq(c.input_arg("flag")), how=how)
+        .as_type(list)
+        .gen_converter()
+    )
+    expected_conv = (
+        c.join(c.item(0), c.item(1), c.input_arg("flag"), how=how)
+        .as_type(list)
+        .gen_converter()
+    )
+    for flag in (True, False):
+        assert conv(data, flag=flag) == expected_conv(data, flag=flag)
+
+
+def test_join_deeply_nested_and():
+    condition = c.LEFT == c.RIGHT
+    for _ in range(600):
+        condition = c.and_(condition)
+    result = (
+        c.join(c.item(0), c.item(1), condition)
+        .as_type(list)
+        .execute(([1, 2], [2, 3]))
+    )
+    assert result == [(2, 2)]

@@ -2751,6 +2751,16 @@ class GeneratorItem:
         return GeneratorItem(item, *self.custom_for_params)
 
 
+def _conversion_uses_input(conversion) -> bool:
+    return isinstance(conversion, BaseConversion) and bool(
+        conversion.contents
+        & (
+            BaseConversion.ContentTypes.FUNCTION_OF_INPUT
+            | BaseConversion.ContentTypes.HIDDEN_INPUT_USAGE
+        )
+    )
+
+
 class BaseComp(BaseMethodConversion):
     """Base non-dict comprehension."""
 
@@ -2931,6 +2941,8 @@ class ListComp(BaseComp):
         return self.to_iter().as_type(callable_)
 
     def sort(self, key=None, reverse=False) -> "BaseConversion":
+        if _conversion_uses_input(reverse):
+            return super().sort(key, reverse)
         return self.to_iter().sort(key, reverse)
 
 
@@ -2961,6 +2973,8 @@ class TupleComp(BaseComp):
         return self.to_iter().as_type(callable_)
 
     def sort(self, key=None, reverse=False) -> "BaseConversion":
+        if _conversion_uses_input(reverse):
+            return super().sort(key, reverse).as_type(tuple)
         return self.to_iter().sort(key, reverse).as_type(tuple)
 
 

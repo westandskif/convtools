@@ -15,6 +15,7 @@ from ._base import (
     Namespace,
     NamespaceCtx,
     This,
+    _conversion_uses_input,
     _None,
     _none,
 )
@@ -553,8 +554,13 @@ class Grouper(BaseConversion):
     take_while = delegate_input_switching_method("take_while", True)
     drop_while = delegate_input_switching_method("drop_while", True)
     as_type = delegate_input_switching_method("as_type", True)
-    sort = delegate_input_switching_method("sort", True)
+    _delegate_sort = delegate_input_switching_method("sort", True)
     tap = delegate_input_switching_method("tap", True)
+
+    def sort(self, key=None, reverse=False) -> "BaseConversion":
+        if _conversion_uses_input(reverse):
+            return super().sort(key, reverse)
+        return self._delegate_sort(key, reverse)
 
     def gen_code_and_update_ctx(self, code_input, ctx) -> str:
         ctx["defaultdict"] = defaultdict

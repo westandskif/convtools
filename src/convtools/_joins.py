@@ -110,14 +110,20 @@ class _JoinConditions:
         if isinstance(condition, Namespace):
             condition = condition.conversion
 
-        if isinstance(condition, Eq):
-            join_conditions.consume_eq(condition)
-        elif isinstance(condition, And):
-            join_conditions.consume_and(condition)
-        else:
-            join_conditions.consume_other(condition)
+        join_conditions._consume(condition)
 
         return join_conditions
+
+    def _consume(self, condition: BaseConversion):
+        if isinstance(condition, Eq) and len(condition.args) >= 2:
+            self.consume_eq(condition)
+        elif isinstance(condition, (And, Eq)):
+            if not condition.args and not condition.default:
+                self.pre_filter.append(condition)
+            for arg in condition.args:
+                self._consume(arg)
+        else:
+            self.consume_other(condition)
 
     @classmethod
     def _get_join_deps(cls, conv: "BaseConversion") -> Set[str]:
@@ -128,9 +134,6 @@ class _JoinConditions:
         }
 
     def consume_eq(self, eq_conversion: "Eq"):
-        if not isinstance(eq_conversion, Eq) or len(eq_conversion.args) <= 1:
-            raise AssertionError
-
         if len(eq_conversion.args) > 2:
             for i in range(len(eq_conversion.args) - 1):
                 self.consume_eq(
@@ -173,23 +176,6 @@ class _JoinConditions:
                 self._add_right_filter(other)
         else:
             self.pre_filter.append(other)
-
-    def consume_and(self, and_conversion: And):
-        if not isinstance(and_conversion, And):
-            raise AssertionError
-
-        if not and_conversion.args:
-            if not and_conversion.default:
-                self.pre_filter.append(and_conversion)
-            return
-
-        for arg in and_conversion.args:
-            if isinstance(arg, Eq):
-                self.consume_eq(arg)
-            elif isinstance(arg, And):
-                self.consume_and(arg)
-            else:
-                self.consume_other(arg)
 
     @property
     def left_loop_row_name(self):
