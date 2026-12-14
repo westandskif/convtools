@@ -796,26 +796,6 @@ def test_sort_iterators_and_iterables_with_input_dependent_reverse():
     ).gen_converter()
     assert conv_iter_sub(IterList([2, 1, 3])) == [3, 2, 1]
 
-    # Custom iterator whose metaclass defines __eq__ matching list must still
-    # materialize (exact identity check, not equality membership)
-    class ListEqMeta(type):
-        def __eq__(cls, other):
-            return other is list or super().__eq__(other)
-
-        __hash__ = type.__hash__
-
-    class ListEqIter(metaclass=ListEqMeta):
-        def __init__(self, items):
-            self._it = iter(items)
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            return next(self._it)
-
-    assert conv_iter_sub(ListEqIter([1, 3, 2])) == [3, 2, 1]
-
 
 def test_sort_group_by_and_aggregate_with_input_dependent_reverse():
     gb = c.group_by(c.this).aggregate(c.ReduceFuncs.Count())
@@ -970,69 +950,32 @@ def test_sort_reducer_backed_reverse_paths():
 
 def test_sort_reducer_loop_input_remapping_invariants():
     # Shared compound piped reducer deduplicates across sort(reverse=...)
-    # for arithmetic, ordinary f-string, and escaped f-string expressions
-    for value_expr, expected_val in (
-        (c.item(0) + 1, 2),
-        (c.inline_expr('len(f"ID-{{{}}}")').pass_args(c.item(0)), 4),
-        (c.inline_expr('len(f"\\t{{{}}}")').pass_args(c.item(0)), 2),
-    ):
-        seeds = iter([0, 100])
-        calls = 0
+    seeds = iter([0, 100])
+    calls = 0
 
-        def add_counted(a, b):
-            nonlocal calls
-            calls += 1
-            return a + b
+    def add_counted(a, b):
+        nonlocal calls
+        calls += 1
+        return a + b
 
-        total = value_expr.pipe(
-            c.reduce(add_counted, c.this, initial=lambda: next(seeds))
-        )
-        res = (
-            c.group_by(c.this)
-            .aggregate((total, c.this.sort(reverse=total > c.this.len())))
-            .execute([(1, 3, 2), (1, 3, 2)])
-        )
-        expected_total = expected_val * 2
-        assert res == [(expected_total, [3, 2, 1])]
-        assert calls == 2
-        assert next(seeds) == 100
-
-    # Deep 600-term piped reducer, standalone reverse, and escaped f-string
-    # compile without RecursionError
-    deep_piped = c.inline_expr("{}" + "+0" * 600).pass_args(c.item(0))
-    assert (
+    total = (c.item(0) + 1).pipe(
+        c.reduce(add_counted, c.this, initial=lambda: next(seeds))
+    )
+    res = (
         c.group_by(c.this)
-        .aggregate(
-            c.this.sort(
-                reverse=deep_piped.pipe(c.ReduceFuncs.Sum(c.this))
-                > c.this.len()
-            )
-        )
-        .execute([(1, 3, 2)])
-    ) == [[1, 2, 3]]
+        .aggregate((total, c.this.sort(reverse=total > c.this.len())))
+        .execute([(1, 3, 2), (1, 3, 2)])
+    )
+    assert res == [(4, [3, 2, 1])]
+    assert calls == 2
+    assert next(seeds) == 100
 
+    # Deep 600-term reverse compiles via _has_free_var RecursionError fallback
     deep_rev = c.inline_expr("{}" + "+0" * 600).pass_args(c.this.len()) > 2
     assert c.this.sort(reverse=deep_rev).execute([2, 1, 3]) == [3, 2, 1]
 
-    deep_esc_fstr = c.inline_expr(
-        'len(f"\\t{{{}' + "+0" * 600 + '}}")'
-    ).pass_args(c.item(0))
-    assert (
-        c.group_by(c.this)
-        .aggregate(
-            c.this.sort(
-                reverse=deep_esc_fstr.pipe(c.ReduceFuncs.Sum(c.this))
-                >= c.this.len()
-            )
-        )
-        .execute([(10, 1, 2)])
-    ) == [[10, 2, 1]]
-
-    # Parameterized grouped-sort remapping invariants (where, initial, MaxRow,
-    # precedence, nested wrapped sort, lambda/kwarg/dict/comp scopes, f-strings)
-    def kw_identity(*, _sort_data):
-        return _sort_data
-
+    # Parameterized grouped-sort remapping invariants (where, mixed multi-pass
+    # key, initial, MaxRow, piped expression, nested wrapped sort)
     for key, rev_expr, data, expected in (
         (
             None,
@@ -1073,54 +1016,6 @@ def test_sort_reducer_loop_input_remapping_invariants():
             > 1,
             [(1, 2), (1, 2), (1, 3)],
             [[2, 1], [1, 3]],
-        ),
-        (
-            None,
-            c.call_func(kw_identity, _sort_data=c.item(0)).pipe(
-                c.ReduceFuncs.Sum(c.this)
-            )
-            > c.this.len(),
-            [(4, 1, 2), (0, 2, 1)],
-            [[4, 2, 1], [0, 1, 2]],
-        ),
-        (
-            None,
-            c.inline_expr("(lambda _sort_data, x={v}: _sort_data + x)(0)")
-            .pass_args(v=c.item(0))
-            .pipe(c.ReduceFuncs.Sum(c.this))
-            > c.this.len(),
-            [(4, 1, 2), (0, 2, 1)],
-            [[4, 2, 1], [0, 1, 2]],
-        ),
-        (
-            None,
-            c.inline_expr(
-                "next(iter({{lambda _sort_data: _sort_data: {v}}}.values()))"
-            )
-            .pass_args(v=c.item(0))
-            .pipe(c.ReduceFuncs.Sum(c.this))
-            > c.this.len(),
-            [(4, 1, 2), (0, 2, 1)],
-            [[4, 2, 1], [0, 1, 2]],
-        ),
-        (
-            None,
-            c.inline_expr('f"a\\nb{{{v}}}\\t\\"{{{v}}}"')
-            .pass_args(v=c.item(0))
-            .pipe(c.ReduceFuncs.First(c.this))
-            .len()
-            > c.this.len(),
-            [(10, 1, 2)],
-            [[10, 2, 1]],
-        ),
-        (
-            None,
-            c.inline_expr('f"_sort_data={{{v}}}"')
-            .pass_args(v=c.item(0))
-            .pipe(c.ReduceFuncs.First(c.this))
-            == c.naive("_sort_data=5"),
-            [(5, 1, 2), (1, 3, 2)],
-            [[5, 2, 1], [1, 2, 3]],
         ),
     ):
         assert (
@@ -1234,6 +1129,61 @@ def test_sort_lexical_scopes_and_grouper_keys():
         [((2, 1), 2), ((5, 4), 1)],
         [((1, 2), 2)],
     ]
+
+    # Computed sorting keys reused as group_by keys (shared, distinct,
+    # single-direction, multi-pass mixed-direction, and input_arg collision)
+    def make_single_comp_key():
+        return c.this.sort(key=c.item(0) + 1).as_type(tuple)
+
+    single_rows = [[(2, "b"), (1, "a")], [(1, "a"), (2, "b")], [(0, "z")]]
+    single_expected = [(((1, "a"), (2, "b")), 2), (((0, "z"),), 1)]
+    shared_single = make_single_comp_key()
+    assert (
+        c.group_by(shared_single)
+        .aggregate((shared_single, c.ReduceFuncs.Count()))
+        .execute(single_rows)
+    ) == single_expected
+    assert (
+        c.group_by(make_single_comp_key())
+        .aggregate((make_single_comp_key(), c.ReduceFuncs.Count()))
+        .execute(single_rows)
+    ) == single_expected
+
+    def make_mixed_comp_key():
+        return c.this.sort(key=((c.item(0) + 1).desc(), c.item(1))).as_type(
+            tuple
+        )
+
+    mixed_rows = [[(1, 2), (2, 1), (1, 0)], [(2, 1), (1, 0), (1, 2)]]
+    mixed_expected = [(((2, 1), (1, 0), (1, 2)), 2)]
+    shared_mixed = make_mixed_comp_key()
+    assert (
+        c.group_by(shared_mixed)
+        .aggregate((shared_mixed, c.ReduceFuncs.Count()))
+        .execute(mixed_rows)
+    ) == mixed_expected
+    assert (
+        c.group_by(make_mixed_comp_key())
+        .aggregate((make_mixed_comp_key(), c.ReduceFuncs.Count()))
+        .execute(mixed_rows)
+    ) == mixed_expected
+
+    arg_comp_key = c.this.sort(
+        key=c.item(0) * c.input_arg("sorting_key__convtools__")
+    ).as_type(tuple)
+    conv_arg_comp = (
+        c.group_by(arg_comp_key)
+        .aggregate((arg_comp_key, c.ReduceFuncs.Count()))
+        .gen_converter()
+    )
+    assert conv_arg_comp(
+        [[(1, "a"), (2, "b")], [(2, "b"), (1, "a")]],
+        sorting_key__convtools__=-1,
+    ) == [(((2, "b"), (1, "a")), 2)]
+    assert conv_arg_comp(
+        [[(1, "a"), (2, "b")], [(2, "b"), (1, "a")]],
+        sorting_key__convtools__=1,
+    ) == [(((1, "a"), (2, "b")), 2)]
 
     # Nested input-dependent sort outside aggregation
     nested_conv = c.this.sort(

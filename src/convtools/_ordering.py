@@ -173,7 +173,7 @@ class SortingKeyConversion(BaseConversion):
         if not self.ignore_hints and not self.desc_via_reverse:
             ctx["ReversedOrdering"] = ReversedOrdering
         wrapper_name = self.gen_random_name("sorting_key_wrapper", ctx)
-        converter_name = self.gen_random_name("sorting_key", ctx)
+        converter_name = "sorting_key__convtools__"
         function_ctx = self.as_function_ctx(ctx)
 
         with function_ctx:
