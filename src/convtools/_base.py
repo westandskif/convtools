@@ -3861,6 +3861,31 @@ class PipeConversion(BaseConversion):
 
     def gen_code_and_update_ctx(self, code_input, ctx):
         if self.to_be_inlined:
+            managers = ctx.get("current_reduce_manager")
+            if managers and self.where.contents & self.ContentTypes.REDUCER:
+                reduce_manager = managers[-1]
+                loop_input = reduce_manager.resolve_loop_input(code_input)
+                if loop_input != code_input:
+                    loop_what_code = self.what.gen_code_and_update_ctx(
+                        loop_input, ctx
+                    )
+                    if (
+                        self.where.self_content_type
+                        & self.ContentTypes.REDUCER
+                    ):
+                        with reduce_manager.input_remap(
+                            loop_what_code, loop_what_code
+                        ):
+                            return self.where.gen_code_and_update_ctx(
+                                loop_what_code, ctx
+                            )
+                    what_code = self.what.gen_code_and_update_ctx(
+                        code_input, ctx
+                    )
+                    with reduce_manager.input_remap(what_code, loop_what_code):
+                        return self.where.gen_code_and_update_ctx(
+                            what_code, ctx
+                        )
             what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
             where_code = self.where.gen_code_and_update_ctx(what_code, ctx)
             if (

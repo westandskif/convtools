@@ -199,6 +199,7 @@ class BaseReducer(BaseConversion):
                 "reducer expressions"
             )
         reduce_manager: "ReduceManager" = managers[-1]
+        loop_code_input = reduce_manager.resolve_loop_input(code_input)
 
         # each reducer argument is its own label scope (user arguments
         # compiled by option callables, e.g. ArraySorted key, open their
@@ -207,7 +208,7 @@ class BaseReducer(BaseConversion):
         if not isinstance(self.where, _None):
             with reduce_manager.label_scope():
                 where_code = self.where.gen_code_and_update_ctx(
-                    code_input, ctx
+                    loop_code_input, ctx
                 )
 
         works_with_not_none_only = self.get_option(
@@ -218,7 +219,7 @@ class BaseReducer(BaseConversion):
         for index, expression in enumerate(self.expressions):
             with reduce_manager.label_scope():
                 expression_code = expression.gen_code_and_update_ctx(
-                    code_input, ctx
+                    loop_code_input, ctx
                 )
             value_codes.append(expression_code)
             not_none_flags.append(
@@ -232,7 +233,7 @@ class BaseReducer(BaseConversion):
         if not isinstance(self.initial, _None) and self.internals_are_public:
             with reduce_manager.label_scope():
                 initial_code = self.initial.gen_code_and_update_ctx(
-                    code_input, ctx
+                    loop_code_input, ctx
                 )
             prepare_first_lines = (
                 "%(result)s = {}".format(initial_code.replace("%", "%%")),
@@ -255,7 +256,7 @@ class BaseReducer(BaseConversion):
             not_none_flags=tuple(not_none_flags),
             prepare_first_lines=prepare_first_lines,
             reduce_lines=reduce_lines,
-            row_code=code_input,
+            row_code=loop_code_input,
         )
         new_code_input = reduce_manager.add_reducer_code(record)
 

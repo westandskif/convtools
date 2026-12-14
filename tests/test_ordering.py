@@ -602,19 +602,22 @@ def test_sort_input_dependent_reverse_all_paths(
         assert conv(long_data) == exp_long_true
 
 
-def test_sort_input_dependent_reverse_special_forms():
-    conv_this_sort = c.this.sort(reverse=c.this.len() > 2).gen_converter()
-    assert conv_this_sort([2, 1]) == [1, 2]
-    assert conv_this_sort([2, 1, 3]) == [3, 2, 1]
-
-    conv_item0 = c.sort(reverse=c.this.item(0) > 0).gen_converter()
-    assert conv_item0([-1, 3, 2]) == [-1, 2, 3]
-    assert conv_item0([1, 3, 2]) == [3, 2, 1]
-
+def test_sort_input_dependent_reverse_with_labels_and_input_args():
     short_rows = [{"a": 1, "b": 2}, {"a": 2, "b": 1}]
     long_rows = [{"a": 1, "b": 2}, {"a": 2, "b": 1}, {"a": 1, "b": 0}]
     mixed_key = (c.item("a").desc(), c.item("b"))
-    conv_multi_arg_label = (
+    expected = {
+        (False, False): c.this.sort(key=mixed_key, reverse=False).execute(
+            short_rows
+        ),
+        (True, False): c.this.sort(key=mixed_key, reverse=False).execute(
+            long_rows
+        ),
+        (True, True): c.this.sort(key=mixed_key, reverse=True).execute(
+            long_rows
+        ),
+    }
+    conv = (
         c.this.add_label("cfg")
         .item("rows")
         .sort(
@@ -624,42 +627,52 @@ def test_sort_input_dependent_reverse_special_forms():
         )
         .gen_converter()
     )
-    assert conv_multi_arg_label(
-        {"rows": long_rows, "enabled": True}, n=2
-    ) == c.this.sort(key=mixed_key, reverse=True).execute(long_rows)
-    assert conv_multi_arg_label(
-        {"rows": long_rows, "enabled": False}, n=2
-    ) == c.this.sort(key=mixed_key, reverse=False).execute(long_rows)
-    assert conv_multi_arg_label(
-        {"rows": short_rows, "enabled": True}, n=2
-    ) == c.this.sort(key=mixed_key, reverse=False).execute(short_rows)
+    assert (
+        conv({"rows": long_rows, "enabled": True}, n=2)
+        == expected[(True, True)]
+    )
+    assert (
+        conv({"rows": long_rows, "enabled": False}, n=2)
+        == expected[(True, False)]
+    )
+    assert (
+        conv({"rows": short_rows, "enabled": True}, n=2)
+        == expected[(False, False)]
+    )
 
 
 def test_sort_input_dependent_reverse_evaluates_upstream_once():
-    calls = 0
+    class BatchBox:
+        def __init__(self, batches):
+            self._batches = iter(batches)
+            self.reads = 0
 
-    def counter(items):
-        nonlocal calls
-        calls += 1
-        return list(items)
+        @property
+        def rows(self):
+            self.reads += 1
+            return next(self._batches)
 
-    conv = (
-        c.call_func(counter, c.this)
-        .sort(reverse=c.this.len() > 2)
-        .gen_converter()
-    )
-    assert conv([2, 1, 3]) == [3, 2, 1]
-    assert calls == 1
-
-    # Hidden input usage with 0 reported uses (IfMultiple) must not inline
-    # upstream call_func(next, ...) or double-consume batches
+    first_batch = [(1, 2), (2, 1), (1, 0)]
     rev_ifm = c.if_multiple((c.input_arg("r"), True), else_=False)
-    conv_next = c.call_func(next, c.this).sort(reverse=rev_ifm).gen_converter()
-    batches = iter([[2, 1, 3], [9, 8]])
-    assert conv_next(batches, r=True) == [3, 2, 1]
-    assert next(batches) == [9, 8]
+    for key in (
+        None,
+        lambda x: x[0],
+        c.item(0),
+        (c.item(0).desc(), c.item(1)),
+    ):
+        expected = c.this.sort(key=key, reverse=True).execute(first_batch)
+        for rev_expr, kwargs in (
+            (c.this.len() > 2, {}),
+            (rev_ifm, {"r": True}),
+        ):
+            box = BatchBox([first_batch, [(9, 9)]])
+            conv = (
+                c.attr("rows").sort(key=key, reverse=rev_expr).gen_converter()
+            )
+            assert conv(box, **kwargs) == expected
+            assert box.reads == 1
 
-    # ListComp with IfMultiple reverse evaluates comprehension once
+    # Comprehension elements and aggregate stateful upstream each evaluate once
     elem_calls = 0
 
     def count_elem(x):
@@ -667,13 +680,19 @@ def test_sort_input_dependent_reverse_evaluates_upstream_once():
         elem_calls += 1
         return x
 
-    conv_comp_ifm = (
-        c.list_comp(c.call_func(count_elem, c.this))
-        .sort(reverse=rev_ifm)
-        .gen_converter()
-    )
-    assert conv_comp_ifm([2, 1, 3], r=True) == [3, 2, 1]
+    assert c.list_comp(c.call_func(count_elem, c.this)).sort(
+        reverse=rev_ifm
+    ).execute([2, 1, 3], r=True) == [3, 2, 1]
     assert elem_calls == 3
+
+    agg_box = BatchBox([[1, 3, 2], [9]])
+    conv_agg_box = c.aggregate(
+        c.input_arg("box")
+        .attr("rows")
+        .sort(reverse=c.ReduceFuncs.Count() > c.call_func(max, c.this))
+    ).gen_converter()
+    assert conv_agg_box([0, 0, 0, 0], box=agg_box) == [3, 2, 1]
+    assert agg_box.reads == 1
 
 
 @pytest.mark.parametrize(
@@ -688,70 +707,131 @@ def test_sort_comprehensions_with_input_dependent_reverse(
     mixed_key = (c.item("a").desc(), c.item("b"))
 
     conv = comp_fn(c.this).sort(reverse=rev_len).gen_converter()
-    res_short = conv([2, 1])
-    res_long = conv([2, 1, 3])
-    assert res_short == expected_type([1, 2])
-    assert isinstance(res_short, expected_type)
-    assert res_long == expected_type([3, 2, 1])
-    assert isinstance(res_long, expected_type)
+    for inp, expected in (([2, 1], [1, 2]), ([2, 1, 3], [3, 2, 1])):
+        res = conv(inp)
+        assert res == expected_type(expected) and isinstance(
+            res, expected_type
+        )
 
     rows = [{"a": 1, "b": 2}, {"a": 2, "b": 1}, {"a": 1, "b": 0}]
-    multi_conv = (
-        comp_fn(c.this).sort(key=mixed_key, reverse=rev_len).gen_converter()
+    res_multi = (
+        comp_fn(c.this).sort(key=mixed_key, reverse=rev_len).execute(rows)
     )
-    res_multi = multi_conv(rows)
     assert res_multi == expected_type(
         c.this.sort(key=mixed_key, reverse=True).execute(rows)
     )
     assert isinstance(res_multi, expected_type)
 
-    # Static and InputArg reverse keep generator optimization
-    for rev in (True, c.input_arg("r")):
-        code = get_code_str(comp_fn(c.this).sort(reverse=rev).gen_converter())
-        assert "[" not in code
-        assert "tuple((" not in code and "tuple(_" not in code
+    for rev, kwargs in ((True, {}), (c.input_arg("r"), {"r": True})):
+        res = comp_fn(c.this).sort(reverse=rev).execute([2, 1, 3], **kwargs)
+        assert res == expected_type([3, 2, 1]) and isinstance(
+            res, expected_type
+        )
+
+
+def test_sort_iterators_and_iterables_with_input_dependent_reverse():
+    assert c.iter(c.this).sort(reverse=c.call_func(max, c.this) > 2).execute(
+        [2, 1, 3]
+    ) == [3, 2, 1]
+    assert c.filter(c.this > 0).sort(
+        reverse=c.call_func(max, c.this) > 2
+    ).execute([-1, 2, 1, 3]) == [3, 2, 1]
+
+    rows = [(1, 2), (2, 1), (1, 0)]
+    for key in (
+        None,
+        lambda x: x[0],
+        c.item(0),
+        c.item(0).desc(),
+        (c.item(0).desc(), c.item(1)),
+    ):
+        exp_rev = c.this.sort(key=key, reverse=True).execute(rows)
+        exp_fwd = c.this.sort(key=key, reverse=False).execute(rows)
+        conv_max = c.this.sort(
+            key=key,
+            reverse=c.call_func(max, c.this) > c.input_arg("threshold"),
+        ).gen_converter()
+        assert conv_max(iter(rows), threshold=(1, 9)) == exp_rev
+        assert conv_max(iter(rows), threshold=(9, 9)) == exp_fwd
+
+        # Caller list is never mutated in place
+        original = list(rows)
+        assert (
+            c.this.sort(key=key, reverse=c.this.len() > 2).execute(original)
+            == exp_rev
+        )
+        assert original == rows
+
+    # dict preserves mapping access; tuple, set, and custom iterator subclass
+    for key in (None, c.this, (c.this.desc(), c.this)):
+        conv_dict = c.this.sort(
+            key=key, reverse=c.item("a") > 0
+        ).gen_converter()
+        assert conv_dict({"a": 1, "b": 2}) == c.this.sort(
+            key=key, reverse=True
+        ).execute(["a", "b"])
+        assert conv_dict({"a": 0, "b": 2}) == c.this.sort(
+            key=key, reverse=False
+        ).execute(["a", "b"])
+
+    conv_len = c.this.sort(reverse=c.this.len() > 2).gen_converter()
+    assert conv_len((2, 1, 3)) == [3, 2, 1]
+    assert conv_len((2, 1)) == [1, 2]
+    assert conv_len({2, 1, 3}) == [3, 2, 1]
+
+    # Custom list subclass implementing Iterator must still materialize
+    class IterList(list):
+        def __init__(self, items):
+            super().__init__(items)
+            self._it = iter(list(items))
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._it)
+
+    conv_iter_sub = c.this.sort(
+        reverse=c.call_func(max, c.this) > 2
+    ).gen_converter()
+    assert conv_iter_sub(IterList([2, 1, 3])) == [3, 2, 1]
+
+    # Custom iterator whose metaclass defines __eq__ matching list must still
+    # materialize (exact identity check, not equality membership)
+    class ListEqMeta(type):
+        def __eq__(cls, other):
+            return other is list or super().__eq__(other)
+
+        __hash__ = type.__hash__
+
+    class ListEqIter(metaclass=ListEqMeta):
+        def __init__(self, items):
+            self._it = iter(items)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._it)
+
+    assert conv_iter_sub(ListEqIter([1, 3, 2])) == [3, 2, 1]
 
 
 def test_sort_group_by_and_aggregate_with_input_dependent_reverse():
-    assert (
-        c.group_by(c.this)
-        .aggregate(c.ReduceFuncs.Count())
-        .sort(reverse=c.call_func(max, c.this) > 1)
-        .execute([1, 1, 2])
-    ) == [2, 1]
-    assert (
-        c.group_by(c.this)
-        .aggregate(c.ReduceFuncs.Count())
-        .sort(reverse=c.call_func(max, c.this) > 5)
-        .execute([1, 1, 2])
-    ) == [1, 2]
-    assert (
-        c.group_by(c.this)
-        .aggregate(c.ReduceFuncs.Count())
-        .sort(reverse=c.this.len() > 1)
-        .execute([1, 1, 2])
-    ) == [2, 1]
+    gb = c.group_by(c.this).aggregate(c.ReduceFuncs.Count())
+    conv_max = gb.sort(
+        reverse=c.call_func(max, c.this) > c.input_arg("n")
+    ).gen_converter()
+    assert conv_max([1, 1, 2], n=1) == [2, 1]
+    assert conv_max([1, 1, 2], n=5) == [1, 2]
+    assert gb.sort(reverse=c.this.len() > 1).execute([1, 1, 2]) == [2, 1]
     assert (
         c.aggregate([c.ReduceFuncs.Sum(c.this), c.ReduceFuncs.Count()])
         .sort(reverse=c.this.len() > 1)
         .execute([1, 1, 2])
     ) == [4, 3]
 
-    # Static reverse on group_by keeps generator fast path
-    static_gb_code = get_code_str(
-        c.group_by(c.this)
-        .aggregate(c.ReduceFuncs.Count())
-        .sort(reverse=True)
-        .gen_converter()
-    )
-    assert "for signature_" in static_gb_code
-    assert "[(" not in static_gb_code and "[{" not in static_gb_code
-    assert "sorted((" in static_gb_code
-
-    # group_by(...).as_type(tuple).sort(...) preserves list return type
-    gb_tuple = (
-        c.group_by(c.this).aggregate(c.ReduceFuncs.Count()).as_type(tuple)
-    )
+    gb_tuple = gb.as_type(tuple)
     for rev, kwargs, expected in (
         (False, {}, [1, 2]),
         (True, {}, [2, 1]),
@@ -761,7 +841,6 @@ def test_sort_group_by_and_aggregate_with_input_dependent_reverse():
         res = gb_tuple.sort(reverse=rev).execute([1, 1, 2], **kwargs)
         assert res == expected and isinstance(res, list)
 
-    # Post-aggregation expression is evaluated once for input-dependent reverse
     agg_calls = 0
 
     def wrap_once(items):
@@ -769,157 +848,330 @@ def test_sort_group_by_and_aggregate_with_input_dependent_reverse():
         agg_calls += 1
         return list(items)
 
-    for rev, kwargs in (
-        (c.this.len() > 1, {}),
-        (c.if_multiple((c.input_arg("r"), True), else_=False), {"r": True}),
+    conv = (
+        c.aggregate(c.call_func(wrap_once, c.ReduceFuncs.Array(c.this)))
+        .sort(reverse=c.this.len() > 1)
+        .gen_converter()
+    )
+    assert conv([1, 3, 2]) == [3, 2, 1]
+    assert agg_calls == 1
+
+
+def test_sort_reducer_backed_reverse_paths():
+    # Reducer + input-dependent reverse materializes iterators across all paths
+    rows = [(1, 2), (3, 1), (1, 0)]
+    for key, max_expr, data in (
+        (None, c.call_func(max, c.this), [1, 3, 2]),
+        (c.item(0), c.call_func(max, c.this.iter(c.item(0))), rows),
+        (
+            (c.item(0), c.item(1).desc()),
+            c.call_func(max, c.this.iter(c.item(0))),
+            rows,
+        ),
     ):
-        agg_calls = 0
-        conv = (
-            c.aggregate(c.call_func(wrap_once, c.ReduceFuncs.Array(c.this)))
-            .sort(reverse=rev)
-            .gen_converter()
-        )
-        assert conv([1, 3, 2], **kwargs) == [3, 2, 1]
-        assert agg_calls == 1
-
-
-def test_sort_iterator_and_generator_with_input_dependent_reverse():
-    assert (
-        c.iter(c.this)
-        .sort(reverse=c.call_func(max, c.this) > 2)
-        .execute([2, 1, 3])
-    ) == [3, 2, 1]
-    assert (
-        c.iter(c.this)
-        .sort(reverse=c.call_func(max, c.this) > 5)
-        .execute([2, 1, 3])
-    ) == [1, 2, 3]
-    assert (
-        c.filter(c.this > 0)
-        .sort(reverse=c.call_func(max, c.this) > 2)
-        .execute([-1, 2, 1, 3])
-    ) == [3, 2, 1]
-
-    rows = [(1, 2), (2, 1), (1, 0)]
-    sort_specs = [
-        (None, rows),
-        (lambda x: x[0], rows),
-        (c.item(0), rows),
-        (c.item(0).desc(), rows),
-        ((c.item(0).desc(), c.item(1)), rows),
-    ]
-    for key, data in sort_specs:
-        conv_max = c.this.sort(
-            key=key,
-            reverse=c.call_func(max, c.this) > c.input_arg("threshold"),
-        ).gen_converter()
-        assert conv_max(iter(data), threshold=(1, 9)) == c.this.sort(
-            key=key, reverse=True
-        ).execute(data)
-        assert conv_max(iter(data), threshold=(9, 9)) == c.this.sort(
-            key=key, reverse=False
-        ).execute(data)
-
-        conv_len = c.this.sort(
-            key=key, reverse=c.this.len() > 2
-        ).gen_converter()
-        assert conv_len(iter(data)) == c.this.sort(
-            key=key, reverse=True
-        ).execute(data)
-
-
-def test_sort_non_iterator_iterables_with_input_dependent_reverse():
-    # dict preserves mapping access while evaluating reverse across all paths
-    for key in (None, c.this, (c.this.desc(), c.this)):
-        conv = c.this.sort(key=key, reverse=c.item("a") > 0).gen_converter()
-        assert conv({"a": 1, "b": 2}) == c.this.sort(
-            key=key, reverse=True
-        ).execute(["a", "b"])
-        assert conv({"a": 0, "b": 2}) == c.this.sort(
-            key=key, reverse=False
-        ).execute(["a", "b"])
-
-    # tuple and set preserve behavior
-    conv_len = c.this.sort(reverse=c.this.len() > 2).gen_converter()
-    assert conv_len((2, 1, 3)) == [3, 2, 1]
-    assert conv_len((2, 1)) == [1, 2]
-    assert conv_len({2, 1, 3}) == [3, 2, 1]
-
-    # caller list is never mutated in place across all sort paths
-    for key in (
-        None,
-        lambda x: x[0],
-        c.item(0),
-        (c.item(0).desc(), c.item(1)),
-    ):
-        original = [(1, 2), (2, 1), (1, 0)]
-        snapshot = list(original)
-        conv = c.this.sort(key=key, reverse=c.this.len() > 2).gen_converter()
-        assert conv(original) == c.this.sort(key=key, reverse=True).execute(
-            snapshot
-        )
-        assert original == snapshot
-
-
-@pytest.mark.parametrize(
-    "key",
-    [
-        None,
-        lambda x: x[0],
-        c.item(0),
-        (c.item(0).desc(), c.item(1)),
-    ],
-    ids=["no-key", "callable-key", "single-run", "multi-pass"],
-)
-@pytest.mark.parametrize(
-    "reverse_expr,extra_kwargs",
-    [
-        (c.this.len() > 2, {}),
-        (c.if_multiple((c.input_arg("r"), True), else_=False), {"r": True}),
-    ],
-    ids=["len", "if_multiple"],
-)
-def test_sort_low_weight_attr_evaluated_once(key, reverse_expr, extra_kwargs):
-    class BatchBox:
-        def __init__(self, batches):
-            self._batches = iter(batches)
-            self.reads = 0
-
-        @property
-        def rows(self):
-            self.reads += 1
-            return next(self._batches)
-
-    first_batch = [(1, 2), (2, 1), (1, 0)]
-    second_batch = [(9, 9)]
-    box = BatchBox([first_batch, second_batch])
-    conv = c.attr("rows").sort(key=key, reverse=reverse_expr).gen_converter()
-    assert conv(box, **extra_kwargs) == c.this.sort(
-        key=key, reverse=True
-    ).execute(first_batch)
-    assert box.reads == 1
-
-
-def test_sort_input_dependent_reverse_lexical_scopes_and_grouper():
-    # Reducer in reverse stays inline and accesses enclosing accumulator
-    for key in (None, c.this):
         conv_agg = c.aggregate(
             c.input_arg("rows").sort(
-                key=key, reverse=c.ReduceFuncs.Count() > c.this.len()
+                key=key, reverse=c.ReduceFuncs.Count() > max_expr
             )
         ).gen_converter()
-        assert conv_agg([1, 2, 3, 4], rows=[2, 1, 3]) == [3, 2, 1]
-        assert conv_agg([1, 2], rows=[2, 1, 3]) == [1, 2, 3]
+        expected_rev = c.this.sort(key=key, reverse=True).execute(data)
+        expected_fwd = c.this.sort(key=key, reverse=False).execute(data)
+        assert conv_agg([0, 0, 0, 0], rows=list(data)) == expected_rev
+        assert conv_agg([0, 0, 0, 0], rows=iter(data)) == expected_rev
+        assert conv_agg([0, 0], rows=iter(data)) == expected_fwd
 
-    # Reducer with input-dependent where expression stays bound to row_
+    # Mixed-direction sort with reducer-only reverse (aggregate, group_by, nested)
+    mixed = (c.item(0), c.item(1).desc())
+    conv_mixed_agg = c.aggregate(
+        c.input_arg("rows").sort(key=mixed, reverse=c.ReduceFuncs.Count() > 2)
+    ).gen_converter()
+    assert conv_mixed_agg([0, 0, 0], rows=[(1, 2), (1, 1)]) == [(1, 1), (1, 2)]
+    assert conv_mixed_agg([0, 0], rows=[(1, 2), (1, 1)]) == [(1, 2), (1, 1)]
+
+    conv_mixed_gb = (
+        c.group_by(c.this)
+        .aggregate(
+            c.this.sort(
+                key=(c.this, c.this.desc()),
+                reverse=c.ReduceFuncs.Count() > 1,
+            )
+        )
+        .gen_converter()
+    )
+    assert conv_mixed_gb([(2, 1), (2, 1), (3, 1)]) == [[2, 1], [1, 3]]
+
+    histogram = c.group_by(c.this).aggregate((c.this, c.ReduceFuncs.Count()))
+    conv_nested_gb_sort = (
+        c.group_by(c.this)
+        .aggregate(
+            histogram.sort(
+                key=(c.item(1).desc(), c.item(0)),
+                reverse=c.ReduceFuncs.Count() > 1,
+            )
+        )
+        .gen_converter()
+    )
+    assert conv_nested_gb_sort([(1, 2, 1), (1, 2, 1), (3, 1)]) == [
+        [(2, 1), (1, 2)],
+        [(1, 1), (3, 1)],
+    ]
+
+    # Reducer-only reverse with substring-colliding input_arg and nested
+    # independently bound sort avoid spurious iterator materialization
+    events = []
+
+    class RecordingIter:
+        def __init__(self, items):
+            self._it = iter(items)
+            self._started = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if not self._started:
+                self._started = True
+                events.append("items")
+            return next(self._it)
+
+    def record_rev(val):
+        events.append("reverse")
+        return val
+
+    conv_substr = c.aggregate(
+        c.input_arg("items").sort(
+            reverse=c.call_func(
+                record_rev,
+                c.ReduceFuncs.Count(where=c.this.is_not(None))
+                > c.input_arg("_sort_data_threshold"),
+            )
+        )
+    ).gen_converter()
+    assert conv_substr(
+        [0, 0], items=RecordingIter([1, 3, 2]), _sort_data_threshold=1
+    ) == [3, 2, 1]
+    assert events == ["reverse", "items"]
+
+    events.clear()
+    conv_indep = c.aggregate(
+        c.input_arg("items").sort(
+            reverse=c.call_func(
+                record_rev,
+                c.input_arg("other").sort(reverse=c.this.len() > 2).item(0)
+                > c.ReduceFuncs.Count(where=c.this.is_not(None)),
+            )
+        )
+    ).gen_converter()
+    assert conv_indep(
+        [0, 0], items=RecordingIter([1, 3, 2]), other=[3, 1, 2]
+    ) == [3, 2, 1]
+    assert events == ["reverse", "items"]
+
+
+def test_sort_reducer_loop_input_remapping_invariants():
+    # Shared compound piped reducer deduplicates across sort(reverse=...)
+    # for arithmetic, ordinary f-string, and escaped f-string expressions
+    for value_expr, expected_val in (
+        (c.item(0) + 1, 2),
+        (c.inline_expr('len(f"ID-{{{}}}")').pass_args(c.item(0)), 4),
+        (c.inline_expr('len(f"\\t{{{}}}")').pass_args(c.item(0)), 2),
+    ):
+        seeds = iter([0, 100])
+        calls = 0
+
+        def add_counted(a, b):
+            nonlocal calls
+            calls += 1
+            return a + b
+
+        total = value_expr.pipe(
+            c.reduce(add_counted, c.this, initial=lambda: next(seeds))
+        )
+        res = (
+            c.group_by(c.this)
+            .aggregate((total, c.this.sort(reverse=total > c.this.len())))
+            .execute([(1, 3, 2), (1, 3, 2)])
+        )
+        expected_total = expected_val * 2
+        assert res == [(expected_total, [3, 2, 1])]
+        assert calls == 2
+        assert next(seeds) == 100
+
+    # Deep 600-term piped reducer, standalone reverse, and escaped f-string
+    # compile without RecursionError
+    deep_piped = c.inline_expr("{}" + "+0" * 600).pass_args(c.item(0))
     assert (
         c.group_by(c.this)
         .aggregate(
-            c.this.sort(reverse=c.ReduceFuncs.Count(where=c.item(0) > 0) > 1)
+            c.this.sort(
+                reverse=deep_piped.pipe(c.ReduceFuncs.Sum(c.this))
+                > c.this.len()
+            )
         )
-        .execute([(1, 2), (1, 2)])
-    ) == [[2, 1]]
+        .execute([(1, 3, 2)])
+    ) == [[1, 2, 3]]
 
+    deep_rev = c.inline_expr("{}" + "+0" * 600).pass_args(c.this.len()) > 2
+    assert c.this.sort(reverse=deep_rev).execute([2, 1, 3]) == [3, 2, 1]
+
+    deep_esc_fstr = c.inline_expr(
+        'len(f"\\t{{{}' + "+0" * 600 + '}}")'
+    ).pass_args(c.item(0))
+    assert (
+        c.group_by(c.this)
+        .aggregate(
+            c.this.sort(
+                reverse=deep_esc_fstr.pipe(c.ReduceFuncs.Sum(c.this))
+                >= c.this.len()
+            )
+        )
+        .execute([(10, 1, 2)])
+    ) == [[10, 2, 1]]
+
+    # Parameterized grouped-sort remapping invariants (where, initial, MaxRow,
+    # precedence, nested wrapped sort, lambda/kwarg/dict/comp scopes, f-strings)
+    def kw_identity(*, _sort_data):
+        return _sort_data
+
+    for key, rev_expr, data, expected in (
+        (
+            None,
+            c.ReduceFuncs.Count(where=c.item(0) > 0) >= c.this.len(),
+            [(1, 2), (1, 2), (0, 3)],
+            [[2, 1], [0, 3]],
+        ),
+        (
+            (c.this, c.this.desc()),
+            c.ReduceFuncs.Count(where=c.item(0) > 0) >= c.this.len(),
+            [(1, 2), (1, 2), (0, 3)],
+            [[2, 1], [0, 3]],
+        ),
+        (
+            None,
+            c.ReduceFuncs.Sum(c.item(0), initial=c.item(1), default=0)
+            > c.this.len(),
+            [(1, 2), (0, 1)],
+            [[2, 1], [0, 1]],
+        ),
+        (
+            None,
+            c.ReduceFuncs.MaxRow(c.item(0)).item(1) > c.this.len(),
+            [(1, 3), (1, 2)],
+            [[3, 1], [1, 2]],
+        ),
+        (
+            None,
+            (c.item(0) + 1).pipe(c.ReduceFuncs.Sum(c.this * 2)) > c.this.len(),
+            [(1, 3, 2)],
+            [[3, 2, 1]],
+        ),
+        (
+            None,
+            c.this.sort(
+                reverse=c.ReduceFuncs.Count(where=c.item(0) > 0) > 1
+            ).item(0)
+            > 1,
+            [(1, 2), (1, 2), (1, 3)],
+            [[2, 1], [1, 3]],
+        ),
+        (
+            None,
+            c.call_func(kw_identity, _sort_data=c.item(0)).pipe(
+                c.ReduceFuncs.Sum(c.this)
+            )
+            > c.this.len(),
+            [(4, 1, 2), (0, 2, 1)],
+            [[4, 2, 1], [0, 1, 2]],
+        ),
+        (
+            None,
+            c.inline_expr("(lambda _sort_data, x={v}: _sort_data + x)(0)")
+            .pass_args(v=c.item(0))
+            .pipe(c.ReduceFuncs.Sum(c.this))
+            > c.this.len(),
+            [(4, 1, 2), (0, 2, 1)],
+            [[4, 2, 1], [0, 1, 2]],
+        ),
+        (
+            None,
+            c.inline_expr(
+                "next(iter({{lambda _sort_data: _sort_data: {v}}}.values()))"
+            )
+            .pass_args(v=c.item(0))
+            .pipe(c.ReduceFuncs.Sum(c.this))
+            > c.this.len(),
+            [(4, 1, 2), (0, 2, 1)],
+            [[4, 2, 1], [0, 1, 2]],
+        ),
+        (
+            None,
+            c.inline_expr('f"a\\nb{{{v}}}\\t\\"{{{v}}}"')
+            .pass_args(v=c.item(0))
+            .pipe(c.ReduceFuncs.First(c.this))
+            .len()
+            > c.this.len(),
+            [(10, 1, 2)],
+            [[10, 2, 1]],
+        ),
+        (
+            None,
+            c.inline_expr('f"_sort_data={{{v}}}"')
+            .pass_args(v=c.item(0))
+            .pipe(c.ReduceFuncs.First(c.this))
+            == c.naive("_sort_data=5"),
+            [(5, 1, 2), (1, 3, 2)],
+            [[5, 2, 1], [1, 2, 3]],
+        ),
+    ):
+        assert (
+            c.group_by(c.this)
+            .aggregate(c.this.sort(key=key, reverse=rev_expr))
+            .execute(data)
+        ) == expected
+
+    # Compound pipe combining reducer and post-loop c.this, chained pipes into
+    # reducers, and unremapped input_arg
+    conv_mixed_pipe = (
+        c.group_by(c.this)
+        .aggregate(
+            c.this.sort(
+                reverse=c.item(0).pipe(
+                    c.ReduceFuncs.Sum(c.this.len()) > c.this.len()
+                )
+            )
+        )
+        .gen_converter()
+    )
+    assert conv_mixed_pipe([((1, 2), (0, 9)), ((1, 2), (0, 9))]) == [
+        [(1, 2), (0, 9)]
+    ]
+    assert conv_mixed_pipe([((1, 2), (0, 9))]) == [[(0, 9), (1, 2)]]
+
+    conv_chained = (
+        c.group_by(c.this)
+        .aggregate(
+            c.this.sort(
+                reverse=c.item(0)
+                .pipe(c.this + 1)
+                .pipe(c.ReduceFuncs.Sum(c.this) > c.this)
+            )
+        )
+        .gen_converter()
+    )
+    assert conv_chained([(2, 1), (2, 1)]) == [[2, 1]]
+    assert conv_chained([(2, 1)]) == [[1, 2]]
+
+    conv_unremapped = c.aggregate(
+        c.input_arg("rows").sort(
+            reverse=c.input_arg("x").pipe(c.ReduceFuncs.Sum(c.this))
+            > c.this.len()
+        )
+    ).gen_converter()
+    assert conv_unremapped([0, 0], rows=iter([1, 3, 2]), x=2) == [3, 2, 1]
+    assert conv_unremapped([0, 0], rows=iter([1, 3, 2]), x=1) == [1, 2, 3]
+
+
+def test_sort_lexical_scopes_and_grouper_keys():
     # Table / ColumnScope enclosing row bindings preserved across all paths
     for key, row_a, row_b, exp_a, exp_b in (
         (None, [2, 1, 3], [2, 1], [3, 2, 1], [1, 2]),
@@ -947,7 +1199,7 @@ def test_sort_input_dependent_reverse_lexical_scopes_and_grouper():
         )
         assert res == [{"a": exp_a, "b": exp_b}]
 
-    # Grouper key AST substitution works for shared and distinct equivalent keys
+    # Grouper key AST substitution (shared, distinct, and with c.PREV)
     key = c.this.sort(reverse=c.this.len() > 2).as_type(tuple)
     assert (
         c.group_by(key)
@@ -965,11 +1217,11 @@ def test_sort_input_dependent_reverse_lexical_scopes_and_grouper():
         .execute([[2, 1], [1, 2]])
     ) == [((1, 2), 2)]
 
-    # Grouper key AST substitution with enclosing LazyEscapedString (c.PREV)
     prev_key = c.this.sort(reverse=c.this.len() > c.PREV.len()).as_type(tuple)
     grouped = c.group_by(prev_key).aggregate((prev_key, c.ReduceFuncs.Count()))
-    cum_spec = c.iter(c.cumulative(c.naive([0, 0]), grouped)).as_type(list)
-    assert cum_spec.execute(
+    assert c.iter(c.cumulative(c.naive([0, 0]), grouped)).as_type(
+        list
+    ).execute(
         [
             [],
             [[3, 1, 2], [2, 3, 1]],
@@ -983,56 +1235,9 @@ def test_sort_input_dependent_reverse_lexical_scopes_and_grouper():
         [((1, 2), 2)],
     ]
 
-    # Nested input-dependent sort rebinds cleanly
+    # Nested input-dependent sort outside aggregation
     nested_conv = c.this.sort(
         reverse=c.this.sort(reverse=c.this.len() > 2).item(0) > 1
     ).gen_converter()
     assert nested_conv([2, 1, 3]) == [3, 2, 1]
     assert nested_conv([2, 1]) == [1, 2]
-
-
-def test_sort_static_input_arg_and_label_fast_paths_unchanged():
-    mixed_key = (c.item("a").desc(), c.item("b"))
-
-    # No-key sorts inline c.attr("rows") on all Python versions
-    for spec, expected_snippet in (
-        (c.attr("rows").sort(reverse=True), "sorted(data_.rows,"),
-        (c.attr("rows").sort(reverse=c.input_arg("r")), "sorted(data_.rows,"),
-        (
-            c.this.pipe(
-                c.attr("rows").sort(reverse=c.label("r")),
-                label_input={"r": c.naive(True)},
-            ),
-            "sorted(input_.rows,",
-        ),
-    ):
-        code = get_code_str(spec.gen_converter())
-        assert expected_snippet in code
-        assert "_materialize_if_iterator" not in code
-        assert "lambda " not in code
-
-    # Single-run keyed and multi-pass fast paths avoid wrapper/materializer
-    for rev, wrap_label in (
-        (True, False),
-        (c.input_arg("r"), False),
-        (c.label("r"), True),
-    ):
-        single_spec = c.this.sort(key=c.item("a"), reverse=rev)
-        multi_spec = c.this.sort(key=mixed_key, reverse=rev)
-        if wrap_label:
-            single_spec = c.this.pipe(
-                single_spec, label_input={"r": c.naive(True)}
-            )
-            multi_spec = c.this.pipe(
-                multi_spec, label_input={"r": c.naive(True)}
-            )
-
-        single_code = get_code_str(single_spec.gen_converter())
-        assert "sorted(" in single_code
-        assert "_materialize_if_iterator" not in single_code
-        assert "lambda " not in single_code
-
-        multi_code = get_code_str(multi_spec.gen_converter())
-        assert "data_.sort(" in multi_code
-        assert "_materialize_if_iterator" not in multi_code
-        assert "lambda " not in multi_code

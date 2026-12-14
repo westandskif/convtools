@@ -1718,6 +1718,16 @@ def test_deferred_group_results_keep_their_group():
     )
     assert [callback() for callback in callbacks] == [3, 4]
 
+    # Immediately invoked generator lambda still captures per-group bindings
+    gens = (
+        c.group_by(c.this)
+        .aggregate(
+            c.inline_expr("(lambda: (yield {v}))()").pass_args(v=c.this)
+        )
+        .execute([1, 2, 3])
+    )
+    assert [next(g) for g in gens] == [1, 2, 3]
+
 
 def test_group_by_key_substitution_respects_binder_scopes():
     # a binder that rebinds the row / a name a key reads hides that key
@@ -1773,6 +1783,17 @@ def test_group_by_key_substitution_respects_binder_scopes():
         c.group_by(c.item("a")).aggregate(
             c.inline_expr("(lambda z={x}: z)()").pass_args(x=c.this)
         ).gen_converter()
+
+    # IIFE keyword arguments and lambda group keys still substitute cleanly
+    assert (
+        c.group_by(c.this)
+        .aggregate(c.inline_expr("(lambda x=0: x)(x={v})").pass_args(v=c.this))
+        .execute([1, 2])
+    ) == [1, 2]
+    lambda_key = c.inline_expr("lambda v={}: v").pass_args(c.this)
+    assert c.group_by(lambda_key).aggregate(lambda_key.call()).execute(
+        [1, 2]
+    ) == [1, 2]
 
 
 class NoInitLinesReducer(SingleExpressionReducer):

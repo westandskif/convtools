@@ -1,9 +1,11 @@
 """Defines sorting conversions."""
 
+import ast
 from collections.abc import Iterator
 from operator import attrgetter, index, itemgetter
-from typing import Any, Callable, List, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
+from ._aggregations import _free_names
 from ._base import (
     BaseConversion,
     EscapedString,
@@ -263,13 +265,19 @@ class SortingKeyConversion(BaseConversion):
 
 
 def _materialize_if_iterator(data):
+    t = type(data)
+    if t is list or t is tuple or t is dict or t is set:
+        return data
     return list(data) if isinstance(data, Iterator) else data
 
 
-def _needs_input_wrapper(reverse_conv) -> bool:
-    return _conversion_uses_input(reverse_conv) and not (
-        reverse_conv.contents & BaseConversion.ContentTypes.REDUCER
-    )
+def _has_free_var(code: str, var_name: str) -> bool:
+    if var_name not in code:
+        return False
+    try:
+        return var_name in _free_names(ast.parse(code, mode="eval").body)
+    except RecursionError:
+        return True
 
 
 class SortConversion(BaseConversion):
@@ -330,21 +338,20 @@ class SortConversion(BaseConversion):
                     key,
                 )
 
-        if conversion_keys is None:
-            if reverse:
-                reverse_conv = self.ensure_conversion(reverse)
-                self.sorted_kwargs["reverse"] = reverse_conv
-                if _needs_input_wrapper(reverse_conv):
-                    self.input_dependent_reverse = True
-                    self.number_of_input_uses = 1
-            return
-
         if isinstance(reverse, BaseConversion):
             self.runtime_reverse = self.ensure_conversion(reverse)
-            self.input_dependent_reverse = _needs_input_wrapper(
+            self.input_dependent_reverse = _conversion_uses_input(
                 self.runtime_reverse
             )
-        else:
+
+        if conversion_keys is None:
+            if self.runtime_reverse is None and reverse:
+                self.sorted_kwargs["reverse"] = self.ensure_conversion(reverse)
+            if self.input_dependent_reverse:
+                self.number_of_input_uses = 1
+            return
+
+        if self.runtime_reverse is None:
             self.static_reverse = bool(index(reverse)) if reverse else False
 
         ensured_keys = [ensure_conversion(k) for k in conversion_keys]
@@ -367,129 +374,118 @@ class SortConversion(BaseConversion):
         if self.input_dependent_reverse:
             self.number_of_input_uses = 1
 
-    def _run_reverse_expr(self, desc_k, ctx, code_input):
-        if self.runtime_reverse is not None:
-            ctx["operator_index"] = index
+    def _compile_reverse(self, code_input, ctx):
+        if self.runtime_reverse is None:
+            return None, None
+        if not self.input_dependent_reverse:
             rev_code = self.runtime_reverse.gen_code_and_update_ctx(
                 code_input, ctx
             )
-            expr = "bool(operator_index({}))".format(rev_code)
-            if desc_k:
-                return "not {}".format(expr)
-            return expr
-        if desc_k != self.static_reverse:
-            return "True"
-        return None
-
-    def _gen_single_pass_expr(self, code_input, ctx):
-        if self.runs is None:
-            return (
-                EscapedString("sorted")
-                .call(EscapedString(code_input), **self.sorted_kwargs)
-                .gen_code_and_update_ctx(code_input, ctx)
+            wrap_var = None
+        else:
+            var_data = self.gen_name(
+                "sort_data", ctx, _materialize_if_iterator
             )
-        desc_k, key_conv = self.runs[0]
-        kwargs = {"key": key_conv}
-        rev_expr = self._run_reverse_expr(desc_k, ctx, code_input)
-        if rev_expr is not None:
-            kwargs["reverse"] = EscapedString(rev_expr)
-        return (
-            EscapedString("sorted")
-            .call(EscapedString(code_input), **kwargs)
-            .gen_code_and_update_ctx("NOT_NEEDED_OR_BUG", ctx)
-        )
-
-    def _wrap_input_dependent_reverse(self, code_input, ctx, build_body):
-        var_data = self.gen_name("sort_data", ctx, _materialize_if_iterator)
-        materialize_code = NaiveConversion(
-            _materialize_if_iterator
-        ).gen_code_and_update_ctx("NOT_NEEDED_OR_BUG", ctx)
-        body = build_body(var_data)
-        return (
-            f"(lambda {var_data}: {body})"
-            f"({materialize_code}({code_input}))"
-        )
+            managers = ctx.get("current_reduce_manager")
+            if (
+                managers
+                and managers[-1].accepts_reducers
+                and self.runtime_reverse.contents & self.ContentTypes.REDUCER
+            ):
+                outer_code = managers[-1].resolve_loop_input(code_input)
+                with managers[-1].input_remap(var_data, outer_code):
+                    rev_code = self.runtime_reverse.gen_code_and_update_ctx(
+                        var_data, ctx
+                    )
+            else:
+                rev_code = self.runtime_reverse.gen_code_and_update_ctx(
+                    var_data, ctx
+                )
+            wrap_var = var_data if _has_free_var(rev_code, var_data) else None
+        if self.runs is not None:
+            ctx["operator_index"] = index
+            rev_code = f"bool(operator_index({rev_code}))"
+        return rev_code, wrap_var
 
     def gen_code_and_update_ctx(self, code_input, ctx):
+        rev_expr, wrap_var = self._compile_reverse(code_input, ctx)
+        target_data = wrap_var or code_input
+
         if self.runs is None or len(self.runs) == 1:
-            if not self.input_dependent_reverse:
-                return self._gen_single_pass_expr(code_input, ctx)
-            return self._wrap_input_dependent_reverse(
-                code_input,
-                ctx,
-                lambda var_data: self._gen_single_pass_expr(var_data, ctx),
-            )
-
-        wrapper_name = self.gen_random_name("sort_wrapper", ctx)
-        converter_name = self.gen_random_name("sort", ctx)
-        function_ctx = self.as_function_ctx(ctx)
-
-        with function_ctx:
-            code = Code()
-            code.add_line("def placeholder", 1)
-            if self.input_dependent_reverse:
-                code.add_line(f"def {converter_name}(data_, rev_):", 1)
+            if self.runs is None:
+                kwargs = dict(self.sorted_kwargs)
+                if rev_expr is not None:
+                    kwargs["reverse"] = EscapedString(rev_expr)
             else:
-                code.add_line(f"def {converter_name}(data_):", 1)
-                if self.runtime_reverse is not None:
-                    rev_expr = self._run_reverse_expr(
-                        False, ctx, "NOT_NEEDED_OR_BUG"
+                desc_k, key_conv = self.runs[0]
+                kwargs = {"key": key_conv}
+                if rev_expr is not None:
+                    kwargs["reverse"] = EscapedString(
+                        f"not {rev_expr}" if desc_k else rev_expr
                     )
-                    code.add_line(f"rev_ = {rev_expr}", 0)
-            code.add_line("data_ = list(data_)", 0)
-            for desc_k, key_conv in reversed(self.runs):
-                key_code = key_conv.gen_code_and_update_ctx(
-                    "NOT_NEEDED_OR_BUG", ctx
-                )
-                if self.runtime_reverse is not None:
-                    rev_arg = "rev_" if not desc_k else "not rev_"
+                elif desc_k != self.static_reverse:
+                    kwargs["reverse"] = EscapedString("True")
+            body = (
+                EscapedString("sorted")
+                .call(EscapedString(target_data), **kwargs)
+                .gen_code_and_update_ctx("NOT_NEEDED_OR_BUG", ctx)
+            )
+        else:
+            converter_name = self.gen_random_name("sort", ctx)
+            runs_container = EscapedString("None")
+            for _, key_conv in self.runs:
+                runs_container.ensure_conversion(key_conv)
+            function_ctx = runs_container.as_function_ctx(
+                ctx, optimize_naive=True
+            )
+            function_ctx.add_arg(
+                "data_", EscapedString(target_data), left=True
+            )
+            if rev_expr is not None:
+                function_ctx.add_arg("rev_", EscapedString(rev_expr))
+
+            with function_ctx:
+                code = Code()
+                code.add_line("def placeholder", 1)
+                code.add_line("data_ = list(data_)", 0)
+                for desc_k, key_conv in reversed(self.runs):
+                    key_code = key_conv.gen_code_and_update_ctx(
+                        "NOT_NEEDED_OR_BUG", ctx
+                    )
+                    rev_arg: Optional[str]
+                    if rev_expr is not None:
+                        rev_arg = "not rev_" if desc_k else "rev_"
+                    else:
+                        rev_arg = (
+                            "True" if desc_k != self.static_reverse else None
+                        )
                     code.add_line(
-                        "data_.sort(key={}, reverse={})".format(
-                            key_code, rev_arg
+                        (
+                            f"data_.sort(key={key_code}, reverse={rev_arg})"
+                            if rev_arg is not None
+                            else f"data_.sort(key={key_code})"
                         ),
                         0,
                     )
-                else:
-                    rev_expr = self._run_reverse_expr(
-                        desc_k, ctx, "NOT_NEEDED_OR_BUG"
-                    )
-                    if rev_expr is not None:
-                        code.add_line(
-                            "data_.sort(key={}, reverse={})".format(
-                                key_code, rev_expr
-                            ),
-                            0,
-                        )
-                    else:
-                        code.add_line(
-                            "data_.sort(key={})".format(key_code),
-                            0,
-                        )
-            code.add_line("return data_", -1)
-            code.add_line(f"return {converter_name}", -1)
-            code.lines_info[0] = (
-                0,
-                f"def {wrapper_name}({function_ctx.get_def_all_args_code()}):",
-            )
-
-        conversion = function_ctx.gen_conversion(
-            wrapper_name, code.to_string(0)
-        )
-        if self.input_dependent_reverse:
-            return self._wrap_input_dependent_reverse(
-                code_input,
-                ctx,
-                lambda var_data: function_ctx.call_with_all_args(conversion)
-                .call(
-                    EscapedString(var_data),
-                    EscapedString(
-                        self._run_reverse_expr(False, ctx, var_data)
-                    ),
+                code.add_line("return data_", -1)
+                code.lines_info[0] = (
+                    0,
+                    f"def {converter_name}({function_ctx.get_def_all_args_code()}):",
                 )
-                .gen_code_and_update_ctx("NOT_NEEDED_OR_BUG", ctx),
+
+            conversion = function_ctx.gen_conversion(
+                converter_name, code.to_string(0)
             )
-        return (
-            function_ctx.call_with_all_args(conversion)
-            .call(EscapedString(code_input))
-            .gen_code_and_update_ctx("NOT_NEEDED_OR_BUG", ctx)
-        )
+            body = function_ctx.call_with_all_args(
+                conversion
+            ).gen_code_and_update_ctx("NOT_NEEDED_OR_BUG", ctx)
+
+        if wrap_var is not None:
+            materialize_code = NaiveConversion(
+                _materialize_if_iterator
+            ).gen_code_and_update_ctx("NOT_NEEDED_OR_BUG", ctx)
+            return (
+                f"(lambda {wrap_var}: {body})"
+                f"({materialize_code}({code_input}))"
+            )
+        return body

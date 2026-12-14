@@ -3,7 +3,8 @@
 import ast
 from collections import defaultdict
 from contextlib import contextmanager
-from typing import FrozenSet, Union
+from itertools import chain
+from typing import FrozenSet, Optional, Tuple, Union
 
 from ._base import (
     BaseConversion,
@@ -92,6 +93,7 @@ class _ReplaceKeys(ast.NodeTransformer):
         self.free_names = set()
         self.changed = False
         self.has_deferred_expression = False
+        self._iife_lambda: Optional[ast.Lambda] = None
 
     def visit(self, node):
         if isinstance(node, ast.expr):
@@ -115,7 +117,23 @@ class _ReplaceKeys(ast.NodeTransformer):
                 )
             if isinstance(node, _STRING_TEMPLATES):
                 return self._visit_string_template(node)
-            if isinstance(node, (ast.Lambda, ast.GeneratorExp)):
+            if isinstance(node, ast.Call) and isinstance(
+                node.func, ast.Lambda
+            ):
+                prev_iife = self._iife_lambda
+                self._iife_lambda = node.func
+                node.func = self.visit(node.func)
+                self._iife_lambda = prev_iife
+                node.args = [self.visit(arg) for arg in node.args]
+                node.keywords = [self.visit(kw) for kw in node.keywords]
+                return node
+            if (
+                isinstance(
+                    node,
+                    (ast.Lambda, ast.GeneratorExp, ast.Yield, ast.YieldFrom),
+                )
+                and node is not self._iife_lambda
+            ):
                 self.has_deferred_expression = True
             if isinstance(node, ast.Lambda):
                 return self._visit_lambda(node)
@@ -148,15 +166,17 @@ class _ReplaceKeys(ast.NodeTransformer):
         args.kw_defaults = [
             d if d is None else self.visit(d) for d in args.kw_defaults
         ]
-        bound = [
-            arg.arg
-            for arg in getattr(args, "posonlyargs", [])
-            + args.args
-            + args.kwonlyargs
-        ]
-        bound.extend(arg.arg for arg in (args.vararg, args.kwarg) if arg)
         outer = self.shadowed
-        self.shadowed = outer.union(bound)
+        self.shadowed = outer.union(
+            arg.arg
+            for arg in chain(
+                getattr(args, "posonlyargs", ()),
+                args.args,
+                args.kwonlyargs,
+                (args.vararg, args.kwarg),
+            )
+            if arg
+        )
         node.body = self.visit(node.body)
         self.shadowed = outer
         return node
@@ -206,6 +226,7 @@ class ReduceManager:
         "scope_label_writes",
         "scope_label_reads",
         "accepts_reducers",
+        "input_remap_binding",
     ]
 
     def __init__(self, var_row, var_agg_data, aggregate_mode):
@@ -219,6 +240,24 @@ class ReduceManager:
         self.scope_label_writes = None
         self.scope_label_reads = None
         self.accepts_reducers = False
+        self.input_remap_binding: Optional[Tuple[str, str]] = None
+
+    @contextmanager
+    def input_remap(self, var_name: str, outer_code: str):
+        prev = self.input_remap_binding
+        self.input_remap_binding = (var_name, outer_code)
+        try:
+            yield
+        finally:
+            self.input_remap_binding = prev
+
+    def resolve_loop_input(self, code_input: str) -> str:
+        if (
+            self.input_remap_binding is not None
+            and code_input == self.input_remap_binding[0]
+        ):
+            return self.input_remap_binding[1]
+        return code_input
 
     def note_label_read(self, name):
         if self.scope_label_reads is None:
@@ -558,7 +597,10 @@ class Grouper(BaseConversion):
     tap = delegate_input_switching_method("tap", True)
 
     def sort(self, key=None, reverse=False) -> "BaseConversion":
-        if _conversion_uses_input(reverse):
+        if _conversion_uses_input(reverse) or (
+            isinstance(reverse, BaseConversion)
+            and reverse.contents & BaseConversion.ContentTypes.REDUCER
+        ):
             return super().sort(key, reverse)
         return self._delegate_sort(key, reverse)
 
