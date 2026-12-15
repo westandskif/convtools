@@ -140,6 +140,9 @@ class TapConversion(BaseConversion):
         ]
         self.number_of_input_uses = 1
 
+    def _is_output_shareable(self, input_shareable, check):
+        return self.shareable_in_reducer and check(self.obj, input_shareable)
+
     def gen_code_and_update_ctx(self, code_input, ctx):
         suffix = self.gen_random_suffix(ctx, "tap_")
         converter_name = f"tap_{suffix}"

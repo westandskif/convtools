@@ -13,15 +13,39 @@
 
 **Bugfix**
 
-- fixed silent exhaustion of single-use iterators (such as `map(...)` or
-  generators) when repeated across sibling reducers in `c.aggregate` /
-  `c.group_by`, and fixed collisions between optimizer temporary names
+- fixed silent exhaustion of single-use iterators and aliasing of mutable
+  containers (including wrapped, piped, branched, and nested-aggregate
+  expressions) across sibling reducers in `c.aggregate` / `c.group_by`, while
+  binding repeated non-shareable expressions locally within each single
+  reducer and avoiding collisions between optimizer temporary names
   (`_tmp<N>_`) and user inline expressions
 - generators and lambdas returned by `group_by` now retain their group's
   key and reducer values when evaluated after iteration advances
 - `c.aggregate` with a single `Array` or `DictLast` reducer now raises
   `ConversionException` at compile time when one argument reads a label
   written by another argument of that reducer
+- stabilized Welford variance/covariance accumulators against catastrophic
+  cancellation on large offsets and extreme float/Decimal/Fraction scales, and
+  clamped `Correlation` results to `[-1, 1]`
+- `Table` now preserves `cumulative` and label state across internal row
+  chunks instead of resetting at chunk boundaries
+- `Table.pivot` now raises `ValueError` on colliding generated or grouping
+  column names and duplicate `rows` entries, and `TypeError` when
+  `prepare_column_names` returns a non-string
+- `Table.join`, `Table.pivot`, and `into_iter_rows` now handle non-exact row
+  types (`namedtuple`, `OrderedDict`, `deque`) without dropping or mis-mapping
+  columns
+- `c.join` now honors falsy defaults on empty `c.and_(default=...)` /
+  `c.eq(default=...)` conditions and correctly classifies 0- and 1-argument
+  `c.eq(...)` join conditions
+- `sort` now handles input-dependent and reducer-backed `reverse=` expressions
+  (materializing iterator inputs once when needed) and deduplicates computed
+  sorting-key helpers when reused as `group_by` keys
+- window `RANGE` frames now normalize zero offsets to `CURRENT ROW`
+- empty-path `c.item()` and `c.attr()` now preserve chained conversion
+  metadata (weights and content flags)
+- `GeneratorComp.iter` no longer treats plain callable values as functions to
+  invoke during comprehension fusion
 
 ## 1.18.1 (2026-11-10)
 

@@ -19,7 +19,7 @@ from ._base import (
     _conversion_uses_input,
     _None,
     _none,
-    is_shareable_conversion,
+    classify_sharing,
 )
 from ._heuristics import Weights
 from ._reducer_sharing import (
@@ -257,6 +257,7 @@ class ReduceManager:
         "accepts_reducers",
         "input_remap_binding",
         "input_shareable",
+        "input_trivial",
     ]
 
     def __init__(self, var_row, var_agg_data, aggregate_mode):
@@ -272,6 +273,7 @@ class ReduceManager:
         self.accepts_reducers = False
         self.input_remap_binding: Optional[Tuple[str, str]] = None
         self.input_shareable = True
+        self.input_trivial = False
 
     @contextmanager
     def input_remap(self, var_name: str, outer_code: str):
@@ -283,13 +285,16 @@ class ReduceManager:
             self.input_remap_binding = prev
 
     @contextmanager
-    def input_shareable_scope(self, shareable: bool):
-        prev = self.input_shareable
+    def input_sharing_scope(self, shareable: bool, trivial: bool):
+        prev_shareable = self.input_shareable
+        prev_trivial = self.input_trivial
         self.input_shareable = shareable
+        self.input_trivial = trivial
         try:
             yield
         finally:
-            self.input_shareable = prev
+            self.input_shareable = prev_shareable
+            self.input_trivial = prev_trivial
 
     def resolve_loop_input(self, code_input: str) -> str:
         if (
@@ -344,12 +349,64 @@ class ReduceManager:
             return existing.slot
         slot = self.gen_agg_data_value()
         record.slot = slot
+
+        active_value = [
+            max(iw, rw) > 0
+            for iw, rw in zip(record.init_sharing[1], record.reduce_sharing[1])
+        ]
+        row_used = max(record.init_sharing[2], record.reduce_sharing[2]) > 0
+        private_by_code = {}
+        value_keys = [None] * len(record.value_codes)
+        for i, (code, shareable) in enumerate(
+            zip(record.value_codes, record.value_shareable)
+        ):
+            if shareable:
+                value_keys[i] = code
+            elif active_value[i]:
+                val_key = (slot, i, code)
+                value_keys[i] = val_key
+                private_by_code.setdefault(code, val_key)
+        if record.row_shareable:
+            record.row_key = record.row_code
+        else:
+            row_key = private_by_code.get(record.row_code)
+            if row_key is None:
+                row_key = (slot, "r", record.row_code)
+                if row_used:
+                    private_by_code[record.row_code] = row_key
+            record.row_key = row_key
+
+        for j, (code, shareable) in enumerate(
+            zip(record.value_codes, record.value_shareable)
+        ):
+            if not shareable and not active_value[j]:
+                val_key = private_by_code.get(code)
+                if val_key is None:
+                    if code == record.where_code:
+                        val_key = (slot, j, code)
+                        private_by_code[code] = val_key
+                    else:
+                        val_key = code
+                value_keys[j] = val_key
+        record.value_keys = tuple(value_keys)
+
+        if record.where_code is None:
+            record.where_key = None
+        elif record.where_shareable:
+            record.where_key = record.where_code
+        else:
+            record.where_key = private_by_code.get(
+                record.where_code, record.where_code
+            )
+
         guard_chain = []
         if record.where_code is not None:
-            guard_chain.append((False, record.where_code))
-        for code, flag in zip(record.value_codes, record.not_none_flags):
+            guard_chain.append((False, record.where_key, record.where_code))
+        for val_key, code, flag in zip(
+            record.value_keys, record.value_codes, record.not_none_flags
+        ):
             if flag:
-                guard_chain.append((True, code))
+                guard_chain.append((True, val_key, code))
         record.guard_chain = tuple(guard_chain)
         self.records.append(record)
         self.dedup[key] = record
@@ -365,10 +422,12 @@ class ReduceManager:
     def _record_kwargs(self, record, active_bindings):
         kwargs = {
             "result": record.slot,
-            "row": active_bindings.get(record.row_code, record.row_code),
+            "row": active_bindings.get(record.row_key, record.row_code),
         }
-        for i, code in enumerate(record.value_codes):
-            kwargs["value{}".format(i)] = active_bindings.get(code, code)
+        for i, (key, code) in enumerate(
+            zip(record.value_keys, record.value_codes)
+        ):
+            kwargs["value{}".format(i)] = active_bindings.get(key, code)
         return kwargs
 
     def _emit_lines(self, code, lines, record, active_bindings):
@@ -382,62 +441,64 @@ class ReduceManager:
         self, code, node, plan, with_init, active_bindings, after_temps=None
     ):
         local_temps = plan.temps.get(id(node), ())
-        for tmp_name, tmp_code in local_temps:
+        for tmp_name, key, tmp_code in local_temps:
             code.add_line("{} = {}".format(tmp_name, tmp_code), 0)
-            active_bindings[tmp_code] = tmp_name
-        try:
-            if after_temps is not None:
-                after_temps()
-            if with_init and node.reducers:
-                first_slot = node.reducers[0].slot
-                code.add_line("if {} is _none:".format(first_slot), 1)
+            active_bindings[key] = tmp_name
+        if after_temps is not None:
+            after_temps()
+        if with_init and node.reducers:
+            first_slot = node.reducers[0].slot
+            code.add_line("if {} is _none:".format(first_slot), 1)
+            for record in node.reducers:
+                self._emit_lines(
+                    code,
+                    record.prepare_first_lines,
+                    record,
+                    active_bindings,
+                )
+            if self.aggregate_mode:
+                code.add_line("checksum_ += 1", 0)
+            if any(record.reduce_lines for record in node.reducers):
+                code.incr_indent_level(-1)
+                code.add_line("else:", 1)
                 for record in node.reducers:
                     self._emit_lines(
                         code,
-                        record.prepare_first_lines,
+                        record.reduce_lines,
                         record,
                         active_bindings,
                     )
-                if self.aggregate_mode:
-                    code.add_line("checksum_ += 1", 0)
-                if any(record.reduce_lines for record in node.reducers):
-                    code.incr_indent_level(-1)
-                    code.add_line("else:", 1)
-                    for record in node.reducers:
-                        self._emit_lines(
-                            code,
-                            record.reduce_lines,
-                            record,
-                            active_bindings,
-                        )
-                code.incr_indent_level(-1)
-            elif not with_init and node.reducers:
-                for record in node.reducers:
-                    self._emit_lines(
-                        code, record.reduce_lines, record, active_bindings
-                    )
-            for (is_not_none, guard_expr), child in node.children.items():
-                rendered = active_bindings.get(guard_expr, guard_expr)
-                if is_not_none:
-                    guard_line = (
-                        "if {} is not None:".format(rendered)
-                        if rendered.isidentifier()
-                        else "if ({}) is not None:".format(rendered)
-                    )
-                else:
-                    guard_line = "if {}:".format(rendered)
-                code.add_line(guard_line, 1)
-                self._emit_scope(code, child, plan, with_init, active_bindings)
-                code.incr_indent_level(-1)
-        finally:
-            for _, tmp_code in local_temps:
-                del active_bindings[tmp_code]
+            code.incr_indent_level(-1)
+        elif not with_init and node.reducers:
+            for record in node.reducers:
+                self._emit_lines(
+                    code, record.reduce_lines, record, active_bindings
+                )
+        for (
+            is_not_none,
+            guard_key,
+            guard_expr,
+        ), child in node.children.items():
+            rendered = active_bindings.get(guard_key, guard_expr)
+            if is_not_none:
+                guard_line = (
+                    "if {} is not None:".format(rendered)
+                    if rendered.isidentifier()
+                    else "if ({}) is not None:".format(rendered)
+                )
+            else:
+                guard_line = "if {}:".format(rendered)
+            code.add_line(guard_line, 1)
+            self._emit_scope(code, child, plan, with_init, active_bindings)
+            code.incr_indent_level(-1)
+        for _, key, _ in local_temps:
+            del active_bindings[key]
 
     def gen_group_by_code(
         self,
         var_signature_to_agg_data,
         code_signatures,
-        signature_shareable,
+        signature_items,
         forbidden_names=(),
     ):
         root = build_guard_tree(self.records)
@@ -447,8 +508,7 @@ class ReduceManager:
         plan = plan_sharing(
             root,
             True,
-            signature_codes=code_signatures,
-            signature_shareable=signature_shareable,
+            signature_items=signature_items,
             forbidden_names=used_tmp_names,
         )
         sig_codes = plan.signature_codes or code_signatures
@@ -617,6 +677,11 @@ def {converter_name}({code_args}):
 """
 
 
+class _AggResultItemNamespace(Namespace):
+    def _is_output_shareable(self, input_shareable, check):
+        return input_shareable
+
+
 class Grouper(BaseConversion):
     """Fully initialized GroupBy conversion.
 
@@ -638,7 +703,7 @@ class Grouper(BaseConversion):
     AGG_DATA = Namespace(
         LazyEscapedString(AGG_DATA_NAME), {AGG_DATA_NAME: None}
     )
-    AGG_RESULT_ITEM = Namespace(
+    AGG_RESULT_ITEM = _AggResultItemNamespace(
         LazyEscapedString(AGG_RESULT_ITEM_NAME), {AGG_RESULT_ITEM_NAME: None}
     )
     AGG_RESULT_ITEM.weight = Weights.UNPREDICTABLE
@@ -667,9 +732,9 @@ class Grouper(BaseConversion):
                 if len(self.by)
                 else self.AGG_RESULT_ITEM
             )
-        self.shareable_in_reducer = is_shareable_conversion(
-            self.conversion, "0"
-        )
+
+    def _is_output_shareable(self, input_shareable, check):
+        return check(self.conversion, check(self.reducer, True))
 
     to_iter = delegate_input_switching_method("to_iter")
     iter = delegate_input_switching_method("iter", True)
@@ -830,10 +895,16 @@ class Grouper(BaseConversion):
                             self, var_agg_data_cls, ctx
                         )
                     )
-                    signature_shareable = [
-                        is_shareable_conversion(by_, code)
-                        for by_, code in zip(self.by, code_signatures)
-                    ]
+                    memo = ctx.setdefault(self.SHARING_OUTPUT_MEMO, {})
+                    signature_items = []
+                    for i, (by_, code) in enumerate(
+                        zip(self.by, code_signatures)
+                    ):
+                        sig_bindable, sig_shareable = classify_sharing(
+                            by_, code, memo=memo
+                        )
+                        sig_key = code if sig_shareable else ("sig", i, code)
+                        signature_items.append((sig_key, code, sig_bindable))
                     grouper_code = GROUPER_TEMPLATE.format(
                         converter_name=converter_name,
                         var_signature_to_agg_data=var_signature_to_agg_data,
@@ -841,7 +912,7 @@ class Grouper(BaseConversion):
                         code_group_by=reduce_manager.gen_group_by_code(
                             var_signature_to_agg_data=var_signature_to_agg_data,
                             code_signatures=code_signatures,
-                            signature_shareable=signature_shareable,
+                            signature_items=signature_items,
                             forbidden_names=forbidden_names,
                         ).to_string(base_indent_level=1),
                         **agg_template_kwargs,

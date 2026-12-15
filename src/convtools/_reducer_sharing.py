@@ -9,9 +9,13 @@ must not mutate the values they receive.
 """
 
 import re
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 _TMP_NAME_RE = re.compile(r"\b_tmp\d+_\b")
+
+BlockSharing = Tuple[Tuple[bool, ...], Tuple[int, ...], int]
+BindingKey = Union[str, Tuple[Any, ...]]
+GuardKey = Tuple[bool, BindingKey, str]
 
 
 class ReducerRecord(object):
@@ -20,64 +24,61 @@ class ReducerRecord(object):
     __slots__ = [
         "slot",
         "where_code",
+        "where_bindable",
         "where_shareable",
+        "where_key",
         "value_codes",
+        "value_bindable",
         "value_shareable",
+        "value_keys",
         "not_none_flags",
         "prepare_first_lines",
         "reduce_lines",
         "row_code",
+        "row_bindable",
         "row_shareable",
-        "init_eager",
-        "init_weights",
-        "init_row_eager",
-        "init_row_weight",
-        "reduce_eager",
-        "reduce_weights",
-        "reduce_row_eager",
-        "reduce_row_weight",
+        "row_key",
+        "init_sharing",
+        "reduce_sharing",
         "guard_chain",
     ]
 
     def __init__(
         self,
-        where_code,
-        where_shareable,
-        value_codes,
-        value_shareable,
-        not_none_flags,
-        prepare_first_lines,
-        reduce_lines,
-        row_code,
-        row_shareable,
-        init_eager,
-        init_weights,
-        init_row_eager,
-        init_row_weight,
-        reduce_eager,
-        reduce_weights,
-        reduce_row_eager,
-        reduce_row_weight,
+        where_code: Optional[str],
+        where_bindable: bool,
+        where_shareable: bool,
+        value_codes: Tuple[str, ...],
+        value_bindable: Tuple[bool, ...],
+        value_shareable: Tuple[bool, ...],
+        not_none_flags: Tuple[bool, ...],
+        prepare_first_lines: Tuple[str, ...],
+        reduce_lines: Tuple[str, ...],
+        row_code: str,
+        row_bindable: bool,
+        row_shareable: bool,
+        init_sharing: BlockSharing,
+        reduce_sharing: BlockSharing,
     ):
-        self.slot = None
+        self.slot: Optional[str] = None
         self.where_code = where_code
+        self.where_bindable = where_bindable
         self.where_shareable = where_shareable
+        self.where_key: Optional[BindingKey] = where_code
         self.value_codes = value_codes
+        self.value_bindable = value_bindable
         self.value_shareable = value_shareable
+        self.value_keys: Tuple[BindingKey, ...] = value_codes
         self.not_none_flags = not_none_flags
         self.prepare_first_lines = prepare_first_lines
         self.reduce_lines = reduce_lines
         self.row_code = row_code
+        self.row_bindable = row_bindable
         self.row_shareable = row_shareable
-        self.init_eager = init_eager
-        self.init_weights = init_weights
-        self.init_row_eager = init_row_eager
-        self.init_row_weight = init_row_weight
-        self.reduce_eager = reduce_eager
-        self.reduce_weights = reduce_weights
-        self.reduce_row_eager = reduce_row_eager
-        self.reduce_row_weight = reduce_row_weight
-        self.guard_chain: Tuple[Tuple[bool, str], ...] = ()
+        self.row_key: BindingKey = row_code
+        self.init_sharing = init_sharing
+        self.reduce_sharing = reduce_sharing
+        self.guard_chain: Tuple[GuardKey, ...] = ()
 
     def dedup_key(self):
         # row_code is part of identity because MaxRow/MinRow capture the piped
@@ -99,7 +100,7 @@ class GuardScope(object):
 
     def __init__(self):
         self.reducers: List[ReducerRecord] = []
-        self.children: Dict[Tuple[bool, str], "GuardScope"] = {}
+        self.children: Dict[GuardKey, "GuardScope"] = {}
 
 
 class SharingPlan(object):
@@ -108,7 +109,7 @@ class SharingPlan(object):
     __slots__ = ["temps", "signature_codes"]
 
     def __init__(self, signature_codes: Optional[List[str]] = None):
-        self.temps: Dict[int, List[Tuple[str, str]]] = {}
+        self.temps: Dict[int, List[Tuple[str, BindingKey, str]]] = {}
         self.signature_codes = signature_codes
 
 
@@ -154,86 +155,80 @@ def count_reducer_nodes(node: GuardScope) -> int:
     return total
 
 
-def _record_usage(
-    record: ReducerRecord, with_init: bool
-) -> Tuple[Tuple[bool, ...], Tuple[int, ...], bool, int]:
+def _record_usage(record: ReducerRecord, with_init: bool) -> BlockSharing:
     if with_init:
         reduce_empty = not record.reduce_lines
+        init_eager, init_weights, init_row_weight = record.init_sharing
+        reduce_eager, reduce_weights, reduce_row_weight = record.reduce_sharing
         eager = tuple(
             bool(ie and not reduce_empty and re_)
-            for ie, re_ in zip(record.init_eager, record.reduce_eager)
+            for ie, re_ in zip(init_eager, reduce_eager)
         )
         weights = tuple(
-            max(iw, rw)
-            for iw, rw in zip(record.init_weights, record.reduce_weights)
+            max(iw, rw) for iw, rw in zip(init_weights, reduce_weights)
         )
-        row_eager = bool(
-            record.init_row_eager
-            and not reduce_empty
-            and record.reduce_row_eager
-        )
-        row_weight = max(record.init_row_weight, record.reduce_row_weight)
-        return eager, weights, row_eager, row_weight
-    return (
-        record.reduce_eager,
-        record.reduce_weights,
-        record.reduce_row_eager,
-        record.reduce_row_weight,
-    )
+        row_weight = max(init_row_weight, reduce_row_weight)
+        return eager, weights, row_weight
+    return record.reduce_sharing
 
 
 def plan_sharing(
     root: GuardScope,
     with_init: bool,
-    signature_codes: Optional[List[str]] = None,
-    signature_shareable: Optional[List[bool]] = None,
+    signature_items: Optional[List[Tuple[BindingKey, str, bool]]] = None,
     forbidden_names: Iterable[str] = (),
 ) -> SharingPlan:
     """Bind repeated eager complete expressions into per-scope temporaries."""
     plan = SharingPlan()
     used_names: Set[str] = set(forbidden_names)
-    non_shareable: Set[str] = set()
-    usage_by_record: Dict[
-        int, Tuple[Tuple[bool, ...], Tuple[int, ...], bool, int]
-    ] = {}
-    subtree_counts: Dict[int, Dict[str, int]] = {}
+    non_bindable: Set[BindingKey] = set()
+    usage_by_record: Dict[int, BlockSharing] = {}
+    subtree_counts: Dict[int, Dict[BindingKey, int]] = {}
 
-    def _collect_counts(scope: GuardScope) -> Dict[str, int]:
-        counts: Dict[str, int] = {}
+    def _collect_counts(scope: GuardScope) -> Dict[BindingKey, int]:
+        counts: Dict[BindingKey, int] = {}
         for record in scope.reducers:
             usage = _record_usage(record, with_init)
             usage_by_record[id(record)] = usage
-            _, weights, _, row_weight = usage
-            if record.where_code is not None and not record.where_shareable:
-                non_shareable.add(record.where_code)
-            for code, shareable, weight in zip(
-                record.value_codes, record.value_shareable, weights
-            ):
-                if not shareable:
-                    non_shareable.add(code)
-                if weight > 0:
-                    counts[code] = counts.get(code, 0) + weight
-            if not record.row_shareable:
-                non_shareable.add(record.row_code)
-            if row_weight > 0:
-                counts[record.row_code] = (
-                    counts.get(record.row_code, 0) + row_weight
+            _, weights, row_weight = usage
+            if record.where_key is not None and (
+                not record.where_bindable
+                or (
+                    not record.where_shareable
+                    and record.where_key == record.where_code
                 )
-        for (_, guard_expr), child in scope.children.items():
-            counts[guard_expr] = counts.get(guard_expr, 0) + 1
-            for expr, cnt in _collect_counts(child).items():
-                counts[expr] = counts.get(expr, 0) + cnt
+            ):
+                non_bindable.add(record.where_key)
+            for key, code, bindable, shareable, weight in zip(
+                record.value_keys,
+                record.value_codes,
+                record.value_bindable,
+                record.value_shareable,
+                weights,
+            ):
+                if not bindable or (not shareable and key == code):
+                    non_bindable.add(key)
+                if weight > 0:
+                    counts[key] = counts.get(key, 0) + weight
+            if not record.row_bindable:
+                non_bindable.add(record.row_key)
+            if row_weight > 0:
+                counts[record.row_key] = (
+                    counts.get(record.row_key, 0) + row_weight
+                )
+        for (_, guard_key, _), child in scope.children.items():
+            counts[guard_key] = counts.get(guard_key, 0) + 1
+            for key, cnt in _collect_counts(child).items():
+                counts[key] = counts.get(key, 0) + cnt
         subtree_counts[id(scope)] = counts
         return counts
 
     root_counts = _collect_counts(root)
-    if signature_codes is not None:
-        for sig_code, sig_shareable in zip(
-            signature_codes, signature_shareable or ()
-        ):
-            if not sig_shareable:
-                non_shareable.add(sig_code)
-            root_counts[sig_code] = root_counts.get(sig_code, 0) + 1
+    if signature_items is not None:
+        for sig_key, _, sig_bindable in signature_items:
+            if not sig_bindable:
+                non_bindable.add(sig_key)
+            root_counts[sig_key] = root_counts.get(sig_key, 0) + 1
 
     tmp_index = 0
 
@@ -245,46 +240,48 @@ def plan_sharing(
             if name not in used_names:
                 return name
 
-    active_bindings: Dict[str, str] = {}
+    active_bindings: Dict[BindingKey, str] = {}
 
     def _bind_scope(scope: GuardScope) -> None:
-        eager_candidates: List[str] = []
-        if scope is root and signature_codes is not None:
-            eager_candidates.extend(signature_codes)
+        eager_candidates: List[Tuple[BindingKey, str]] = []
+        if scope is root and signature_items is not None:
+            for sig_key, sig_code, _ in signature_items:
+                eager_candidates.append((sig_key, sig_code))
         for record in scope.reducers:
-            eager, _, row_eager, _ = usage_by_record[id(record)]
-            for code, is_eager in zip(record.value_codes, eager):
+            eager, _, _ = usage_by_record[id(record)]
+            for key, code, is_eager in zip(
+                record.value_keys, record.value_codes, eager
+            ):
                 if is_eager:
-                    eager_candidates.append(code)
-            if row_eager:
-                eager_candidates.append(record.row_code)
-        for _, guard_expr in scope.children:
-            eager_candidates.append(guard_expr)
+                    eager_candidates.append((key, code))
+        for _, guard_key, guard_expr in scope.children:
+            eager_candidates.append((guard_key, guard_expr))
 
         scope_counts = subtree_counts[id(scope)]
-        local_temps: List[Tuple[str, str]] = []
-        for expr in eager_candidates:
+        local_temps: List[Tuple[str, BindingKey, str]] = []
+        for key, expr in eager_candidates:
             if (
-                expr in active_bindings
-                or expr in non_shareable
+                key in active_bindings
+                or key in non_bindable
                 or expr.isidentifier()
             ):
                 continue
-            if scope_counts.get(expr, 0) >= 2:
+            if scope_counts.get(key, 0) >= 2:
                 tmp_name = _next_tmp()
-                local_temps.append((tmp_name, expr))
-                active_bindings[expr] = tmp_name
+                local_temps.append((tmp_name, key, expr))
+                active_bindings[key] = tmp_name
 
         if local_temps:
             plan.temps[id(scope)] = local_temps
-        if scope is root and signature_codes is not None:
+        if scope is root and signature_items is not None:
             plan.signature_codes = [
-                active_bindings.get(code, code) for code in signature_codes
+                active_bindings.get(sig_key, sig_code)
+                for sig_key, sig_code, _ in signature_items
             ]
         for child in scope.children.values():
             _bind_scope(child)
-        for _, expr in local_temps:
-            del active_bindings[expr]
+        for _, key, _ in local_temps:
+            del active_bindings[key]
 
     _bind_scope(root)
     return plan

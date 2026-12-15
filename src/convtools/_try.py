@@ -76,6 +76,11 @@ class Try(BaseConversion):
         )  # pylint: disable=protected-access
         return new_self
 
+    def _is_output_shareable(self, input_shareable, check):
+        return check(self._conv, input_shareable) and all(
+            check(v, input_shareable) for v in self._value
+        )
+
     def gen_code_and_update_ctx(self, code_input, ctx):
         if not self._exc_def:
             return self._conv.gen_code_and_update_ctx(code_input, ctx)

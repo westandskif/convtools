@@ -1166,14 +1166,21 @@ def test_aggregate_reducers_reuse():
         ]
     ) == {"a": 7, "b": 14, "c": 9, "e": 3, "ee": 9}
 
+    calls = []
+
+    def track(x):
+        calls.append(x)
+        return x
+
+    shared_77 = (
+        c.item("a").and_(c.item("a", "b") + 1).and_(c.call_func(track, 77))
+    )
     converter = c.aggregate(
         [
             c.ReduceFuncs.Array(c.item("a").and_(c.item("a", "b"))),
             c.ReduceFuncs.Array(c.item("a").and_(c.item("a", "b").and_(7))),
-            c.ReduceFuncs.Array(
-                c.item("a").and_(c.item("a", "b") + 1).and_(77)
-            ),
-            c.ReduceFuncs.Max(c.item("a").and_(c.item("a", "b") + 1).and_(77)),
+            c.ReduceFuncs.Array(shared_77),
+            c.ReduceFuncs.Max(shared_77),
         ]
     ).gen_converter(debug=False)
 
@@ -1183,9 +1190,8 @@ def test_aggregate_reducers_reuse():
         {"a": {"b": 0}},
     ]
     result = converter(data)
-    code_str = get_code_str(converter)
     assert result == [[0, -1, 0], [0, 7, 0], [0, 0, 77], 77]
-    assert code_str.count("77") == 2
+    assert calls == [77]
 
     converter = c.aggregate(
         [

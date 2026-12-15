@@ -283,6 +283,8 @@ def _has_free_var(code: str, var_name: str) -> bool:
 class SortConversion(BaseConversion):
     """Extended version of sorted(..., key=key, reverse=reverse)."""
 
+    shareable_in_reducer = False
+
     def __init__(self, key=None, reverse=False):
         """Initialize SortConversion.
 

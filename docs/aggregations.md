@@ -219,14 +219,37 @@ input or fewer than two reduced values; `PopulationVariance` and
   keys) via per-row temporaries within compatible guard scopes. Expression
   interiors are treated as opaque (sub-expressions and common lookup prefixes
   across distinct expressions are not hoisted); to reuse an expensive
-  sub-expression across reducers, pre-project each row first, e.g.
-  `c.iter(...).pipe(c.aggregate(...))`. `where` and value expressions are
-  treated as deterministic and side-effect-free on the row, a value shared
-  between reducers is the same object (so custom reducer callables must not
-  mutate received values), built-in single-use iterator conversions/calls and
-  mutable container literal/comprehension conversions (`c.list`, `c.dict`,
-  `c.set`, comprehensions) are not shared, and `initial=` expressions are never
-  shared.
+  sub-expression across reducers, pre-project each row first:
+
+  ```python
+  # Before: json.loads runs twice per row because each reducer has a distinct
+  # complete expression (parsed["a"] vs parsed["b"]):
+  c.aggregate({
+      "sum_a": c.ReduceFuncs.Sum(c.call_func(json.loads, c.this).item("a")),
+      "max_b": c.ReduceFuncs.Max(c.call_func(json.loads, c.this).item("b")),
+  })
+
+  # After: pre-project once per row, then aggregate over the parsed dicts:
+  c.iter(c.call_func(json.loads, c.this)).pipe(
+      c.aggregate({
+          "sum_a": c.ReduceFuncs.Sum(c.item("a")),
+          "max_b": c.ReduceFuncs.Max(c.item("b")),
+      })
+  )
+  ```
+
+  `where` and value expressions are treated as deterministic and
+  side-effect-free on the row, a value shared between reducers is the same
+  object (so custom reducer callables must not mutate received values),
+  built-in single-use iterator conversions/calls and mutable container
+  conversions (`c.list`, `c.dict`, `c.set`, comprehensions, sorts, windows,
+  and wrapped/branched/nested-aggregate outputs that forward them) are not
+  shared across sibling reducers (while repeated uses inside a single reducer
+  still bind locally), and `initial=` expressions are never shared.
+  Arbitrary method calls (e.g. `.call_method("__iter__")`), custom
+  iterator-returning callables, and raw `c.inline_expr` interiors remain
+  opaque to sharing — avoid repeating custom single-use iterator calls across
+  sibling reducers.
   Within a row, unguarded reducers run before `where=`-guarded ones; evaluation
   order across reducers is otherwise unspecified.
 * **Label scoping inside reducers:** A label written inside a reducer argument

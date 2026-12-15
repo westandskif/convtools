@@ -34,12 +34,13 @@ from ._base import (
     NaiveConversion,
     This,
     Tuple_,
+    _is_iterator_callable,
     _None,
     _none,
+    classify_sharing,
     ensure_conversion,
-    is_shareable_conversion,
 )
-from ._reducer_sharing import ReducerRecord
+from ._reducer_sharing import BlockSharing, ReducerRecord
 
 if TYPE_CHECKING:
     from ._aggregations import ReduceManager
@@ -92,10 +93,6 @@ def _substitute_names(code, name_to_placeholder):
     return "".join(parts)
 
 
-_SINGLE_EAGER_1 = ((True,), (1,), False, 0)
-_PAIR_EAGER_1 = ((True, True), (1, 1), False, 0)
-
-
 def _owner_of(cls, attr_name):
     for base in cls.__mro__:
         if attr_name in base.__dict__:
@@ -103,24 +100,47 @@ def _owner_of(cls, attr_name):
     return None
 
 
-def _default_block_sharing(lines, n_values):
+def _default_block_sharing(lines, n_values) -> BlockSharing:
     joined = "\n".join(lines)
     return (
         (False,) * n_values,
         tuple(1 if f"%(value{i})s" in joined else 0 for i in range(n_values)),
-        False,
         1 if "%(row)s" in joined else 0,
     )
 
 
-def _resolve_block_sharing(reducer, attr_name, meta_name, lines, n_values):
+def _derive_builtin_block_sharing(lines, n_values) -> BlockSharing:
+    joined = "\n".join(lines)
+    weights = tuple(
+        min(2, joined.count(f"%(value{i})s")) for i in range(n_values)
+    )
+    eager = tuple(bool(w) for w in weights)
+    row_weight = 1 if "%(row)s" in joined else 0
+    return eager, weights, row_weight
+
+
+def _resolve_block_sharing(
+    reducer, attr_name, lines, n_values
+) -> BlockSharing:
     if attr_name not in reducer.__dict__:
         owner = _owner_of(type(reducer), attr_name)
         if owner is not None:
-            meta = owner.__dict__.get(meta_name)
-            if meta is not None:
-                return meta(reducer, lines) if callable(meta) else meta
+            if attr_name == "reduce_lines":
+                meta = owner.__dict__.get("_reduce_sharing")
+                if meta is not None:
+                    return meta(reducer, lines) if callable(meta) else meta
+            if owner.__module__ == __name__:
+                return _derive_builtin_block_sharing(lines, n_values)
     return _default_block_sharing(lines, n_values)
+
+
+def _call_if_callable_naive(conv: BaseConversion) -> BaseConversion:
+    if isinstance(conv, NaiveConversion) and callable(conv.value):
+        val = conv.value
+        conv = conv.call()
+        if val is list or val is dict or val is set:
+            conv.shareable_in_reducer = False
+    return conv
 
 
 class BaseReducer(BaseConversion):
@@ -191,7 +211,7 @@ class BaseReducer(BaseConversion):
             if isinstance(initial, NaiveConversion) and callable(
                 initial.value
             ):
-                initial = initial.call()
+                initial = _call_if_callable_naive(initial)
                 self.owns_accumulator = True
 
             # a caller-passed initial (or a class initial with no class
@@ -208,9 +228,7 @@ class BaseReducer(BaseConversion):
         if default is _none:
             raise ValueError("default is not provided")
 
-        default = self.ensure_conversion(default)
-        if isinstance(default, NaiveConversion) and callable(default.value):
-            default = default.call()
+        default = _call_if_callable_naive(self.ensure_conversion(default))
 
         return default, initial
 
@@ -223,6 +241,17 @@ class BaseReducer(BaseConversion):
             return option_value(ctx)
         return option_value
 
+    def _is_output_shareable(self, input_shareable, check):
+        return (
+            self.shareable_in_reducer
+            and (isinstance(self.default, _None) or check(self.default, True))
+            and (
+                not self.internals_are_public
+                or isinstance(self.initial, _None)
+                or check(self.initial, input_shareable)
+            )
+        )
+
     def gen_code_and_update_ctx(self, code_input, ctx) -> str:
         managers = ctx.get("current_reduce_manager")
         if not managers or not managers[-1].accepts_reducers:
@@ -233,25 +262,33 @@ class BaseReducer(BaseConversion):
         reduce_manager: "ReduceManager" = managers[-1]
         loop_code_input = reduce_manager.resolve_loop_input(code_input)
         input_shareable = reduce_manager.input_shareable
+        input_trivial = reduce_manager.input_trivial
+        memo = ctx.setdefault(self.SHARING_OUTPUT_MEMO, {})
 
         # each reducer argument is its own label scope (user arguments
         # compiled by option callables, e.g. ArraySorted key, open their
         # own); anything else compiled here reads as outer
         where_code = None
+        where_bindable = False
         where_shareable = False
         if not isinstance(self.where, _None):
             with reduce_manager.label_scope():
                 where_code = self.where.gen_code_and_update_ctx(
                     loop_code_input, ctx
                 )
-            where_shareable = is_shareable_conversion(
-                self.where, where_code, input_shareable
+            where_bindable, where_shareable = classify_sharing(
+                self.where,
+                where_code,
+                input_shareable,
+                input_trivial,
+                memo=memo,
             )
 
         works_with_not_none_only = self.get_option(
             "works_with_not_none_only", ctx
         )
         value_codes = []
+        value_bindable = []
         value_shareable = []
         not_none_flags = []
         for index, expression in enumerate(self.expressions):
@@ -260,11 +297,15 @@ class BaseReducer(BaseConversion):
                     loop_code_input, ctx
                 )
             value_codes.append(expression_code)
-            value_shareable.append(
-                is_shareable_conversion(
-                    expression, expression_code, input_shareable
-                )
+            bindable, shareable = classify_sharing(
+                expression,
+                expression_code,
+                input_shareable,
+                input_trivial,
+                memo=memo,
             )
+            value_bindable.append(bindable)
+            value_shareable.append(shareable)
             not_none_flags.append(
                 bool(works_with_not_none_only[index])
                 and not expression.has_hint(
@@ -274,13 +315,8 @@ class BaseReducer(BaseConversion):
 
         n_values = len(value_codes)
         reduce_lines = tuple(self.get_option("reduce_lines", ctx) or ())
-        (
-            reduce_eager,
-            reduce_weights,
-            reduce_row_eager,
-            reduce_row_weight,
-        ) = _resolve_block_sharing(
-            self, "reduce_lines", "_reduce_sharing", reduce_lines, n_values
+        reduce_sharing = _resolve_block_sharing(
+            self, "reduce_lines", reduce_lines, n_values
         )
         if not isinstance(self.initial, _None) and self.internals_are_public:
             with reduce_manager.label_scope():
@@ -291,10 +327,7 @@ class BaseReducer(BaseConversion):
                 "%(result)s = {}".format(initial_code.replace("%", "%%")),
                 *reduce_lines,
             )
-            init_eager = reduce_eager
-            init_weights = reduce_weights
-            init_row_eager = reduce_row_eager
-            init_row_weight = reduce_row_weight
+            init_sharing = reduce_sharing
         else:
             prepare_first_lines = tuple(
                 self.get_option("prepare_first_lines", ctx) or ()
@@ -305,38 +338,26 @@ class BaseReducer(BaseConversion):
                     "(prepare_first_lines); every reducer must initialize "
                     "its result on the first row"
                 )
-            (
-                init_eager,
-                init_weights,
-                init_row_eager,
-                init_row_weight,
-            ) = _resolve_block_sharing(
-                self,
-                "prepare_first_lines",
-                "_init_sharing",
-                prepare_first_lines,
-                n_values,
+            init_sharing = _resolve_block_sharing(
+                self, "prepare_first_lines", prepare_first_lines, n_values
             )
 
-        row_shareable = input_shareable and not loop_code_input.isidentifier()
+        row_bindable = not input_trivial and not loop_code_input.isidentifier()
         record = ReducerRecord(
             where_code=where_code,
+            where_bindable=where_bindable,
             where_shareable=where_shareable,
             value_codes=tuple(value_codes),
+            value_bindable=tuple(value_bindable),
             value_shareable=tuple(value_shareable),
             not_none_flags=tuple(not_none_flags),
             prepare_first_lines=prepare_first_lines,
             reduce_lines=reduce_lines,
             row_code=loop_code_input,
-            row_shareable=row_shareable,
-            init_eager=init_eager,
-            init_weights=init_weights,
-            init_row_eager=init_row_eager,
-            init_row_weight=init_row_weight,
-            reduce_eager=reduce_eager,
-            reduce_weights=reduce_weights,
-            reduce_row_eager=reduce_row_eager,
-            reduce_row_weight=reduce_row_weight,
+            row_bindable=row_bindable,
+            row_shareable=input_shareable,
+            init_sharing=init_sharing,
+            reduce_sharing=reduce_sharing,
         )
         new_code_input = reduce_manager.add_reducer_code(record)
 
@@ -420,8 +441,11 @@ class SumReducer(SingleExpressionReducer):
     default = NaiveConversion(0)
     internals_are_public = True
     works_with_not_none_only = (False,)
-    _init_sharing = _SINGLE_EAGER_1
-    _reduce_sharing = _SINGLE_EAGER_1
+
+    def _is_output_shareable(self, input_shareable, check):
+        return super()._is_output_shareable(input_shareable, check) and check(
+            self.expressions[0], input_shareable
+        )
 
     def prepare_first_lines(self, ctx):  # pylint: disable=unused-argument
         if self.expressions[0].has_hint(BaseConversion.OutputHints.NOT_NONE):
@@ -448,17 +472,11 @@ class SumOrNoneReducer(SingleExpressionReducer):
     internals_are_public = True
     works_with_not_none_only = (False,)
     prepare_first_lines = ("%(result)s = %(value0)s",)
-    _init_sharing = _SINGLE_EAGER_1
 
-    def _reduce_sharing(self, _lines):
-        w = (
-            1
-            if self.expressions[0].has_hint(
-                BaseConversion.OutputHints.NOT_NONE
-            )
-            else 2
+    def _is_output_shareable(self, input_shareable, check):
+        return super()._is_output_shareable(input_shareable, check) and check(
+            self.expressions[0], input_shareable
         )
-        return (True,), (w,), False, 0
 
     def reduce_lines(self, ctx):  # pylint: disable=unused-argument
         if self.owns_accumulator:
@@ -484,8 +502,11 @@ class _ComparisonReducer(SingleExpressionReducer):
     internals_are_public = True
     works_with_not_none_only = (True,)
     prepare_first_lines = ("%(result)s = %(value0)s",)
-    _init_sharing = _SINGLE_EAGER_1
-    _reduce_sharing = ((True,), (2,), False, 0)
+
+    def _is_output_shareable(self, input_shareable, check):
+        return super()._is_output_shareable(input_shareable, check) and check(
+            self.expressions[0], input_shareable
+        )
 
     @property
     def reduce_lines(self):
@@ -520,13 +541,6 @@ class CountReducer(OptionalExpressionReducer):
     prepare_first_lines = ("%(result)s = 1",)
     reduce_lines = ("%(result)s += 1",)
 
-    def _no_value_sharing(self, _lines):
-        n = len(self.expressions)
-        return (False,) * n, (0,) * n, False, 0
-
-    _init_sharing = _no_value_sharing
-    _reduce_sharing = _no_value_sharing
-
     def works_with_not_none_only(self, ctx):  # pylint: disable=unused-argument
         if len(self.expressions) == 1 and not self.expressions[0].has_hint(
             BaseConversion.OutputHints.NOT_NONE
@@ -542,8 +556,6 @@ class CountDistinctReducer(SingleExpressionReducer):
     prepare_first_lines = ("%(result)s = {%(value0)s}",)
     reduce_lines = ("%(result)s.add(%(value0)s)",)
     post_conversion = CallFunc(len, This)
-    _init_sharing = _SINGLE_EAGER_1
-    _reduce_sharing = _SINGLE_EAGER_1
 
 
 class FirstReducer(SingleExpressionReducer):
@@ -552,8 +564,11 @@ class FirstReducer(SingleExpressionReducer):
     works_with_not_none_only = (False,)
     prepare_first_lines = ("%(result)s = %(value0)s",)
     reduce_lines = ()
-    _init_sharing = _SINGLE_EAGER_1
-    _reduce_sharing = ((False,), (0,), False, 0)
+
+    def _is_output_shareable(self, input_shareable, check):
+        return super()._is_output_shareable(input_shareable, check) and check(
+            self.expressions[0], input_shareable
+        )
 
 
 class LastReducer(SingleExpressionReducer):
@@ -562,18 +577,21 @@ class LastReducer(SingleExpressionReducer):
     works_with_not_none_only = (False,)
     prepare_first_lines = ("%(result)s = %(value0)s",)
     reduce_lines = ("%(result)s = %(value0)s",)
-    _init_sharing = _SINGLE_EAGER_1
-    _reduce_sharing = _SINGLE_EAGER_1
+
+    def _is_output_shareable(self, input_shareable, check):
+        return super()._is_output_shareable(input_shareable, check) and check(
+            self.expressions[0], input_shareable
+        )
 
 
 class FirstNReducer(SingleExpressionReducer):
     """Return the first N values."""
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False,)
-    _init_sharing = _SINGLE_EAGER_1
-    _reduce_sharing = ((False,), (1,), False, 0)
+    _reduce_sharing = ((False,), (1,), 0)
 
     def __init__(self, n: int, expr, *args, **kwargs):
         if not isinstance(n, int):
@@ -595,11 +613,10 @@ class FirstNReducer(SingleExpressionReducer):
 class LastNReducer(SingleExpressionReducer):
     """Return the last N values."""
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False,)
-    _init_sharing = _SINGLE_EAGER_1
-    _reduce_sharing = _SINGLE_EAGER_1
 
     def __init__(self, n: int, expr, *args, **kwargs):
         if not isinstance(n, int):
@@ -631,8 +648,12 @@ class MaxRowReducer(SingleExpressionReducer):
         "    %(result)s = (%(value0)s, %(row)s)",
     )
     post_conversion = GetItem(1)
-    _init_sharing = ((True,), (1,), True, 1)
-    _reduce_sharing = ((True,), (2,), False, 1)
+
+    def _is_output_shareable(self, input_shareable, check):
+        return (
+            super()._is_output_shareable(input_shareable, check)
+            and input_shareable
+        )
 
 
 class MinRowReducer(SingleExpressionReducer):
@@ -647,20 +668,23 @@ class MinRowReducer(SingleExpressionReducer):
         "    %(result)s = (%(value0)s, %(row)s)",
     )
     post_conversion = GetItem(1)
-    _init_sharing = ((True,), (1,), True, 1)
-    _reduce_sharing = ((True,), (2,), False, 1)
+
+    def _is_output_shareable(self, input_shareable, check):
+        return (
+            super()._is_output_shareable(input_shareable, check)
+            and input_shareable
+        )
 
 
 class ArrayReducer(SingleExpressionReducer):
     """Collect values into an array."""
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = True
     works_with_not_none_only = (False,)
     prepare_first_lines = ("%(result)s = [%(value0)s]",)
     reduce_lines = ("%(result)s.append(%(value0)s)",)
-    _init_sharing = _SINGLE_EAGER_1
-    _reduce_sharing = _SINGLE_EAGER_1
 
     def get_single_agg_reduction(self):
         if (
@@ -827,16 +851,12 @@ class WelfordCovarianceAccumulator:
 class ArraySortedReducer(SingleExpressionReducer):
     """Reduce values to a sorted array."""
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False,)
     reduce_lines = ("%(result)s.append(%(value0)s)",)
     post_conversion: Any = This.call_method("get")
-    _reduce_sharing = _SINGLE_EAGER_1
-
-    def _init_sharing(self, lines):
-        joined = "\n".join(lines)
-        return (True,), (max(1, joined.count("%(value0)s")),), False, 0
 
     def __init__(self, *args, key=None, reverse=False, **kwargs):
         super().__init__(*args, **kwargs)
@@ -859,14 +879,13 @@ class ArraySortedReducer(SingleExpressionReducer):
 
 
 class ArrayDistinctReducer(SingleExpressionReducer):
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False,)
     prepare_first_lines = ("%(result)s = { %(value0)s: None }",)
     reduce_lines = ("%(result)s[%(value0)s] = None",)
     post_conversion = This.as_type(list)
-    _init_sharing = _SINGLE_EAGER_1
-    _reduce_sharing = _SINGLE_EAGER_1
 
 
 class VarianceReducer(SingleExpressionReducer):
@@ -878,8 +897,6 @@ class VarianceReducer(SingleExpressionReducer):
     prepare_first_lines = ("%(result)s = WelfordAccumulator(%(value0)s)",)
     reduce_lines = ("%(result)s.update(%(value0)s)",)
     post_conversion = This.call_method("get_variance")
-    _init_sharing = _SINGLE_EAGER_1
-    _reduce_sharing = _SINGLE_EAGER_1
 
 
 class PopulationVarianceReducer(SingleExpressionReducer):
@@ -891,8 +908,6 @@ class PopulationVarianceReducer(SingleExpressionReducer):
     prepare_first_lines = ("%(result)s = WelfordAccumulator(%(value0)s)",)
     reduce_lines = ("%(result)s.update(%(value0)s)",)
     post_conversion = This.call_method("get_population_variance")
-    _init_sharing = _SINGLE_EAGER_1
-    _reduce_sharing = _SINGLE_EAGER_1
 
 
 def std_dev_reducer(conv, *args, **kwargs) -> BaseConversion:
@@ -920,8 +935,6 @@ class CovarianceReducer(BaseDictReducer):
     )
     reduce_lines = ("%(result)s.update(%(value0)s, %(value1)s)",)
     post_conversion = This.call_method("get_covariance")
-    _init_sharing = _PAIR_EAGER_1
-    _reduce_sharing = _PAIR_EAGER_1
 
 
 class CorrelationReducer(BaseDictReducer):
@@ -935,8 +948,6 @@ class CorrelationReducer(BaseDictReducer):
     )
     reduce_lines = ("%(result)s.update(%(value0)s, %(value1)s)",)
     post_conversion = This.call_method("get_correlation")
-    _init_sharing = _PAIR_EAGER_1
-    _reduce_sharing = _PAIR_EAGER_1
 
 
 class DictReducer(BaseDictReducer):
@@ -946,13 +957,12 @@ class DictReducer(BaseDictReducer):
     Values: defined by the second argument, reduced with Last.
     """
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
     prepare_first_lines = ("%(result)s = { %(value0)s: %(value1)s }",)
     reduce_lines = ("%(result)s[%(value0)s] = %(value1)s",)
-    _init_sharing = _PAIR_EAGER_1
-    _reduce_sharing = _PAIR_EAGER_1
 
 
 lock_default_dict_conversion = InlineExpr(
@@ -967,6 +977,7 @@ class DictArrayReducer(BaseDictReducer):
     Values: defined by the second argument, reduced with Array.
     """
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
@@ -976,8 +987,6 @@ class DictArrayReducer(BaseDictReducer):
     )
     reduce_lines = ("%(result)s[%(value0)s].append(%(value1)s)",)
     post_conversion = lock_default_dict_conversion
-    _init_sharing = _PAIR_EAGER_1
-    _reduce_sharing = _PAIR_EAGER_1
 
 
 class DictArrayDistinctReducer(BaseDictReducer):
@@ -987,6 +996,7 @@ class DictArrayDistinctReducer(BaseDictReducer):
     Values: defined by the second argument, reduced with ArrayDistinct.
     """
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
@@ -998,8 +1008,6 @@ class DictArrayDistinctReducer(BaseDictReducer):
     post_conversion = InlineExpr(
         "{{k_: list(v_) for k_, v_ in {}.items()}}"
     ).pass_args(This)
-    _init_sharing = _PAIR_EAGER_1
-    _reduce_sharing = _PAIR_EAGER_1
 
 
 class DictSumReducer(BaseDictReducer):
@@ -1010,6 +1018,7 @@ class DictSumReducer(BaseDictReducer):
        * None is considered 0
     """
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
@@ -1018,8 +1027,6 @@ class DictSumReducer(BaseDictReducer):
         "%(result)s[%(value0)s] = %(value1)s or 0",
     )
     post_conversion = lock_default_dict_conversion
-    _init_sharing = _PAIR_EAGER_1
-    _reduce_sharing = ((True, True), (2, 1), False, 0)
 
     def reduce_lines(self, ctx):  # pylint: disable=unused-argument
         if self.expressions[1].has_hint(BaseConversion.OutputHints.NOT_NONE):
@@ -1040,6 +1047,7 @@ class DictSumOrNoneReducer(BaseDictReducer):
        * if at least one None is met, the result is None
     """
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
@@ -1048,17 +1056,6 @@ class DictSumOrNoneReducer(BaseDictReducer):
         "%(result)s[%(value0)s] = %(value1)s",
     )
     post_conversion = lock_default_dict_conversion
-    _init_sharing = _PAIR_EAGER_1
-
-    def _reduce_sharing(self, _lines):
-        w1 = (
-            1
-            if self.expressions[1].has_hint(
-                BaseConversion.OutputHints.NOT_NONE
-            )
-            else 2
-        )
-        return (True, True), (2, w1), False, 0
 
     def reduce_lines(self, ctx):  # pylint: disable=unused-argument
         if self.expressions[1].has_hint(BaseConversion.OutputHints.NOT_NONE):
@@ -1078,11 +1075,10 @@ class _DictComparisonReducer(BaseDictReducer):
 
     comparison_op: str  # ">" for DictMax, "<" for DictMin
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     prepare_first_lines = ("%(result)s = { %(value0)s: %(value1)s }",)
-    _init_sharing = _PAIR_EAGER_1
-    _reduce_sharing = ((True, True), (2, 2), False, 0)
 
     def works_with_not_none_only(self, ctx):  # pylint: disable=unused-argument
         if self.expressions[1].has_hint(BaseConversion.OutputHints.NOT_NONE):
@@ -1125,6 +1121,7 @@ class DictCountReducer(BaseDictReducer):
        * counts non None values if 2nd arg is passed
     """
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     prepare_first_lines = ("%(result)s = { %(value0)s: 1 }",)
@@ -1134,16 +1131,6 @@ class DictCountReducer(BaseDictReducer):
         "else:",
         "    %(result)s[%(value0)s] += 1",
     )
-
-    def _init_sharing(self, _lines):
-        if len(self.expressions) == 1:
-            return _SINGLE_EAGER_1
-        return (True, False), (1, 0), False, 0
-
-    def _reduce_sharing(self, _lines):
-        if len(self.expressions) == 1:
-            return (True,), (2,), False, 0
-        return (True, False), (2, 0), False, 0
 
     def check_expressions(self):
         BaseReducer.check_expressions(self)
@@ -1177,6 +1164,7 @@ class DictCountDistinctReducer(BaseDictReducer):
     Values: defined by the second argument, reduced with CountDistinct.
     """
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     prepare_first_lines = ("%(result)s = { %(value0)s: { %(value1)s } }",)
@@ -1189,8 +1177,7 @@ class DictCountDistinctReducer(BaseDictReducer):
     post_conversion = InlineExpr(
         "{{ k_: len(v_) for k_, v_ in {}.items() }}"
     ).pass_args(This)
-    _init_sharing = _PAIR_EAGER_1
-    _reduce_sharing = ((True, True), (2, 1), False, 0)
+    _reduce_sharing = ((True, True), (2, 1), 0)
 
     def works_with_not_none_only(self, ctx):  # pylint: disable=unused-argument
         if self.expressions[1].has_hint(BaseConversion.OutputHints.NOT_NONE):
@@ -1205,6 +1192,7 @@ class DictFirstReducer(BaseDictReducer):
     Values: defined by the second argument, reduced with First.
     """
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
@@ -1213,8 +1201,7 @@ class DictFirstReducer(BaseDictReducer):
         "if %(value0)s not in %(result)s:",
         "    %(result)s[%(value0)s] = %(value1)s",
     )
-    _init_sharing = _PAIR_EAGER_1
-    _reduce_sharing = ((True, False), (2, 1), False, 0)
+    _reduce_sharing = ((True, False), (2, 1), 0)
 
 
 class DictLastReducer(BaseDictReducer):
@@ -1224,13 +1211,12 @@ class DictLastReducer(BaseDictReducer):
     Values: defined by the second argument, reduced with Last.
     """
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
     prepare_first_lines = ("%(result)s = { %(value0)s: %(value1)s }",)
     reduce_lines = ("%(result)s[%(value0)s] = %(value1)s",)
-    _init_sharing = _PAIR_EAGER_1
-    _reduce_sharing = _PAIR_EAGER_1
 
     def get_single_agg_reduction(self):
         if (
@@ -1253,11 +1239,11 @@ class DictFirstNReducer(BaseDictReducer):
     Values: defined by the second argument, reduced with FirstN (first N values per key).
     """
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
-    _init_sharing = _PAIR_EAGER_1
-    _reduce_sharing = ((True, False), (2, 1), False, 0)
+    _reduce_sharing = ((True, False), (2, 1), 0)
 
     def __init__(self, n: int, key_expr, value_expr, *args, **kwargs):
         if not isinstance(n, int):
@@ -1286,11 +1272,10 @@ class DictLastNReducer(BaseDictReducer):
     Values: defined by the second argument, reduced with LastN (last N values per key).
     """
 
+    shareable_in_reducer = False
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
-    _init_sharing = _PAIR_EAGER_1
-    _reduce_sharing = _PAIR_EAGER_1
 
     def __init__(self, n: int, key_expr, value_expr, *args, **kwargs):
         if not isinstance(n, int):
@@ -1333,8 +1318,6 @@ class WeightedAverageReducer(BaseDictReducer):
         "%(result)s[0] = %(result)s[0] + %(value0)s * %(value1)s",
         "%(result)s[1] = %(result)s[1] + %(value1)s",
     )
-    _init_sharing = ((True, True), (1, 2), False, 0)
-    _reduce_sharing = ((True, True), (1, 2), False, 0)
 
     def post_conversion(self, ctx):  # pylint: disable=unused-argument
         return If(This.item(1), This.item(0) / This.item(1), None)
@@ -1347,11 +1330,7 @@ class AverageReducerDispatcher(ReducerDispatcher):
         self, value, weight=1, default=None, where=None
     ) -> "BaseConversion":
         if default is not None:
-            default = ensure_conversion(default)
-            if isinstance(default, NaiveConversion) and callable(
-                default.value
-            ):
-                default = default.call()
+            default = _call_if_callable_naive(ensure_conversion(default))
         if isinstance(weight, (int, float, Decimal)) and weight:
             return If(
                 CountReducer(value, where=where),
@@ -1373,6 +1352,8 @@ class TopReducer(DictCountReducer):
     The resulting list is sorted in descending order of value frequency.
     """
 
+    shareable_in_reducer = False
+
     def __init__(self, k: int, key_conv, *args, **kwargs):
         if not isinstance(k, int):
             raise TypeError("K must be an integer.")
@@ -1393,6 +1374,13 @@ class TopReducer(DictCountReducer):
 
 
 class ModeReducer(DictCountReducer):
+    shareable_in_reducer = True
+
+    def _is_output_shareable(self, input_shareable, check):
+        return super()._is_output_shareable(input_shareable, check) and check(
+            self.expressions[0], input_shareable
+        )
+
     def __init__(self, conv, *args, **kwargs):
         super().__init__(conv, conv, *args, **kwargs)
 
@@ -1419,8 +1407,14 @@ class PercentileReducer(ArraySortedReducer):
       * "nearest"
     """
 
+    shareable_in_reducer = True
     interpolation_to_method: ClassVar[Dict[str, Callable]] = {}
     works_with_not_none_only = (True,)
+
+    def _is_output_shareable(self, input_shareable, check):
+        return super()._is_output_shareable(input_shareable, check) and check(
+            self.expressions[0], input_shareable
+        )
 
     def __init__(
         self, percentile: float, conv, *args, interpolation="linear", **kwargs
@@ -1672,13 +1666,19 @@ class Reduce(BaseReducer):
                 stacklevel=1,
             )
 
+    def _is_output_shareable(self, input_shareable, check):
+        return super()._is_output_shareable(input_shareable, check) and not (
+            isinstance(self.to_call_with_2_args, NaiveConversion)
+            and _is_iterator_callable(self.to_call_with_2_args.value)
+        )
+
     def works_with_not_none_only(self, ctx):  # pylint: disable=unused-argument
         return (False,) * len(self.expressions)
 
     def _reduce_sharing(self, lines):
         n = len(self.expressions)
         if isinstance(self.to_call_with_2_args, NaiveConversion):
-            return (True,) * n, (1,) * n, False, 0
+            return (True,) * n, (1,) * n, 0
         return _default_block_sharing(lines, n)
 
     def reduce_lines(self, ctx):

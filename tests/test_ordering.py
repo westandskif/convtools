@@ -551,72 +551,48 @@ def test_sorting_key_still_uses_reversed_ordering():
     assert result == [{"a": 3}, {"a": 2}, {"a": 1}]
 
 
+_SHORT_DICT_ROWS = [{"a": 1, "b": 2}, {"a": 2, "b": 1}]
+_LONG_DICT_ROWS = [{"a": 1, "b": 2}, {"a": 2, "b": 1}, {"a": 1, "b": 0}]
+
+
 @pytest.mark.parametrize(
     "key,short_data,long_data",
     [
         (None, [2, 1], [2, 1, 3]),
-        (
-            lambda x: x["a"],
-            [{"a": 2}, {"a": 1}],
-            [{"a": 2}, {"a": 1}, {"a": 3}],
-        ),
-        (
-            c.item("a"),
-            [{"a": 2}, {"a": 1}],
-            [{"a": 2}, {"a": 1}, {"a": 3}],
-        ),
-        (
-            c.item("a").desc(),
-            [{"a": 2}, {"a": 1}],
-            [{"a": 2}, {"a": 1}, {"a": 3}],
-        ),
+        (lambda x: x["a"], _SHORT_DICT_ROWS, _LONG_DICT_ROWS),
+        (c.item("a"), _SHORT_DICT_ROWS, _LONG_DICT_ROWS),
+        (c.item("a").desc(), _SHORT_DICT_ROWS, _LONG_DICT_ROWS),
         (
             (c.item("a").desc(), c.item("b")),
-            [{"a": 1, "b": 2}, {"a": 2, "b": 1}],
-            [{"a": 1, "b": 2}, {"a": 2, "b": 1}, {"a": 1, "b": 0}],
+            _SHORT_DICT_ROWS,
+            _LONG_DICT_ROWS,
         ),
     ],
     ids=["no-key", "callable-key", "single-asc", "single-desc", "multi-pass"],
 )
-@pytest.mark.parametrize(
-    "rev_expr,is_if_multiple",
-    [
-        (c.this.len() > 2, False),
-        (c.naive({}).item("k", default=c.this.len() > 2), False),
-        (c.if_multiple((c.input_arg("r"), True), else_=False), True),
-    ],
-    ids=["len", "hidden-getitem", "if-multiple"],
-)
-def test_sort_input_dependent_reverse_all_paths(
-    key, short_data, long_data, rev_expr, is_if_multiple
-):
-    conv = c.sort(key=key, reverse=rev_expr).gen_converter()
+def test_sort_input_dependent_reverse_all_paths(key, short_data, long_data):
     exp_short_false = c.this.sort(key=key, reverse=False).execute(short_data)
     exp_long_false = c.this.sort(key=key, reverse=False).execute(long_data)
     exp_long_true = c.this.sort(key=key, reverse=True).execute(long_data)
-    if is_if_multiple:
-        assert conv(long_data, r=False) == exp_long_false
-        assert conv(long_data, r=True) == exp_long_true
-    else:
+
+    for rev_expr in (
+        c.this.len() > 2,
+        c.naive({}).item("k", default=c.this.len() > 2),
+    ):
+        conv = c.sort(key=key, reverse=rev_expr).gen_converter()
         assert conv(short_data) == exp_short_false
         assert conv(long_data) == exp_long_true
 
+    conv_ifm = c.sort(
+        key=key,
+        reverse=c.if_multiple((c.input_arg("r"), True), else_=False),
+    ).gen_converter()
+    assert conv_ifm(long_data, r=False) == exp_long_false
+    assert conv_ifm(long_data, r=True) == exp_long_true
+
 
 def test_sort_input_dependent_reverse_with_labels_and_input_args():
-    short_rows = [{"a": 1, "b": 2}, {"a": 2, "b": 1}]
-    long_rows = [{"a": 1, "b": 2}, {"a": 2, "b": 1}, {"a": 1, "b": 0}]
     mixed_key = (c.item("a").desc(), c.item("b"))
-    expected = {
-        (False, False): c.this.sort(key=mixed_key, reverse=False).execute(
-            short_rows
-        ),
-        (True, False): c.this.sort(key=mixed_key, reverse=False).execute(
-            long_rows
-        ),
-        (True, True): c.this.sort(key=mixed_key, reverse=True).execute(
-            long_rows
-        ),
-    }
     conv = (
         c.this.add_label("cfg")
         .item("rows")
@@ -627,18 +603,14 @@ def test_sort_input_dependent_reverse_with_labels_and_input_args():
         )
         .gen_converter()
     )
-    assert (
-        conv({"rows": long_rows, "enabled": True}, n=2)
-        == expected[(True, True)]
-    )
-    assert (
-        conv({"rows": long_rows, "enabled": False}, n=2)
-        == expected[(True, False)]
-    )
-    assert (
-        conv({"rows": short_rows, "enabled": True}, n=2)
-        == expected[(False, False)]
-    )
+    for rows, enabled, exp_rev in (
+        (_LONG_DICT_ROWS, True, True),
+        (_LONG_DICT_ROWS, False, False),
+        (_SHORT_DICT_ROWS, True, False),
+    ):
+        assert conv({"rows": rows, "enabled": enabled}, n=2) == c.this.sort(
+            key=mixed_key, reverse=exp_rev
+        ).execute(rows)
 
 
 def test_sort_input_dependent_reverse_evaluates_upstream_once():
@@ -1094,23 +1066,35 @@ def test_sort_lexical_scopes_and_grouper_keys():
         )
         assert res == [{"a": exp_a, "b": exp_b}]
 
-    # Grouper key AST substitution (shared, distinct, and with c.PREV)
-    key = c.this.sort(reverse=c.this.len() > 2).as_type(tuple)
-    assert (
-        c.group_by(key)
-        .aggregate((key, c.ReduceFuncs.Count()))
-        .execute([[2, 1], [1, 2]])
-    ) == [((1, 2), 2)]
-    assert (
-        c.group_by(c.this.sort(reverse=c.this.len() > 2).as_type(tuple))
-        .aggregate(
-            (
-                c.this.sort(reverse=c.this.len() > 2).as_type(tuple),
-                c.ReduceFuncs.Count(),
+    # Grouper key AST substitution (shared & distinct instances across plain,
+    # single-direction computed, and mixed multi-pass computed sorting keys)
+    for make_key, rows, expected in (
+        (
+            lambda: c.this.sort(reverse=c.this.len() > 2).as_type(tuple),
+            [[2, 1], [1, 2]],
+            [((1, 2), 2)],
+        ),
+        (
+            lambda: c.this.sort(key=c.item(0) + 1).as_type(tuple),
+            [[(2, "b"), (1, "a")], [(1, "a"), (2, "b")], [(0, "z")]],
+            [(((1, "a"), (2, "b")), 2), (((0, "z"),), 1)],
+        ),
+        (
+            lambda: c.this.sort(
+                key=((c.item(0) + 1).desc(), c.item(1))
+            ).as_type(tuple),
+            [[(1, 2), (2, 1), (1, 0)], [(2, 1), (1, 0), (1, 2)]],
+            [(((2, 1), (1, 0), (1, 2)), 2)],
+        ),
+    ):
+        shared = make_key()
+        for k1, k2 in ((shared, shared), (make_key(), make_key())):
+            assert (
+                c.group_by(k1)
+                .aggregate((k2, c.ReduceFuncs.Count()))
+                .execute(rows)
+                == expected
             )
-        )
-        .execute([[2, 1], [1, 2]])
-    ) == [((1, 2), 2)]
 
     prev_key = c.this.sort(reverse=c.this.len() > c.PREV.len()).as_type(tuple)
     grouped = c.group_by(prev_key).aggregate((prev_key, c.ReduceFuncs.Count()))
@@ -1129,44 +1113,6 @@ def test_sort_lexical_scopes_and_grouper_keys():
         [((2, 1), 2), ((5, 4), 1)],
         [((1, 2), 2)],
     ]
-
-    # Computed sorting keys reused as group_by keys (shared, distinct,
-    # single-direction, multi-pass mixed-direction, and input_arg collision)
-    def make_single_comp_key():
-        return c.this.sort(key=c.item(0) + 1).as_type(tuple)
-
-    single_rows = [[(2, "b"), (1, "a")], [(1, "a"), (2, "b")], [(0, "z")]]
-    single_expected = [(((1, "a"), (2, "b")), 2), (((0, "z"),), 1)]
-    shared_single = make_single_comp_key()
-    assert (
-        c.group_by(shared_single)
-        .aggregate((shared_single, c.ReduceFuncs.Count()))
-        .execute(single_rows)
-    ) == single_expected
-    assert (
-        c.group_by(make_single_comp_key())
-        .aggregate((make_single_comp_key(), c.ReduceFuncs.Count()))
-        .execute(single_rows)
-    ) == single_expected
-
-    def make_mixed_comp_key():
-        return c.this.sort(key=((c.item(0) + 1).desc(), c.item(1))).as_type(
-            tuple
-        )
-
-    mixed_rows = [[(1, 2), (2, 1), (1, 0)], [(2, 1), (1, 0), (1, 2)]]
-    mixed_expected = [(((2, 1), (1, 0), (1, 2)), 2)]
-    shared_mixed = make_mixed_comp_key()
-    assert (
-        c.group_by(shared_mixed)
-        .aggregate((shared_mixed, c.ReduceFuncs.Count()))
-        .execute(mixed_rows)
-    ) == mixed_expected
-    assert (
-        c.group_by(make_mixed_comp_key())
-        .aggregate((make_mixed_comp_key(), c.ReduceFuncs.Count()))
-        .execute(mixed_rows)
-    ) == mixed_expected
 
     arg_comp_key = c.this.sort(
         key=c.item(0) * c.input_arg("sorting_key__convtools__")

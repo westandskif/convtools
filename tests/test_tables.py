@@ -1605,60 +1605,68 @@ def test_table_pivot():
     assert consumed == ["first"]
 
 
-def test_table_pivot_column_collisions_and_edge_cases():
-    # Generated-vs-generated collision: int 1 vs str "1"
-    with pytest.raises(ValueError) as exc:
-        Table.from_rows(
-            [("x", 1, 4), ("x", "1", 7)], header=("id", "k", "v")
-        ).pivot(
-            rows=["id"],
-            columns=["k"],
-            values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
-        )
-    assert exc.value.args == ("such column already exists", "1 - sum")
-
-    # Generated-vs-generated collision across multi-column keys
-    with pytest.raises(ValueError) as exc:
-        Table.from_rows(
+@pytest.mark.parametrize(
+    "rows,header,pivot_rows,pivot_cols,prepare_names,expected_col",
+    [
+        (
+            [("x", 1, 4), ("x", "1", 7)],
+            ("id", "k", "v"),
+            ["id"],
+            ["k"],
+            None,
+            "1 - sum",
+        ),
+        (
             [("x", "a - b", "c", 1), ("x", "a", "b - c", 2)],
-            header=("id", "k1", "k2", "v"),
-        ).pivot(
-            rows=["id"],
-            columns=["k1", "k2"],
-            values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
-        )
-    assert exc.value.args == ("such column already exists", "a - b - c - sum")
-
-    # Generated-vs-generated collision via custom prepare_column_names
+            ("id", "k1", "k2", "v"),
+            ["id"],
+            ["k1", "k2"],
+            None,
+            "a - b - c - sum",
+        ),
+        (
+            [("x", "a", 1), ("x", "b", 2)],
+            ("id", "k", "v"),
+            ["id"],
+            ["k"],
+            lambda parts: "same",
+            "same",
+        ),
+        (
+            [("x", 1, 4)],
+            ("1 - sum", "k", "v"),
+            ["1 - sum"],
+            ["k"],
+            None,
+            "1 - sum",
+        ),
+        (
+            [("x", "a", 4)],
+            ("id", "k", "v"),
+            ["id"],
+            ["k"],
+            lambda parts: "id",
+            "id",
+        ),
+    ],
+)
+def test_table_pivot_column_collisions(
+    rows, header, pivot_rows, pivot_cols, prepare_names, expected_col
+):
+    kwargs = {}
+    if prepare_names is not None:
+        kwargs["prepare_column_names"] = prepare_names
     with pytest.raises(ValueError) as exc:
-        Table.from_rows(
-            [("x", "a", 1), ("x", "b", 2)], header=("id", "k", "v")
-        ).pivot(
-            rows=["id"],
-            columns=["k"],
+        Table.from_rows(rows, header=header).pivot(
+            rows=pivot_rows,
+            columns=pivot_cols,
             values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
-            prepare_column_names=lambda parts: "same",
+            **kwargs,
         )
-    assert exc.value.args == ("such column already exists", "same")
+    assert exc.value.args == ("such column already exists", expected_col)
 
-    # Generated-vs-grouping (rows) collision with default and custom names
-    with pytest.raises(ValueError) as exc:
-        Table.from_rows([("x", 1, 4)], header=("1 - sum", "k", "v")).pivot(
-            rows=["1 - sum"],
-            columns=["k"],
-            values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
-        )
-    assert exc.value.args == ("such column already exists", "1 - sum")
 
-    with pytest.raises(ValueError) as exc:
-        Table.from_rows([("x", "a", 4)], header=("id", "k", "v")).pivot(
-            rows=["id"],
-            columns=["k"],
-            values={"sum": c.ReduceFuncs.Sum(c.col("v"))},
-            prepare_column_names=lambda parts: "id",
-        )
-    assert exc.value.args == ("such column already exists", "id")
-
+def test_table_pivot_column_collisions_and_edge_cases():
     # Collision always raises even when source table uses mangle/keep/drop
     for policy in ("mangle", "keep", "drop"):
         with pytest.raises(ValueError) as exc:
@@ -1791,115 +1799,107 @@ def test_table_pivot_column_collisions_and_edge_cases():
 
 
 def test_join_after_take_drop():
-    expected = [{"c": 3, "a": 1, "d": 4}]
-
-    result = list(
-        Table.from_rows([("a", "b", "c"), (1, 2, 3)], header=True)
-        .take("c", "a")
-        .join(
+    cases = [
+        (
+            Table.from_rows([("a", "b", "c"), (1, 2, 3)], header=True).take(
+                "c", "a"
+            ),
             Table.from_rows([("a", "d"), (1, 4)], header=True),
-            on=["a"],
-            how="inner",
-        )
-        .into_iter_rows(dict)
-    )
-    assert result == expected
-
-    result = list(
-        Table.from_rows([["a", "b", "c"], [1, 2, 3]], header=True)
-        .take("c", "a")
-        .join(
+            ["a"],
+            "inner",
+            [{"c": 3, "a": 1, "d": 4}],
+        ),
+        (
+            Table.from_rows([["a", "b", "c"], [1, 2, 3]], header=True).take(
+                "c", "a"
+            ),
             Table.from_rows([["a", "d"], [1, 4]], header=True),
-            on=["a"],
-            how="inner",
-        )
-        .into_iter_rows(dict)
-    )
-    assert result == expected
-
-    result = list(
-        Table.from_rows([("x", "a", "b"), (0, 1, 2)], header=True)
-        .drop("x")
-        .join(
+            ["a"],
+            "inner",
+            [{"c": 3, "a": 1, "d": 4}],
+        ),
+        (
+            Table.from_rows([("x", "a", "b"), (0, 1, 2)], header=True).drop(
+                "x"
+            ),
             Table.from_rows([("a", "d"), (1, 4)], header=True),
-            on=["a"],
-            how="inner",
-        )
-        .into_iter_rows(dict)
-    )
-    assert result == [{"a": 1, "b": 2, "d": 4}]
-
-    result = list(
-        Table.from_rows([("a", "b", "c"), (1, 2, 3)], header=True)
-        .take("c", "a")
-        .join(
+            ["a"],
+            "inner",
+            [{"a": 1, "b": 2, "d": 4}],
+        ),
+        (
+            Table.from_rows([("a", "b", "c"), (1, 2, 3)], header=True).take(
+                "c", "a"
+            ),
             Table.from_rows([("a", "d"), (1, 4)], header=True),
-            on=c.LEFT.col("a") == c.RIGHT.col("a"),
-            how="inner",
-        )
-        .into_iter_rows(dict)
-    )
-    assert result == [{"c": 3, "a_LEFT": 1, "a_RIGHT": 1, "d": 4}]
-
-    result = list(
-        Table.from_rows([("a", "c"), (1, 3)], header=True)
-        .join(
+            c.LEFT.col("a") == c.RIGHT.col("a"),
+            "inner",
+            [{"c": 3, "a_LEFT": 1, "a_RIGHT": 1, "d": 4}],
+        ),
+        (
+            Table.from_rows([("a", "c"), (1, 3)], header=True),
             Table.from_rows([("a", "b", "d"), (1, 2, 4)], header=True).take(
                 "a", "d"
             ),
-            on=["a"],
-            how="inner",
-        )
-        .into_iter_rows(dict)
-    )
-    assert result == [{"a": 1, "c": 3, "d": 4}]
-
-    result = list(
-        Table.from_rows([], header=["x", "k"])
-        .drop("x")
-        .join(
+            ["a"],
+            "inner",
+            [{"a": 1, "c": 3, "d": 4}],
+        ),
+        (
+            Table.from_rows([], header=["x", "k"]).drop("x"),
             Table.from_rows([(9, 2)], header=["v", "k"]),
-            on=["k"],
-            how="full",
-        )
-        .into_iter_rows(dict)
-    )
-    assert result == [{"k": 2, "v": 9}]
-
-    result = list(
-        Table.from_rows([], header=["k"])
-        .join(
+            ["k"],
+            "full",
+            [{"k": 2, "v": 9}],
+        ),
+        (
+            Table.from_rows([], header=["k"]),
             Table.from_rows([(9, 2)], header=["v", "k"]),
-            on=["k"],
-            how="full",
-        )
-        .into_iter_rows(dict)
-    )
-    assert result == [{"k": 2, "v": 9}]
-
-    result = list(
-        Table.from_rows([("x", "k"), (1, 2)], header=True)
-        .drop("x")
-        .join(
+            ["k"],
+            "full",
+            [{"k": 2, "v": 9}],
+        ),
+        (
+            Table.from_rows([("x", "k"), (1, 2)], header=True).drop("x"),
             Table.from_rows([("v", "k"), (9, 3)], header=True),
-            on=["k"],
-            how="right",
-        )
-        .into_iter_rows(dict)
-    )
-    assert result == [{"k": 3, "v": 9}]
-
-    result = list(
-        Table.from_rows([("x", "k"), (1, 2)], header=True)
-        .drop("x")
-        .join(
+            ["k"],
+            "right",
+            [{"k": 3, "v": 9}],
+        ),
+        (
+            Table.from_rows([("x", "k"), (1, 2)], header=True).drop("x"),
             Table.from_rows([("v", "k"), (9, 2), (8, 3)], header=True),
-            on=["k"],
-            how="full",
+            ["k"],
+            "full",
+            [{"k": 2, "v": 9}, {"k": 3, "v": 8}],
+        ),
+        (
+            Table.from_rows([{"a": 1, "b": 2, "c": 3}]).take("c", "a"),
+            Table.from_rows([{"a": 1, "d": 4}]),
+            ["a"],
+            "inner",
+            [{"c": 3, "a": 1, "d": 4}],
+        ),
+        (
+            Table.from_rows([{"a": 1, "b": 2}]).rename({"b": "c"}),
+            Table.from_rows([{"a": 1, "d": 4}]),
+            ["a"],
+            "inner",
+            [{"a": 1, "c": 2, "d": 4}],
+        ),
+        (
+            Table.from_rows([("a", "b"), (1, 2)], header=True),
+            Table.from_rows([("a", "c"), (1, 3)], header=True),
+            ["a"],
+            "inner",
+            [{"a": 1, "b": 2, "c": 3}],
+        ),
+    ]
+    for left, right, on, how, expected in cases:
+        assert (
+            list(left.join(right, on=on, how=how).into_iter_rows(dict))
+            == expected
         )
-        .into_iter_rows(dict)
-    )
-    assert result == [{"k": 2, "v": 9}, {"k": 3, "v": 8}]
 
 
 def test_join_full_take_trimmed_right_spy():
@@ -1942,43 +1942,6 @@ def test_join_pivot_no_extra_pipeline_stage():
     fresh = Table.from_rows([("a", "b"), (1, 2)], header=True)
     fresh.embed_conversions()
     assert fresh.pipeline is None
-
-
-def test_join_dict_and_fresh_regressions():
-    result = list(
-        Table.from_rows([{"a": 1, "b": 2, "c": 3}])
-        .take("c", "a")
-        .join(
-            Table.from_rows([{"a": 1, "d": 4}]),
-            on=["a"],
-            how="inner",
-        )
-        .into_iter_rows(dict)
-    )
-    assert result == [{"c": 3, "a": 1, "d": 4}]
-
-    result = list(
-        Table.from_rows([{"a": 1, "b": 2}])
-        .rename({"b": "c"})
-        .join(
-            Table.from_rows([{"a": 1, "d": 4}]),
-            on=["a"],
-            how="inner",
-        )
-        .into_iter_rows(dict)
-    )
-    assert result == [{"a": 1, "c": 2, "d": 4}]
-
-    result = list(
-        Table.from_rows([("a", "b"), (1, 2)], header=True)
-        .join(
-            Table.from_rows([("a", "c"), (1, 3)], header=True),
-            on=["a"],
-            how="inner",
-        )
-        .into_iter_rows(dict)
-    )
-    assert result == [{"a": 1, "b": 2, "c": 3}]
 
 
 def test_pivot_after_take_and_rename():
@@ -2514,42 +2477,46 @@ def test_table_cumulative_update_and_reset():
     def cum(col="a"):
         return c.col(col).cumulative(c.this, c.this + c.PREV)
 
-    assert list(
-        Table.from_rows([{"a": 1}, {"a": 2}, {"a": 3}])
-        .update(total=cum())
-        .into_iter_rows(dict)
-    ) == [
+    expected_dicts = [
         {"a": 1, "total": 1},
         {"a": 2, "total": 3},
         {"a": 3, "total": 6},
     ]
-
-    assert list(
-        Table.from_rows([("a",), (1,), (2,), (3,)], header=True)
-        .update(total=cum())
-        .into_iter_rows(tuple, include_header=True)
-    ) == [
-        ("a", "total"),
-        (1, 1),
-        (2, 3),
-        (3, 6),
-    ]
-
-    assert list(
-        Table.from_rows([(1,), (2,), (3,)], header=False)
-        .update(total=cum("COLUMN_0"))
-        .into_iter_rows(tuple)
-    ) == [(1, 1), (2, 3), (3, 6)]
-
-    assert list(
-        Table.from_rows([[1], [2], [3]], header=["a"])
-        .update(total=cum())
-        .into_iter_rows(dict)
-    ) == [
-        {"a": 1, "total": 1},
-        {"a": 2, "total": 3},
-        {"a": 3, "total": 6},
-    ]
+    for rows, header, col, out_type, include_header, expected in (
+        (
+            [{"a": 1}, {"a": 2}, {"a": 3}],
+            None,
+            "a",
+            dict,
+            False,
+            expected_dicts,
+        ),
+        (
+            [("a",), (1,), (2,), (3,)],
+            True,
+            "a",
+            tuple,
+            True,
+            [("a", "total"), (1, 1), (2, 3), (3, 6)],
+        ),
+        (
+            [(1,), (2,), (3,)],
+            False,
+            "COLUMN_0",
+            tuple,
+            False,
+            [(1, 1), (2, 3), (3, 6)],
+        ),
+        ([[1], [2], [3]], ["a"], "a", dict, False, expected_dicts),
+    ):
+        assert (
+            list(
+                Table.from_rows(rows, header=header)
+                .update(total=cum(col))
+                .into_iter_rows(out_type, include_header=include_header)
+            )
+            == expected
+        )
 
     assert list(
         Table.from_rows(
@@ -2575,17 +2542,16 @@ def test_table_cumulative_update_and_reset():
         {"a": 5, "r": False, "total": 15},
     ]
 
-
-def test_table_cumulative_filter_and_chained_updates():
+    # Filter, chained updates, and cross-chain cumulative state
     assert list(
         Table.from_rows([{"a": 2}, {"a": 2}, {"a": 1}])
-        .filter(c.col("a").cumulative(c.this, c.this + c.PREV) <= 3)
+        .filter(cum() <= 3)
         .into_iter_rows(dict)
     ) == [{"a": 2}]
 
     assert list(
         Table.from_rows([{"a": 1}, {"a": 2}, {"a": 3}])
-        .update(total=c.col("a").cumulative(c.this, c.this + c.PREV))
+        .update(total=cum())
         .update(doubled=c.col("total") * 2)
         .into_iter_rows(dict)
     ) == [
@@ -2593,6 +2559,38 @@ def test_table_cumulative_filter_and_chained_updates():
         {"a": 2, "total": 3, "doubled": 6},
         {"a": 3, "total": 6, "doubled": 12},
     ]
+
+    for left_rows, right_rows, expected in (
+        (
+            [{"a": 1}, {"a": 2}],
+            [{"a": 3}, {"a": 4}],
+            [
+                {"a": 1, "total": 1},
+                {"a": 2, "total": 3},
+                {"a": 3, "total": 6},
+                {"a": 4, "total": 10},
+            ],
+        ),
+        (
+            [{"a": 1, "b": "x"}, {"a": 2, "b": "y"}],
+            [{"a": 3, "c": "z"}, {"a": 4, "c": "w"}],
+            [
+                {"a": 1, "b": "x", "c": None, "total": 1},
+                {"a": 2, "b": "y", "c": None, "total": 3},
+                {"a": 3, "b": None, "c": "z", "total": 6},
+                {"a": 4, "b": None, "c": "w", "total": 10},
+            ],
+        ),
+    ):
+        assert (
+            list(
+                Table.from_rows(left_rows)
+                .chain(Table.from_rows(right_rows))
+                .update(total=cum())
+                .into_iter_rows(dict)
+            )
+            == expected
+        )
 
 
 def test_table_cumulative_from_csv_and_outputs(monkeypatch, tmp_path):
@@ -2633,34 +2631,6 @@ def test_table_cumulative_from_csv_and_outputs(monkeypatch, tmp_path):
         {"a": 1, "total": 1},
         {"a": 2, "total": 3},
         {"a": 3, "total": 6},
-    ]
-
-
-def test_table_cumulative_across_chain():
-    t1 = Table.from_rows([{"a": 1}, {"a": 2}])
-    t2 = Table.from_rows([{"a": 3}, {"a": 4}])
-    assert list(
-        t1.chain(t2)
-        .update(total=c.col("a").cumulative(c.this, c.this + c.PREV))
-        .into_iter_rows(dict)
-    ) == [
-        {"a": 1, "total": 1},
-        {"a": 2, "total": 3},
-        {"a": 3, "total": 6},
-        {"a": 4, "total": 10},
-    ]
-
-    t3 = Table.from_rows([{"a": 1, "b": "x"}, {"a": 2, "b": "y"}])
-    t4 = Table.from_rows([{"a": 3, "c": "z"}, {"a": 4, "c": "w"}])
-    assert list(
-        t3.chain(t4)
-        .update(total=c.col("a").cumulative(c.this, c.this + c.PREV))
-        .into_iter_rows(dict)
-    ) == [
-        {"a": 1, "b": "x", "c": None, "total": 1},
-        {"a": 2, "b": "y", "c": None, "total": 3},
-        {"a": 3, "b": None, "c": "z", "total": 6},
-        {"a": 4, "b": None, "c": "w", "total": 10},
     ]
 
 
