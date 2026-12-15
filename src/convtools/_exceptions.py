@@ -32,12 +32,6 @@ class _TryMultiple(BaseConversion):
             None if default is _none else self.ensure_conversion(default)
         )
 
-    def _is_output_shareable(self, input_shareable, check):
-        return all(
-            check(conv, input_shareable)
-            for conv, _ in self.conversion_exc_pairs
-        ) and (self.default is None or check(self.default, input_shareable))
-
     def gen_code_and_update_ctx(self, code_input, ctx):
         converter_name = self.gen_random_name("try_multiple", ctx)
         function_ctx = self.as_function_ctx(ctx, optimize_naive=True)

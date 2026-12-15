@@ -319,13 +319,14 @@ attributes of unknown pieces of code. Avoid using if possible.
 
 - **Code injection**: Never pass untrusted user input to inline expressions -
   they are executed as Python code.
-- **Whole-expression sharing still applies**: inline expressions are ordinary
-  generated code, so identical complete inline expressions that appear verbatim
-  in eager reducer `where`/value positions (or `group_by` keys) still
-  participate in whole-expression value sharing (except top-level
-  generator-expression inline snippets); expression interiors (including
-  iterator-returning calls inside raw `inline_expr` strings) remain opaque to
-  sharing.
+- **Conservative reducer sharing**: raw `c.inline_expr` expressions are not
+  shared across distinct sibling reducers in `c.aggregate`/`c.group_by`
+  (identical `where=` guards still merge, and repeated uses within a single
+  built-in reducer such as `Max` bind locally). When passed as the reducer
+  body to `c.reduce(c.inline_expr(...), ...)`, placeholders substitute
+  conservatively like a macro without eagerly hoisting value operands; use
+  `c.iter(...).pipe(c.aggregate(...))` when you want to share an expensive
+  computed expression across sibling reducers.
 - **Harder to debug**: Errors in inline expressions produce less helpful
   tracebacks.
 ///

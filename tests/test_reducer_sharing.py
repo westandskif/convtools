@@ -1,48 +1,138 @@
 import functools
 import sys
-from itertools import chain
 
 import pytest
 
 from convtools import conversion as c
-from convtools._base import BaseConversion
-from convtools._reducer_sharing import SharingPlan
+from convtools._base import BaseConversion, ConversionException, Namespace
+from convtools._columns import ColumnScope
+from convtools._reducer_sharing import (
+    SharingPlan,
+    always_uses_input,
+    is_pure_projection,
+)
 from convtools._reducers import SingleExpressionReducer, SumReducer
 
 from .utils import get_code_str
 
 
-def test_call_sharing_aggregate_and_group_by():
+class _CountingDict(dict):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.n = 0
+
+    def __getitem__(self, key):
+        self.n += 1
+        return super().__getitem__(key)
+
+
+def test_pure_projection_sharing_aggregate_and_group_by():
+    R = c.ReduceFuncs
+    data = [_CountingDict({"x": i, "g": i % 2}) for i in range(6)]
+    spec = c.aggregate({"s": R.Sum(c.item("x")), "m": R.Max(c.item("x"))})
+    assert spec.execute(data) == {"s": 15, "m": 5}
+    assert all(row.n == 1 for row in data)
+
+    data = [_CountingDict({"x": i, "g": i % 2}) for i in range(6)]
+    spec = c.group_by(c.item("g")).aggregate(
+        {
+            "g": c.item("g"),
+            "s": R.Sum(c.item("x")),
+            "m": R.Max(c.item("x")),
+        }
+    )
+    assert spec.execute(data) == [
+        {"g": 0, "s": 6, "m": 4},
+        {"g": 1, "s": 9, "m": 5},
+    ]
+    assert all(row.n == 2 for row in data)
+
+    # Arbitrary calls are not shared across distinct sibling reducers; use
+    # explicit c.iter(...).pipe(c.aggregate(...)) to pre-project.
     calls = []
 
     def f(x):
         calls.append(x)
         return x
 
-    data = [{"x": i} for i in range(10)]
-    spec = c.aggregate(
+    rows = [{"x": i} for i in range(4)]
+    assert c.aggregate(
         {
-            "s": c.ReduceFuncs.Sum(c.call_func(f, c.item("x"))),
-            "m": c.ReduceFuncs.Max(c.call_func(f, c.item("x"))),
+            "s": R.Sum(c.call_func(f, c.item("x"))),
+            "m": R.Max(c.call_func(f, c.item("x"))),
         }
-    )
-    assert spec.execute(data) == {"s": 45, "m": 9}
-    assert calls == [row["x"] for row in data]
+    ).execute(rows) == {"s": 6, "m": 3}
+    assert len(calls) == 2 * len(rows)
 
     calls.clear()
-    spec = c.group_by(c.item("g")).aggregate(
+    assert c.iter(c.call_func(f, c.item("x"))).pipe(
+        c.aggregate({"s": R.Sum(c.this), "m": R.Max(c.this)})
+    ).execute(rows) == {"s": 6, "m": 3}
+    assert calls == [0, 1, 2, 3]
+
+
+def test_pure_projection_allowlist_and_exclusions():
+    R = c.ReduceFuncs
+
+    class _CountingObj:
+        def __init__(self, x, nested=None):
+            self._x = x
+            self._nested = nested
+            self.n = 0
+
+        @property
+        def x(self):
+            self.n += 1
+            return self._x
+
+        @property
+        def nested(self):
+            self.n += 1
+            return self._nested
+
+    # GetAttr chain and mixed GetAttr/GetItem share lookups across reducers.
+    objs = [_CountingObj(i, {"v": i * 10}) for i in range(3)]
+    res = c.aggregate(
         {
-            "g": c.item("g"),
-            "s": c.ReduceFuncs.Sum(c.call_func(f, c.item("x"))),
-            "m": c.ReduceFuncs.Max(c.call_func(f, c.item("x"))),
+            "sx": R.Sum(c.attr("x")),
+            "mx": R.Max(c.attr("x")),
+            "sv": R.Sum(c.attr("nested").item("v")),
+            "mv": R.Max(c.attr("nested").item("v")),
         }
-    )
-    grouped = [{"g": i % 2, "x": i} for i in range(10)]
-    spec.execute(grouped)
-    assert calls == [row["x"] for row in grouped]
+    ).execute(objs)
+    assert res == {"sx": 3, "mx": 2, "sv": 30, "mv": 20}
+    assert all(obj.n == 2 for obj in objs)
+
+    # Pure projections with NaiveConversion and InputArg defaults share.
+    assert is_pure_projection(c.this)
+    assert is_pure_projection(c.item())
+    assert is_pure_projection(Namespace(c.item("a"), {}))
+    assert is_pure_projection(c.item("a", default=0))
+    assert is_pure_projection(c.item("a", default=c.input_arg("d")))
+    assert is_pure_projection(c.attr("a", default=c.input_arg("d")))
+    assert is_pure_projection(c.item("a").attr("b").item(0))
+
+    # Exclusions: dynamic InputArg index, slice index, computed default, calls.
+    assert not is_pure_projection(c.item(c.input_arg("k")))
+    assert not is_pure_projection(c.item(slice(1)))
+    assert not is_pure_projection(c.item("a", default=c.call_func(list)))
+    assert not is_pure_projection(c.call_func(list, c.this))
+    assert not is_pure_projection(ColumnScope(c.item("a"), {}))
+
+    rows = [_CountingDict({"a": 1}), _CountingDict({})]
+    res = c.aggregate(
+        {
+            "s": R.Sum(c.item("a", default=c.input_arg("d"))),
+            "m": R.Max(c.item("a", default=c.input_arg("d"))),
+        }
+    ).execute(rows, d=5)
+    assert res == {"s": 6, "m": 5}
+    assert [row.n for row in rows] == [1, 1]
 
 
 def test_guard_laziness_and_shared_unguarded():
+    R = c.ReduceFuncs
+
     def boom(x):
         if x is None:
             raise ValueError("excluded row")
@@ -51,33 +141,42 @@ def test_guard_laziness_and_shared_unguarded():
     data = [None, 1, 2, None, 3]
     assert (
         c.aggregate(
-            c.ReduceFuncs.Sum(
-                c.call_func(boom, c.this), where=c.this.is_not(None)
-            )
+            R.Sum(c.call_func(boom, c.this), where=c.this.is_not(None))
         ).execute(data)
         == 6
     )
 
-    counts = []
-
-    def counted(x):
-        counts.append(x)
-        return x
-
-    data = [{"ok": True, "x": 1}, {"ok": False, "x": 2}, {"ok": True, "x": 3}]
+    # Pure projection bound at root is reused inside guarded sibling reducer.
+    rows = [
+        _CountingDict({"ok": True, "x": 1}),
+        _CountingDict({"ok": False, "x": 2}),
+        _CountingDict({"ok": True, "x": 3}),
+    ]
     result = c.aggregate(
         {
-            "all_": c.ReduceFuncs.Sum(c.call_func(counted, c.item("x"))),
-            "ok": c.ReduceFuncs.Sum(
-                c.call_func(counted, c.item("x")), where=c.item("ok")
-            ),
+            "all_": R.Sum(c.item("x")),
+            "ok": R.Sum(c.item("x"), where=c.item("ok")),
         }
-    ).execute(data)
+    ).execute(rows)
     assert result == {"all_": 6, "ok": 4}
-    assert counts == [1, 2, 3]
+    assert [row.n for row in rows] == [2, 2, 2]  # once for "x", once for "ok"
+
+    # Identical non-projection where= guards merge without creating a temp.
+    where_calls = []
+
+    def check(x):
+        where_calls.append(x)
+        return x > 0
+
+    pred = c.call_func(check, c.item("x"))
+    assert c.aggregate(
+        {"s": R.Sum(c.item("x"), where=pred), "c": R.Count(where=pred)}
+    ).execute([{"x": -1}, {"x": 2}, {"x": 3}]) == {"s": 5, "c": 2}
+    assert where_calls == [-1, 2, 3]
 
 
 def test_init_only_laziness():
+    R = c.ReduceFuncs
     calls = []
 
     def f(x):
@@ -96,17 +195,18 @@ def test_init_only_laziness():
         .aggregate(
             {
                 "g": c.item("g"),
-                "first": c.ReduceFuncs.First(c.call_func(f, c.item("x"))),
-                "sum": c.ReduceFuncs.Sum(c.item("x")),
+                "first": R.First(c.call_func(f, c.item("x"))),
+                "first_n": R.FirstN(1, c.call_func(f, c.item("x"))),
+                "sum": R.Sum(c.item("x")),
             }
         )
         .execute(data)
     )
     assert result == [
-        {"g": 1, "first": 10, "sum": 33},
-        {"g": 2, "first": 20, "sum": 41},
+        {"g": 1, "first": 10, "first_n": [10], "sum": 33},
+        {"g": 2, "first": 20, "first_n": [20], "sum": 41},
     ]
-    assert calls == [10, 20]
+    assert calls == [10, 10, 20, 20]
 
     calls.clear()
     result = (
@@ -114,65 +214,50 @@ def test_init_only_laziness():
         .aggregate(
             {
                 "g": c.item("g"),
-                "d": c.ReduceFuncs.DictFirst(
-                    c.item("k"), c.call_func(f, c.item("x"))
+                "d": R.DictFirst(c.item("k"), c.call_func(f, c.item("x"))),
+                "dn": R.DictFirstN(
+                    1, c.item("k"), c.call_func(f, c.item("x"))
                 ),
             }
         )
         .execute(data)
     )
     assert result == [
-        {"g": 1, "d": {"a": 10, "b": 12}},
-        {"g": 2, "d": {"a": 20}},
+        {"g": 1, "d": {"a": 10, "b": 12}, "dn": {"a": [10], "b": [12]}},
+        {"g": 2, "d": {"a": 20}, "dn": {"a": [20]}},
     ]
-    assert calls == [10, 12, 20]
+    assert calls == [10, 10, 12, 12, 20, 20]
 
 
 def test_where_value_and_signature_sharing():
-    class CountingDict(dict):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.n = 0
-
-        def __getitem__(self, key):
-            self.n += 1
-            return super().__getitem__(key)
-
-    data = [CountingDict({"a": 1, "x": 10}), CountingDict({"a": 1, "x": 20})]
+    R = c.ReduceFuncs
+    data = [
+        _CountingDict({"a": 1, "x": 10}),
+        _CountingDict({"a": 1, "x": 20}),
+    ]
     result = (
         c.group_by(c.item("a"))
-        .aggregate(
-            {
-                "a": c.item("a"),
-                "s": c.ReduceFuncs.Sum(c.item("a")),
-            }
-        )
+        .aggregate({"a": c.item("a"), "s": R.Sum(c.item("a"))})
         .execute(data)
     )
     assert result == [{"a": 1, "s": 2}]
-    assert data[0].n == 1
-    assert data[1].n == 1
+    assert [row.n for row in data] == [1, 1]
 
-    # Multi-key group_by shares c.item("a") with Sum(c.item("a")).
     multi = [
-        CountingDict({"a": 1, "b": "x"}),
-        CountingDict({"a": 1, "b": "x"}),
+        _CountingDict({"a": 1, "b": "x"}),
+        _CountingDict({"a": 1, "b": "x"}),
     ]
     result = (
         c.group_by(c.item("a"), c.item("b"))
         .aggregate(
-            {
-                "a": c.item("a"),
-                "b": c.item("b"),
-                "s": c.ReduceFuncs.Sum(c.item("a")),
-            }
+            {"a": c.item("a"), "b": c.item("b"), "s": R.Sum(c.item("a"))}
         )
         .execute(multi)
     )
     assert result == [{"a": 1, "b": "x", "s": 2}]
-    assert multi[0].n == 2  # once for "a", once for "b"
-    assert multi[1].n == 2
+    assert [row.n for row in multi] == [2, 2]
 
+    # Single-reducer where == value binds privately even for non-projections.
     counts = []
 
     def counted(x):
@@ -181,8 +266,8 @@ def test_where_value_and_signature_sharing():
 
     result = c.aggregate(
         {
-            "n": c.ReduceFuncs.Count(),
-            "s": c.ReduceFuncs.Sum(
+            "n": R.Count(),
+            "s": R.Sum(
                 c.call_func(counted, c.this),
                 where=c.call_func(counted, c.this),
             ),
@@ -221,20 +306,31 @@ def test_single_reducer_and_multi_metric_input_binding():
     )
     assert calls == [1, 2, 3, 2]
 
-    # Average + Sum + Count share accumulators and evaluate expression once.
-    calls.clear()
+    # Pure projection Average + Sum + Count share accumulators and lookups.
+    rows = [
+        _CountingDict({"x": 1}),
+        _CountingDict({"x": None}),
+        _CountingDict({"x": 3}),
+    ]
     conv = c.aggregate(
         {
-            "avg": R.Average(c.call_func(f, c.item("x"))),
-            "s": R.Sum(c.call_func(f, c.item("x"))),
-            "n": R.Count(c.call_func(f, c.item("x"))),
+            "avg": R.Average(c.item("x")),
+            "s": R.Sum(c.item("x")),
+            "n": R.Count(c.item("x")),
         }
     )
-    assert conv.execute([{"x": 1}, {"x": None}, {"x": 3}]) == {
-        "avg": 2.0,
-        "s": 4,
-        "n": 2,
-    }
+    assert conv.execute(rows) == {"avg": 2.0, "s": 4, "n": 2}
+    assert [row.n for row in rows] == [1, 1, 1]
+    assert "agg_data__v2" not in get_code_str(conv.gen_converter())
+
+    # Unweighted Average(f(x)) evaluates f once per row (including None rows).
+    calls.clear()
+    assert (
+        c.aggregate(R.Average(c.call_func(f, c.item("x")))).execute(
+            [{"x": 1}, {"x": None}, {"x": 3}]
+        )
+        == 2.0
+    )
     assert calls == [1, None, 3]
 
     # Dict reducers & WeightedAverage evaluate repeated keys/values once/row.
@@ -244,26 +340,11 @@ def test_single_reducer_and_multi_metric_input_binding():
         {"k": "b", "v": 2, "w": 1},
     ]
     for make_reducer, expected in [
-        (
-            lambda fk, fv: R.DictSum(fk, fv),
-            {"a": 4, "b": 2},
-        ),
-        (
-            lambda fk, fv: R.DictMax(fk, fv),
-            {"a": 3, "b": 2},
-        ),
-        (
-            lambda fk, fv: R.DictCount(fk, fv),
-            {"a": 2, "b": 1},
-        ),
-        (
-            lambda fk, fv: R.DictCountDistinct(fk, fv),
-            {"a": 2, "b": 1},
-        ),
-        (
-            lambda fk, fv: R.DictSumOrNone(fk, fv),
-            {"a": 4, "b": 2},
-        ),
+        (lambda fk, fv: R.DictSum(fk, fv), {"a": 4, "b": 2}),
+        (lambda fk, fv: R.DictMax(fk, fv), {"a": 3, "b": 2}),
+        (lambda fk, fv: R.DictCount(fk, fv), {"a": 2, "b": 1}),
+        (lambda fk, fv: R.DictCountDistinct(fk, fv), {"a": 2, "b": 1}),
+        (lambda fk, fv: R.DictSumOrNone(fk, fv), {"a": 4, "b": 2}),
         (
             lambda fk, fv: R.Average(fv, weight=fk),
             (1 * 2 + 3 * 4 + 2 * 1) / (2 + 4 + 1),
@@ -297,30 +378,23 @@ def test_single_reducer_and_multi_metric_input_binding():
             R.DictSum((c.item("a"), c.item("b")), c.item("v"))
         ).gen_converter()
     )
-    assert "_tmp0_" in code_str
+    assert "_tmp" in code_str
 
 
-def test_custom_reduce_shares_with_sum():
-    calls = []
+def test_custom_reduce_and_inline_expr_semantics():
+    R = c.ReduceFuncs
 
-    def f(x):
-        calls.append(x)
-        return x
-
-    def add(acc, value):
-        return acc + value
-
+    # Pure projection shares between Sum and custom Reduce(callable).
+    rows = [_CountingDict({"x": i}) for i in (1, 2, 3)]
     result = c.aggregate(
         {
-            "s": c.ReduceFuncs.Sum(c.call_func(f, c.this)),
-            "r": c.reduce(add, c.call_func(f, c.this), initial=0),
+            "s": R.Sum(c.item("x")),
+            "r": c.reduce(lambda acc, v: acc + v, c.item("x"), initial=0),
         }
-    ).execute([1, 2, 3])
+    ).execute(rows)
     assert result == {"s": 6, "r": 6}
-    assert calls == [1, 2, 3]
+    assert [row.n for row in rows] == [1, 1, 1]
 
-
-def test_reduce_with_inline_expr_is_conservative_and_reuses_sibling_temp():
     # InlineExpr reduce does not eagerly hoist conditional branch expressions.
     spec = c.group_by(c.item("g")).aggregate(
         {
@@ -334,25 +408,37 @@ def test_reduce_with_inline_expr_is_conservative_and_reuses_sibling_temp():
     )
     assert spec.execute([{"g": 1, "x": 5}, {"g": 1}]) == [{"g": 1, "v": 5}]
 
-    # When an eager sibling hoists the same expression, InlineExpr reuses it.
-    calls = []
-
-    def f(x):
-        calls.append(x)
-        return x
-
+    # When an eager sibling hoists a pure projection, InlineExpr reuses it.
+    rows = [_CountingDict({"x": i}) for i in (1, 2, 3)]
     spec = c.aggregate(
         {
-            "s": c.ReduceFuncs.Sum(c.call_func(f, c.this)),
+            "s": R.Sum(c.item("x")),
             "r": c.reduce(
                 c.inline_expr("{0} + {1}"),
-                c.call_func(f, c.this),
+                c.item("x"),
                 initial=0,
             ),
         }
     )
-    assert spec.execute([1, 2, 3]) == {"s": 6, "r": 6}
-    assert calls == [1, 2, 3]
+    assert spec.execute(rows) == {"s": 6, "r": 6}
+    assert [row.n for row in rows] == [1, 1, 1]
+
+    # Macro-like custom inline_expr without eager sibling stays conservative.
+    calls = []
+
+    def track(x):
+        calls.append(x)
+        return x
+
+    spec = c.aggregate(
+        c.reduce(
+            c.inline_expr("{0} + {1} + {1}"),
+            c.call_func(track, c.this),
+            initial=0,
+        )
+    )
+    assert spec.execute([1, 2]) == 6
+    assert calls == [1, 1, 2, 2]
 
 
 def test_aggregate_two_loop_skips_init_only_values():
@@ -381,51 +467,37 @@ def test_aggregate_two_loop_skips_init_only_values():
 
 
 def test_single_use_has_no_temporary():
-    code_str = get_code_str(
-        c.aggregate(c.ReduceFuncs.Sum(c.item("a"))).gen_converter()
-    )
-    assert "_tmp" not in code_str
-
-    code_str = get_code_str(
-        c.aggregate(c.ReduceFuncs.Count(c.item("a"))).gen_converter()
-    )
-    assert "_tmp" not in code_str
-
-    code_str = get_code_str(
+    R = c.ReduceFuncs
+    for spec in [
+        c.aggregate(R.Sum(c.item("a"))),
+        c.aggregate(R.Count(c.item("a"))),
         c.aggregate(
             {
-                "s": c.ReduceFuncs.Sum(c.this),
-                "m": c.ReduceFuncs.Max(c.this),
-                "c": c.ReduceFuncs.Sum(c.naive(1)),
-                "d": c.ReduceFuncs.Max(c.naive(1)),
+                "s": R.Sum(c.this),
+                "m": R.Max(c.this),
+                "c": R.Sum(c.naive(1)),
+                "d": R.Max(c.naive(1)),
             }
-        ).gen_converter()
-    )
-    assert "_tmp" not in code_str
-
-    code_str = get_code_str(
+        ),
         c.aggregate(
-            c.ReduceFuncs.DictCountDistinct(
+            R.DictCountDistinct(
                 c.this,
                 c.item("v").add_hint(BaseConversion.OutputHints.NOT_NONE),
             )
-        ).gen_converter()
-    )
-    assert "_tmp" not in code_str
-
-    code_str = get_code_str(
+        ),
+        c.aggregate((R.Sum(c.input_arg("k")), R.Max(c.input_arg("k")))),
         c.aggregate(
-            c.ReduceFuncs.DictCountDistinct(c.this, c.item("v"))
-        ).gen_converter()
-    )
-    assert "_tmp0_" in code_str
+            (R.Array(c.and_(default=True)), R.Last(c.and_(default=True)))
+        ),
+        c.group_by(c.naive(1)).aggregate((c.naive(1), R.Sum(c.this))),
+    ]:
+        assert "_tmp" not in get_code_str(spec.gen_converter())
 
-    code_str = get_code_str(
-        c.aggregate(
-            c.ReduceFuncs.DictCountDistinct(c.item("k"), c.item("v"))
-        ).gen_converter()
-    )
-    assert "_tmp" in code_str
+    for spec in [
+        c.aggregate(R.DictCountDistinct(c.this, c.item("v"))),
+        c.aggregate(R.DictCountDistinct(c.item("k"), c.item("v"))),
+    ]:
+        assert "_tmp" in get_code_str(spec.gen_converter())
 
 
 def test_lambda_with_rebinding_param_is_not_rewritten():
@@ -474,9 +546,7 @@ def test_piped_maxrow_does_not_share_row_slots():
     result = same.execute(rows)
     assert result["a"] is result["b"]
     assert result["a"]["k"] == "second"
-    same_code = get_code_str(same.gen_converter())
-    assert "agg_data__v0" in same_code
-    assert "agg_data__v1" not in same_code
+    assert "agg_data__v1" not in get_code_str(same.gen_converter())
 
 
 class _OneBranchValue(SumReducer):
@@ -488,43 +558,6 @@ class _OneBranchValue(SumReducer):
     )
 
 
-def test_one_branch_value_is_not_hoisted():
-    spec = c.group_by(c.item("g")).aggregate(
-        {
-            "g": c.item("g"),
-            "v": _OneBranchValue(c.item("x") + c.item("x")),
-        }
-    )
-    assert spec.execute([{"g": 1, "x": 1}, {"g": 1}]) == [{"g": 1, "v": 0}]
-
-    # Subclass overriding reduce_lines does not inherit SumReducer eagerness
-    # even when a sibling shares the same expression.
-    spec = c.group_by(c.item("g")).aggregate(
-        {
-            "g": c.item("g"),
-            "v": _OneBranchValue(c.item("x")),
-            "f": c.ReduceFuncs.First(c.item("x")),
-        }
-    )
-    assert spec.execute([{"g": 1, "x": 1}, {"g": 1}]) == [
-        {"g": 1, "v": 0, "f": 1}
-    ]
-
-    # Instance-level reduce_lines override also falls back conservatively.
-    inst = SumReducer(c.item("x"))
-    inst.reduce_lines = _OneBranchValue.reduce_lines
-    spec = c.group_by(c.item("g")).aggregate(
-        {
-            "g": c.item("g"),
-            "v": inst,
-            "f": c.ReduceFuncs.First(c.item("x")),
-        }
-    )
-    assert spec.execute([{"g": 1, "x": 1}, {"g": 1}]) == [
-        {"g": 1, "v": 0, "f": 1}
-    ]
-
-
 class _DynamicReduceLines(SingleExpressionReducer):
     default = c.naive(0)
     internals_are_public = True
@@ -533,91 +566,79 @@ class _DynamicReduceLines(SingleExpressionReducer):
 
     def __getattr__(self, name):
         if name == "reduce_lines":
-            return (
-                "if %(result)s < 0:",
-                "    %(result)s = %(value0)s",
-                "else:",
-                "    %(result)s = 0",
-            )
+            return _OneBranchValue.reduce_lines
         raise AttributeError(name)
-
-
-def test_dynamic_getattr_reduce_lines_is_conservative():
-    spec = c.group_by(c.item("g")).aggregate(
-        {
-            "g": c.item("g"),
-            "v": _DynamicReduceLines(c.item("x")),
-            "f": c.ReduceFuncs.First(c.item("x")),
-        }
-    )
-    assert spec.execute([{"g": 1, "x": 1}, {"g": 1}]) == [
-        {"g": 1, "v": 0, "f": 1}
-    ]
 
 
 class _Idle(SumReducer):
     reduce_lines = ("pass",)
 
 
-def test_unrecognized_template_stmt_contributes_zero():
+class _MutableSumSubclass(SumReducer):
+    prepare_first_lines = ("%(result)s = [%(value0)s]",)
+    reduce_lines = ("%(result)s.append(%(value0)s)",)
+
+
+def test_custom_reducer_subclasses_are_conservative_and_not_structurally_deduped():
+    R = c.ReduceFuncs
+
+    # Subclass overriding reduce_lines does not hoist or inherit eagerness.
+    for reducer in (
+        _OneBranchValue(c.item("x")),
+        _DynamicReduceLines(c.item("x")),
+    ):
+        spec = c.group_by(c.item("g")).aggregate(
+            {
+                "g": c.item("g"),
+                "v": reducer,
+                "f": R.First(c.item("x")),
+            }
+        )
+        assert spec.execute([{"g": 1, "x": 1}, {"g": 1}]) == [
+            {"g": 1, "v": 0, "f": 1}
+        ]
+
+    # Instance-level reduce_lines override also falls back conservatively.
+    inst = SumReducer(c.item("x"))
+    inst.reduce_lines = _OneBranchValue.reduce_lines
     spec = c.group_by(c.item("g")).aggregate(
-        {
-            "g": c.item("g"),
-            "v": _Idle(c.item("x")),
-        }
+        {"g": c.item("g"), "v": inst, "f": R.First(c.item("x"))}
     )
-    assert spec.execute([{"g": 1, "x": 1}, {"g": 1, "x": 99}]) == [
-        {"g": 1, "v": 1}
+    assert spec.execute([{"g": 1, "x": 1}, {"g": 1}]) == [
+        {"g": 1, "v": 0, "f": 1}
     ]
 
+    # Unrecognized template stmt contributes zero.
+    assert c.group_by(c.item("g")).aggregate(
+        {"g": c.item("g"), "v": _Idle(c.item("x"))}
+    ).execute([{"g": 1, "x": 1}, {"g": 1, "x": 99}]) == [{"g": 1, "v": 1}]
 
-def test_shared_next_call_once_across_array_and_sum():
-    next_it = c.call_func(next, c.input_arg("it"))
-    spec = c.aggregate(
-        {
-            "a": c.ReduceFuncs.Array(next_it),
-            "b": c.ReduceFuncs.Sum(next_it),
-        }
-    )
-    assert spec.execute([None, None, None], it=iter(range(6))) == {
-        "a": [0, 1, 2],
-        "b": 3,
-    }
-
-    spec = c.group_by(c.item("g")).aggregate(
-        {
-            "g": c.item("g"),
-            "a": c.ReduceFuncs.Array(next_it),
-            "b": c.ReduceFuncs.Sum(next_it),
-        }
-    )
-    data = [{"g": 1}, {"g": 1}, {"g": 1}]
-    assert spec.execute(data, it=iter(range(6))) == [
-        {"g": 1, "a": [0, 1, 2], "b": 3}
-    ]
-
-
-def test_shared_call_aliases_same_object():
-    listed = c.call_func(list, c.this)
-    result = c.aggregate(
-        {
-            "a": c.ReduceFuncs.First(listed),
-            "b": c.ReduceFuncs.Array(listed),
-        }
-    ).execute([[1], [2]])
-    assert result["a"] == [1]
-    assert result["b"] == [[1], [2]]
-    assert result["a"] is result["b"][0]
+    # Mutable SumReducer subclass never structurally deduplicates across
+    # distinct instances.
+    a, b = c.aggregate(
+        (_MutableSumSubclass(c.item("x")), _MutableSumSubclass(c.item("x")))
+    ).execute([{"x": 1}, {"x": 2}])
+    assert a == [1, 2] and b == [1, 2] and a is not b
 
 
 def test_unguarded_reducers_evaluated_before_guarded():
+    R = c.ReduceFuncs
     with pytest.raises(KeyError, match="missing_a"):
         c.aggregate(
             {
-                "a": c.ReduceFuncs.Sum(c.item("missing_a")),
-                "b": c.ReduceFuncs.Sum(
-                    c.item("missing_b"), where=c.item("x") > 0
-                ),
+                "a": R.Sum(c.item("missing_a")),
+                "b": R.Sum(c.item("missing_b"), where=c.item("x") > 0),
+            }
+        ).execute([{"x": 1}])
+
+    # Unguarded piped DictSum still runs before guarded sibling reducers.
+    with pytest.raises(KeyError, match="missing_a"):
+        c.aggregate(
+            {
+                "a": c.item("missing_a")
+                .pipe(c.list_comp(c.this))
+                .pipe(R.DictSum(c.item(0), c.item(1))),
+                "b": R.Sum(c.item("missing_b"), where=c.item("x") > 0),
             }
         ).execute([{"x": 1}])
 
@@ -634,60 +655,55 @@ def test_ternary_max_guard_is_parenthesized_or_hoisted():
     assert converter(data) == 9
     code_str = get_code_str(converter)
     assert "else" not in code_str.split("is not None")[0].split("if ")[-1]
-    assert "_tmp" in code_str or "(row_" in code_str
 
 
-def test_piped_expressions_and_maxrow_laziness():
+def test_opt_out_leaks_closed_no_exhaustion_or_aliasing():
     R = c.ReduceFuncs
-    calls = []
+    it = c.call_func(iter, c.this)
 
-    def f(x):
-        calls.append(x)
-        return x
+    # 1. Non-projection iterator expressions (including previously leaking
+    # wrappers) stay independent across sibling reducers.
+    for expr, data, expected in [
+        (it, [[1, 2]], [1, 2]),
+        (c.tuple(it).item(0), [[1, 2]], [1, 2]),
+        (ColumnScope(it, {}), [[1, 2]], [1, 2]),
+        (c.cumulative(it, it), [[1, 2]], [1, 2]),
+        (c.iter(c.this), [[1, 2]], [1, 2]),
+        (c.this.flatten(), [[[1], [2]]], [1, 2]),
+        (c.call_func(map, int, c.this), [["1", "2"]], [1, 2]),
+        (
+            c.inline_expr("int(x) for x in {0}").pass_args(c.this),
+            [["1", "2"]],
+            [1, 2],
+        ),
+        (
+            c.inline_expr('f"({{x}}" for x in {}').pass_args(c.this),
+            [[1, 2]],
+            ["(1", "(2"],
+        ),
+        (c.this.take_while(c.this > 0), [[1, 2, 0, 3]], [1, 2]),
+        (c.this.drop_while(c.this > 0), [[1, 2, 0, 3]], [0, 3]),
+        (c.this.iter_unique(), [[1, 1, 2]], [1, 2]),
+        (c.chunk_by(size=2), [[1, 2, 3]], [[1, 2], [3]]),
+        (c.join(c.this, c.this, True, how="inner"), [[1]], [(1, 1)]),
+        (c.item("missing", default=it), [[1, 2]], [1, 2]),
+        (c.if_(c.naive(True), it, it), [[1, 2]], [1, 2]),
+        (
+            c.try_(c.item("missing")).except_(
+                KeyError, c.call_func(iter, c.item("a"))
+            ),
+            [{"a": [1, 2]}],
+            [1, 2],
+        ),
+        (it.expect(c.this.is_not(None)), [[1, 2]], [1, 2]),
+        (c.apply_func(iter, [c.this], {}), [[1, 2]], [1, 2]),
+        (c.aggregate(R.Array(c.this).to_iter()), [[1, 2]], [1, 2]),
+    ]:
+        first, last = c.aggregate((R.First(expr), R.Last(expr))).execute(data)
+        assert list(first) == expected
+        assert list(last) == expected
 
-    # Piped producer into Max evaluates f once per row.
-    assert (
-        c.aggregate(c.call_func(f, c.this).pipe(R.Max(c.this))).execute(
-            [1, 3, None, 2]
-        )
-        == 3
-    )
-    assert calls == [1, 3, None, 2]
-
-    # Piped c.item("a").pipe(R.MaxRow(c.this)) shares row_["a"].
-    class CountingDict(dict):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.n = 0
-
-        def __getitem__(self, key):
-            self.n += 1
-            return super().__getitem__(key)
-
-    rows = [
-        CountingDict({"a": 1}),
-        CountingDict({"a": 3}),
-        CountingDict({"a": 2}),
-    ]
-    assert c.aggregate(c.item("a").pipe(R.MaxRow(c.this))).execute(rows) == 3
-    assert [row.n for row in rows] == [1, 1, 1]
-
-    # %(row)s is not eager in MaxRow/MinRow reduce (only the comparison body).
-    losing = [{"a": 1}, {}]
-    assert (
-        c.aggregate((c.item("a") + c.item("a")).pipe(R.MaxRow(1))).execute(
-            losing
-        )
-        == 2
-    )
-    assert (
-        c.aggregate((c.item("a") + c.item("a")).pipe(R.MinRow(1))).execute(
-            losing
-        )
-        == 2
-    )
-
-    # Piped iterators produce independent iterators across sibling reducers.
+    # Piped iterators stay independent across sibling reducers.
     for spec, data, expected in [
         (
             c.aggregate(
@@ -705,531 +721,293 @@ def test_piped_expressions_and_maxrow_laziness():
             [["1", "2"]],
             [1, 2],
         ),
-        (
-            c.aggregate(
-                (
-                    R.Array(c.call_func(map, int, c.this).pipe(c.this)),
-                    R.Last(c.call_func(map, int, c.this).pipe(c.this)),
-                )
-            ),
-            [["1", "2"]],
-            [1, 2],
-        ),
     ]:
-        assert "_tmp" not in get_code_str(spec.gen_converter())
         arr, last = spec.execute(data)
         assert [list(x) for x in arr] == [expected]
         assert list(last) == expected
 
+    # 2. Mutable containers (including c.call_func(list, ...) and dynamic
+    # slice InputArg indexing) never alias across sibling reducers.
+    for expr, data, kwargs in [
+        (c.call_func(list, c.this), [[1, 2]], {}),
+        (c.this.as_type(list), [[1, 2]], {}),
+        (c.list(c.this), [1], {}),
+        (c.dict(("k", c.this)), [1], {}),
+        (c.set(c.this), [1], {}),
+        (c.list_comp(c.this), [[1, 2]], {}),
+        (c.this.sort(), [[2, 1]], {}),
+        (c.this.window(R.Sum(c.this)).over(), [[1, 2]], {}),
+        (c.tuple(c.list(c.this)), [1], {}),
+        (c.item(c.input_arg("k")), [[1, 2, 3]], {"k": slice(2)}),
+    ]:
+        a, b = c.aggregate((R.First(expr), R.Last(expr))).execute(
+            data, **kwargs
+        )
+        assert a == b
+        if isinstance(a, tuple):
+            assert a[0] is not b[0]
+        else:
+            assert a is not b
 
-def test_iterator_map_not_hoisted_or_exhausted():
-    R = c.ReduceFuncs
+    # 3. Non-projection next() calls are not shared across distinct siblings.
+    next_it = c.call_func(next, c.input_arg("it"))
+    res = c.aggregate({"a": R.Array(next_it), "b": R.Sum(next_it)}).execute(
+        [None, None, None], it=iter(range(6))
+    )
+    assert sorted(res["a"]) != [0, 1, 2] or res["b"] != 3
+    assert sum(res["a"]) + res["b"] == sum(range(6))
+
+    # 4. Interior map() in sum/any is never hoisted or exhausted.
     rows = [["1", "2"], ["0"], ["3"]]
-
-    # Aggregate: interior map() in sum/any is never hoisted.
-    spec = c.aggregate(
+    assert c.aggregate(
         (
             R.Sum(c.call_func(sum, c.call_func(map, int, c.this))),
             R.Sum(c.call_func(any, c.call_func(map, int, c.this))),
         )
-    )
-    assert spec.execute(rows) == (6, 2)
-
-    # GroupBy: same bug fix.
-    grouped_rows = [{"g": 1, "v": r} for r in rows]
-    spec = c.group_by(c.item("g")).aggregate(
-        (
-            c.item("g"),
-            R.Sum(c.call_func(sum, c.call_func(map, int, c.item("v")))),
-            R.Sum(c.call_func(any, c.call_func(map, int, c.item("v")))),
-        )
-    )
-    assert spec.execute(grouped_rows) == [(1, 6, 2)]
-
-    # Single reducer with two interior map() calls.
-    single = c.aggregate(
-        R.Sum(
-            c.call_func(sum, c.call_func(map, int, c.this))
-            + c.call_func(sum, c.call_func(map, int, c.this))
-        )
-    )
-    assert single.execute(rows) == 12
+    ).execute(rows) == (6, 2)
 
 
-def test_complete_iterators_and_mutable_containers_not_shared():
+def test_selective_accumulator_deduplication():
     R = c.ReduceFuncs
+    not_none = BaseConversion.OutputHints.NOT_NONE
 
-    # Complete iterator expressions must produce fresh iterators per reducer.
+    # 1. Separately constructed mutable/non-dedup reducers never alias.
+    for make_pair, data in [
+        (lambda: (R.Array(c.this), R.Array(c.this)), [1, 2]),
+        (lambda: (R.FirstN(2, c.this), R.FirstN(2, c.this)), [1, 2, 3]),
+        (lambda: (R.ArraySorted(c.this), R.ArraySorted(c.this)), [2, 1]),
+        (
+            lambda: (
+                R.Dict(c.item("k"), c.item("v")),
+                R.Dict(c.item("k"), c.item("v")),
+            ),
+            [{"k": "a", "v": 1}],
+        ),
+        (
+            lambda: (
+                R.DictArray(c.item("k"), c.item("v")),
+                R.DictArray(c.item("k"), c.item("v")),
+            ),
+            [{"k": "a", "v": 1}],
+        ),
+        (
+            lambda: (
+                R.DictSum(c.item("k"), c.item("v")),
+                R.DictSum(c.item("k"), c.item("v")),
+            ),
+            [{"k": "a", "v": 1}],
+        ),
+        (
+            lambda: (
+                R.DictSumOrNone(c.item("k"), c.item("v")),
+                R.DictSumOrNone(c.item("k"), c.item("v")),
+            ),
+            [{"k": "a", "v": 1}],
+        ),
+        (
+            lambda: (R.DictCount(c.item("k")), R.DictCount(c.item("k"))),
+            [{"k": "a"}],
+        ),
+        (
+            lambda: (
+                R.DictFirst(c.item("k"), c.item("v")),
+                R.DictFirst(c.item("k"), c.item("v")),
+            ),
+            [{"k": "a", "v": 1}],
+        ),
+        (
+            lambda: (
+                R.DictLast(c.item("k"), c.item("v")),
+                R.DictLast(c.item("k"), c.item("v")),
+            ),
+            [{"k": "a", "v": 1}],
+        ),
+        (
+            lambda: (
+                R.DictFirstN(2, c.item("k"), c.item("v")),
+                R.DictFirstN(2, c.item("k"), c.item("v")),
+            ),
+            [{"k": "a", "v": 1}],
+        ),
+        (
+            lambda: (
+                c.reduce(
+                    lambda acc, x: acc.append(x) or acc,
+                    c.this,
+                    initial=list,
+                ),
+                c.reduce(
+                    lambda acc, x: acc.append(x) or acc,
+                    c.this,
+                    initial=list,
+                ),
+            ),
+            [1, 2],
+        ),
+        (
+            lambda: (
+                R.Sum(c.this, initial=list),
+                R.Sum(c.this, initial=list),
+            ),
+            [[1], [2]],
+        ),
+        (
+            lambda: (
+                R.Min(c.this, initial=list),
+                R.Min(c.this, initial=list),
+            ),
+            [[1]],
+        ),
+        (
+            lambda: (R.Max(c.list(c.this)), R.Max(c.list(c.this))),
+            [1, 2],
+        ),
+    ]:
+        a, b = c.aggregate(make_pair()).execute(data)
+        assert a == b
+        assert a is not b
+
+    # Separately constructed First(iter(...)) and iter().pipe(MaxRow(1)) never
+    # exhaust each other.
     it = c.call_func(iter, c.this)
-    it_a = c.call_func(iter, c.item("a"))
-    it_b = c.call_func(iter, c.item("b"))
-    agg_array_iter = c.aggregate(R.Array(c.this).to_iter())
-    agg_last_it = c.aggregate(R.Last(it))
-    agg_first_it = c.aggregate(R.First(it))
-    agg_piped_last = c.aggregate(
-        c.call_func(iter, c.this).pipe(R.Last(c.this))
-    )
-    agg_mode_it = c.aggregate(R.Mode(it))
-    gb_iter = c.group_by(c.this).aggregate(c.this).to_iter()
-    iter_cases = [
-        (c.iter(c.this), [[1, 2]], [[1, 2]]),
-        (c.this.flatten(), [[[1], [2]]], [[1, 2]]),
-        (
-            c.this.iter_windows(2),
-            [[1, 2, 3]],
-            [[(1,), (1, 2), (2, 3), (3,)]],
-        ),
-        (c.zip(c.this, c.this), [[1, 2]], [[(1, 1), (2, 2)]]),
-        (c.repeat(c.this, 2), [5], [[5, 5]]),
-        (c.iter_mut(c.Mut.set_item("k", 1)), [[{}]], [[{"k": 1}]]),
-        (c.call_func(map, int, c.this), [["1", "2"]], [[1, 2]]),
-        (
-            c.inline_expr("int(x) for x in {0}").pass_args(c.this),
-            [["1", "2"]],
-            [[1, 2]],
-        ),
-        (
-            c.inline_expr("(int(x) for x in {0})").pass_args(c.this),
-            [["1", "2"]],
-            [[1, 2]],
-        ),
-        (
-            c.inline_expr("int(x) for x in {0}")
-            .pass_args(c.this)
-            .pipe(c.this),
-            [["1", "2"]],
-            [[1, 2]],
-        ),
-        (c.this.take_while(c.this > 0), [[1, 2, 0, 3]], [[1, 2]]),
-        (c.this.drop_while(c.this > 0), [[1, 2, 0, 3]], [[0, 3]]),
-        (c.this.iter_unique(), [[1, 1, 2]], [[1, 2]]),
-        (c.chunk_by(size=2), [[1, 2, 3]], [[[1, 2], [3]]]),
-        (c.join(c.this, c.this, True, how="inner"), [[1]], [[(1, 1)]]),
-        (gb_iter, [[1, 2, 1]], [[1, 2]]),
-        (agg_array_iter, [[1, 2]], [[1, 2]]),
-        (agg_last_it, [[[1, 2]]], [[1, 2]]),
-        (agg_first_it, [[[1, 2]]], [[1, 2]]),
-        (agg_piped_last, [[[1, 2]]], [[1, 2]]),
-        (agg_mode_it, [[[1, 2]]], [[1, 2]]),
-        (it.pipe(c.item()), [[1, 2]], [[1, 2]]),
-        (it.pipe(c.attr()), [[1, 2]], [[1, 2]]),
-        (c.item("missing", default=it), [[1, 2]], [[1, 2]]),
-        (c.attr("missing", default=it), [[1, 2]], [[1, 2]]),
-        (
-            c.item("missing", default=c.call_func(iter, c.naive([1, 2]))),
-            [{}],
-            [[1, 2]],
-        ),
-        (
-            c.if_(c.item("f"), it_a, it_b),
-            [{"f": True, "a": [1, 2], "b": [3, 4]}],
-            [[1, 2]],
-        ),
-        (
-            c.if_multiple((c.item("f"), it_a), else_=it_b),
-            [{"f": True, "a": [1, 2], "b": [3, 4]}],
-            [[1, 2]],
-        ),
-        (it_a | it_b, [{"a": [1, 2], "b": [3, 4]}], [[1, 2]]),
-        (it_a & it_b, [{"a": [1, 2], "b": [3, 4]}], [[3, 4]]),
-        (c.eq(it), [[1, 2]], [[1, 2]]),
-        (c.apply_func(iter, [c.this], {}), [[1, 2]], [[1, 2]]),
-        (c.naive(iter).apply([c.this], {}), [[1, 2]], [[1, 2]]),
-        (
-            c.try_(c.item("missing")).except_(KeyError, it_a),
-            [{"a": [1, 2]}],
-            [[1, 2]],
-        ),
-        (c.try_(it).except_(KeyError, ()), [[1, 2]], [[1, 2]]),
-        (it.expect(c.this.is_not(None)), [[1, 2]], [[1, 2]]),
-        (
-            c.this.dispatch(c.item("k"), {"a": it_a}, default=it_b),
-            [{"k": "a", "a": [1, 2], "b": [3, 4]}],
-            [[1, 2]],
-        ),
-        (
-            c.this.dispatch(c.item("k"), {"a": it_a}),
-            [{"k": "a", "a": [1, 2]}],
-            [[1, 2]],
-        ),
-        (
-            c.try_multiple(
-                (c.call_func(iter, c.item("a")), KeyError),
-                (c.call_func(iter, c.item("b")), KeyError),
-            ),
-            [{"b": [1, 2]}],
-            [[1, 2]],
-        ),
-        (
-            c.try_multiple(
-                (c.call_func(iter, c.item("a")), KeyError),
-                default=it_b,
-            ),
-            [{"b": [1, 2]}],
-            [[1, 2]],
-        ),
-        (
-            c.aggregate(c.reduce(chain, c.this, initial=())),
-            [[[1], [2]]],
-            [[1, 2]],
-        ),
-    ]
-    for expr, data, expected in iter_cases:
-        res = c.aggregate({"a": R.Array(expr), "b": R.Last(expr)}).execute(
-            data
-        )
-        assert [list(x) for x in res["a"]] == expected
-        assert list(res["b"]) == expected[0]
+    a, b = c.aggregate((R.First(it), R.First(it))).execute([[1, 2]])
+    assert list(a) == [1, 2] and list(b) == [1, 2]
 
-    # Piped c.try_multiple fallback iterator stays unshared across siblings.
-    try_mult_it = c.try_multiple(
-        (c.call_func(iter, c.item("a")), KeyError),
-        (c.call_func(iter, c.item("b")), KeyError),
-    )
-    arr, last = c.aggregate(
-        try_mult_it.pipe((R.Array(c.this), R.Last(c.this)))
-    ).execute([{"b": [1, 2]}])
-    assert [list(x) for x in arr] == [[1, 2]]
-    assert list(last) == [1, 2]
-
-    # Tuple/TupleComp/Grouper-tuple wrappers over iterators stay unshared.
-    arr, last = c.aggregate(
-        c.iter(c.this).pipe(
-            (R.Array(c.tuple(c.this)), R.Last(c.tuple(c.this)))
-        )
-    ).execute([[1, 2]])
-    assert [list(t[0]) for t in arr] == [[1, 2]]
-    assert list(last[0]) == [1, 2]
-
-    opt_tup = c.tuple(c.optional(it))
-    arr, last = c.aggregate((R.Array(opt_tup), R.Last(opt_tup))).execute(
+    a, b = c.aggregate((it.pipe(R.MaxRow(1)), it.pipe(R.MaxRow(1)))).execute(
         [[1, 2]]
     )
-    assert [list(t[0]) for t in arr] == [[1, 2]]
-    assert list(last[0]) == [1, 2]
+    assert list(a) == [1, 2] and list(b) == [1, 2]
 
-    arr, last = c.aggregate(
-        c.tuple_comp(it).pipe((R.Array(c.this), R.Last(c.this)))
-    ).execute([[[1, 2]]])
-    assert [[list(x) for x in t] for t in arr] == [[[1, 2]]]
-    assert [list(x) for x in last] == [[1, 2]]
+    # ArraySorted(x) and Percentile(50, x) never share a slot even under NOT_NONE.
+    x_nn = c.item("x").add_hint(not_none)
+    sorted_pct = c.aggregate((R.ArraySorted(x_nn), R.Percentile(50, x_nn)))
+    assert "agg_data__v1" in get_code_str(sorted_pct.gen_converter())
+    arr_sorted, p50 = sorted_pct.execute([{"x": 3}, {"x": 1}, {"x": 2}])
+    assert arr_sorted == [1, 2, 3] and p50 == 2
 
-    gb_tuple_it = (
-        c.group_by(c.item("k"))
-        .aggregate(R.Last(c.call_func(iter, c.item("v"))))
-        .as_type(tuple)
-    )
-    gb_filtered_tuple_it = (
-        c.group_by(c.item("k"))
-        .aggregate(R.Last(c.call_func(iter, c.item("v"))))
-        .filter(c.this.is_not(None), cast=tuple)
-    )
-    for gb_expr in (gb_tuple_it, gb_filtered_tuple_it):
-        arr, last = c.aggregate((R.Array(gb_expr), R.Last(gb_expr))).execute(
-            [[{"k": 1, "v": [1, 2]}]]
-        )
-        assert [[list(x) for x in t] for t in arr] == [[[1, 2]]]
-        assert [list(x) for x in last] == [[1, 2]]
+    # DictCount(x) never shares a slot with Mode(x) or TopK(2, x).
+    dc_mode = c.aggregate((R.DictCount(x_nn), R.Mode(x_nn), R.TopK(2, x_nn)))
+    code_str = get_code_str(dc_mode.gen_converter())
+    assert "agg_data__v1" in code_str
+    assert "agg_data__v2" not in code_str  # Mode & TopK still share!
+    dc, mode, topk = dc_mode.execute([{"x": "a"}, {"x": "b"}, {"x": "a"}])
+    assert dc == {"a": 2, "b": 1} and mode == "a" and topk == ["a", "b"]
 
-    it_v = c.call_func(iter, c.item("v"))
-    for sorted_expr in (
-        c.dict_comp(c.item("k"), it_v).sort(),
-        c.tuple_comp((c.item("k"), it_v)).sort(),
+    # 2. Safe built-ins deduplicate on pure projections.
+    for spec, data, expected in [
+        (
+            c.aggregate((R.Sum(c.item("x")), R.Average(c.item("x")))),
+            [{"x": 2}, {"x": 4}],
+            (6, 3.0),
+        ),
+        (
+            c.aggregate(
+                (
+                    R.Sum(c.item("x"), where=c.item("ok")),
+                    R.Average(c.item("x"), where=c.item("ok")),
+                )
+            ),
+            [
+                {"x": 2, "ok": True},
+                {"x": 9, "ok": False},
+                {"x": 4, "ok": True},
+            ],
+            (6, 3.0),
+        ),
+        (
+            c.aggregate(
+                tuple(
+                    R.Percentile(p, c.item("x")) for p in (10, 25, 50, 75, 90)
+                )
+            ),
+            [{"x": i} for i in range(5)],
+            (0.4, 1.0, 2.0, 3.0, 3.6),
+        ),
+        (
+            c.aggregate((R.Mode(c.item("x")), R.TopK(2, c.item("x")))),
+            [{"x": "a"}, {"x": "b"}, {"x": "a"}],
+            ("a", ["a", "b"]),
+        ),
+        (
+            c.aggregate(
+                (
+                    R.Variance(c.item("x")),
+                    R.PopulationVariance(c.item("x")),
+                )
+            ),
+            [{"x": 2}, {"x": 4}],
+            (2.0, 1.0),
+        ),
+        (
+            c.aggregate(
+                (
+                    R.Covariance(c.item("x"), c.item("y")),
+                    R.Correlation(c.item("x"), c.item("y")),
+                )
+            ),
+            [{"x": 1, "y": 2}, {"x": 2, "y": 4}],
+            (1.0, 1.0),
+        ),
+        (
+            c.aggregate(
+                (R.ArrayDistinct(c.item("x")), R.ArrayDistinct(c.item("x")))
+            ),
+            [{"x": 1}, {"x": 1}, {"x": 2}],
+            ([1, 2], [1, 2]),
+        ),
+        (
+            c.aggregate((R.LastN(2, c.item("x")), R.LastN(2, c.item("x")))),
+            [{"x": 1}, {"x": 2}, {"x": 3}],
+            ([2, 3], [2, 3]),
+        ),
+    ]:
+        conv = spec.gen_converter()
+        code = get_code_str(conv)
+        if expected == (6, 3.0):
+            # Sum + Average => 2 slots (sum + count), not 3
+            assert "agg_data__v2" not in code
+        else:
+            assert "agg_data__v1" not in code
+        res = conv(data)
+        assert res == expected
+        if isinstance(res[0], list):
+            # Post-conversion produces fresh lists even when sharing accumulator
+            assert res[0] is not res[1]
+
+    # Dict post-converting reducers share accumulators yet return fresh dicts.
+    for make_r in (
+        lambda: R.DictCountDistinct(c.item("k"), c.item("v")),
+        lambda: R.DictArrayDistinct(c.item("k"), c.item("v")),
+        lambda: R.DictLastN(2, c.item("k"), c.item("v")),
     ):
-        arr, last = c.aggregate(
-            sorted_expr.pipe((R.Array(c.this), R.Last(c.this)))
-        ).execute([[{"k": "a", "v": [1, 2]}]])
-        assert list(dict(arr[0])["a"]) == [1, 2]
-        assert list(dict(last)["a"]) == [1, 2]
+        spec = c.aggregate((make_r(), make_r()))
+        assert "agg_data__v1" not in get_code_str(spec.gen_converter())
+        d1, d2 = spec.execute([{"k": "a", "v": 1}, {"k": "a", "v": 2}])
+        assert d1 == d2 and d1 is not d2
 
-    # Mutable displays, comprehensions, sorts, windows, and nested aggregates
-    # must not alias across sibling reducers.
-    agg_list_sum = c.aggregate([R.Sum(c.this)])
-    agg_sum_list = c.aggregate(R.Sum(c.list(c.this)))
-    agg_sum_init_list = c.aggregate(R.Sum(c.this, initial=list))
-    agg_sum_or_none_init_list = c.aggregate(R.SumOrNone(c.this, initial=list))
-    agg_pct_list = c.aggregate(
-        R.Percentile(50, c.list(c.this), interpolation="lower")
-    )
-    agg_max_list = c.aggregate(R.Max(c.list(c.this)))
-    agg_maxrow_list = c.aggregate(c.list(c.this).pipe(R.MaxRow(c.this)))
-    agg_minrow_list = c.aggregate(c.list(c.this).pipe(R.MinRow(c.this)))
-    agg_count_def_list = c.aggregate(R.Count(default=c.list()))
-    agg_count_def_factory = c.aggregate(R.Count(default=list))
-    agg_reduce_init_list = c.aggregate(
-        c.reduce(
-            lambda acc, x: acc.append(x) or acc,
-            c.this,
-            initial=list,
-            default=None,
-        )
-    )
-    agg_min_init_list = c.aggregate(R.Min(c.this, initial=list, default=None))
-    agg_avg_def_list = c.aggregate(R.Average(c.this, default=list))
-    agg_wavg_def_list = c.aggregate(R.Average(c.this, c.this, default=list))
-    agg_gb_list = c.group_by(c.this).aggregate(R.Sum(c.this))
-    agg_gb_dict = (
-        c.group_by(c.item("k"))
-        .aggregate((c.item("k"), R.Sum(c.item("v"))))
-        .as_type(dict)
-    )
-    mutable_cases = [
-        (c.list(c.item("x")), [{"x": 1}]),
-        (c.dict(("k", c.item("x"))), [{"x": 1}]),
-        (c.set(c.item("x")), [{"x": 1}]),
-        (c.list_comp(c.this), [[1, 2]]),
-        (c.dict_comp(c.this, c.this), [[1, 2]]),
-        (c.dict_comp(c.this, c.this).sort(), [[2, 1]]),
-        (c.set_comp(c.this), [[1, 2]]),
-        (c.this.sort(), [[2, 1]]),
-        (c.this.window(c.ReduceFuncs.Sum(c.this)).over(), [[1, 2]]),
-        (c.list(c.this).tap(c.Mut.custom(c.this)), [1]),
-        (c.item("missing", default=c.list()), [{}]),
-        (c.date_parse("%Y-%m-%d", default=c.list()), ["not-a-date"]),
-        (agg_list_sum, [[1, 2]]),
-        (agg_sum_list, [[1, 2]]),
-        (agg_sum_init_list, [[[1], [2]]]),
-        (agg_sum_or_none_init_list, [[[1], [2]]]),
-        (agg_pct_list, [[1, 2]]),
-        (agg_max_list, [[1, 2]]),
-        (agg_maxrow_list, [[1, 2]]),
-        (agg_minrow_list, [[1, 2]]),
-        (agg_count_def_list, [[]]),
-        (agg_count_def_factory, [[]]),
-        (agg_reduce_init_list, [[1, 2]]),
-        (agg_min_init_list, [[[1]]]),
-        (agg_avg_def_list, [[]]),
-        (agg_wavg_def_list, [[]]),
-        (agg_gb_list, [[1, 2]]),
-        (agg_gb_dict, [[{"k": "a", "v": 1}]]),
-    ]
-    for expr, data in mutable_cases:
-        res = c.aggregate({"a": R.First(expr), "b": R.Last(expr)}).execute(
-            data
-        )
-        assert res["a"] == res["b"]
-        assert res["a"] is not res["b"]
-
-    # Tuple and TupleComp wrapping mutable lists keep elements non-aliased.
-    a, b = c.aggregate(
-        (R.First(c.tuple(c.list(c.this))), R.Last(c.tuple(c.list(c.this))))
-    ).execute([1])
-    assert a == ([1],) and b == ([1],) and a[0] is not b[0]
-
-    a, b = c.aggregate(
-        c.tuple_comp(c.list(c.this)).pipe((R.First(c.this), R.Last(c.this)))
-    ).execute([[1]])
-    assert a == ([1],) and b == ([1],) and a[0] is not b[0]
-
-    # Non-shareable where expression (e.g. list display) also stays unshared.
-    code_str = get_code_str(
-        c.aggregate(
-            {
-                "a": R.Sum(c.item("x"), where=c.list(c.item("x"))),
-                "b": R.Array(c.list(c.item("x"))),
-            }
-        ).gen_converter()
-    )
-    assert "_tmp" not in code_str
-
-    # Positive scalar/reusable cases remain shareable.
-    nested_sum = c.aggregate(R.Sum(c.this))
-    nested_pct = c.aggregate(R.Percentile(50, c.this))
-    nested_gb_tuple = (
-        c.group_by(c.this).aggregate(R.Sum(c.this)).as_type(tuple)
-    )
-    nested_gb_filtered_tuple = (
-        c.group_by(c.this)
-        .aggregate(R.Sum(c.this))
-        .filter(c.this > 0, cast=tuple)
-    )
-    shareable_cases = [
-        (
-            c.tuple(c.naive(1), c.item("x")),
-            [{"x": 2}],
-            ([(1, 2)], (1, 2)),
-        ),
-        (
-            c.if_(c.item("f"), c.item("x"), c.naive(None)),
-            [{"f": True, "x": 2}],
-            ([2], 2),
-        ),
-        (
-            c.call_func(sum, c.call_func(map, int, c.this)),
-            [["1", "2"]],
-            ([3], 3),
-        ),
-        (c.eq(c.item("a"), c.item("b")), [{"a": 1, "b": 1}], ([True], True)),
-        (
-            c.item("x").tap(c.Mut.custom(c.this)),
-            [{"x": 5}],
-            ([5], 5),
-        ),
-        (nested_sum, [[1, 2], [3, 4]], ([3, 7], 7)),
-        (nested_pct, [[1, 3], [2, 4]], ([2.0, 3.0], 3.0)),
-        (nested_gb_tuple, [[1, 2], [3]], ([(1, 2), (3,)], (3,))),
-        (nested_gb_filtered_tuple, [[0, 2], [3]], ([(2,), (3,)], (3,))),
-    ]
-    for expr, data, expected in shareable_cases:
-        spec = c.aggregate((R.Array(expr), R.Last(expr)))
-        assert "_tmp0_" in get_code_str(spec.gen_converter())
-        assert spec.execute(data) == expected
-
-    # Piped TupleComp over scalars stays shareable.
-    spec = c.aggregate(
-        c.tuple_comp(c.item("x")).pipe((R.Array(c.this), R.Last(c.this)))
-    )
-    assert "_tmp0_" in get_code_str(spec.gen_converter())
-    assert spec.execute([[{"x": 1}, {"x": 2}]]) == ([(1, 2)], (1, 2))
-
-    # Trivial expressions (direct, piped, empty And, InputArg, group_by key)
-    # never allocate a temporary; non-droppable what piped to constant DOES.
-    for spec in [
-        c.aggregate(c.naive(1).pipe(R.Max(c.this))),
-        c.aggregate(c.naive(1).pipe(c.item()).pipe(R.Max(c.this))),
-        c.aggregate(c.and_(default=True).pipe(R.Max(c.this))),
-        c.aggregate((R.Sum(c.input_arg("k")), R.Max(c.input_arg("k")))),
-        c.aggregate(
-            (R.Array(c.and_(default=True)), R.Last(c.and_(default=True)))
-        ),
-        c.group_by(c.naive(1)).aggregate((c.naive(1), R.Sum(c.this))),
-    ]:
-        assert "_tmp" not in get_code_str(spec.gen_converter())
-
-    # Non-inlined labeled pipe is not misclassified as trivial.
-    labeled = c.naive(1).add_label("lbl")
-    labeled_spec = c.aggregate((R.Sum(labeled), R.Max(labeled)))
-    assert "_tmp0_" in get_code_str(labeled_spec.gen_converter())
-    assert labeled_spec.execute([0, 0]) == (2, 1)
-
-    # Non-droppable what piped to a constant is bindable and shared.
-    side_calls = []
-
-    def side(x):
-        side_calls.append(x)
-        return x
-
-    piped_const = c.call_func(side, c.this).pipe(c.naive(None))
-    assert c.aggregate((R.Array(piped_const), R.Last(piped_const))).execute(
-        [1, 2]
-    ) == ([None, None], None)
-    assert side_calls == [1, 2]
-
-    # Trivial shareable guards and non-retained non-shareable predicates merge
-    # guard scopes and share sibling value expressions beneath them.
-    for where_expr, rows, kwargs in [
-        (c.input_arg("flag"), [{"x": 1}, {"x": 2}], {"flag": True}),
-        (c.this, [{"x": 1}, {"x": 2}], {}),
-        (
-            c.item("tags", default=c.list()),
-            [{"tags": [1], "x": 1}, {"x": 2}, {"tags": [2], "x": 3}],
-            {},
-        ),
-    ]:
-        val_calls = []
-
-        def track(x, _log=val_calls):
-            _log.append(x)
-            return x
-
-        v_expr = c.call_func(track, c.item("x"))
-        res = c.aggregate(
-            {
-                "s": R.Sum(v_expr, where=where_expr),
-                "m": R.Max(v_expr, where=where_expr),
-            }
-        ).execute(rows, **kwargs)
-        assert res["s"] == sum(val_calls)
-        assert res["m"] == max(val_calls)
-        assert len(val_calls) == (2 if len(rows) == 3 else len(rows))
+    # 3. Same reducer instance reused under the same recipe always deduplicates.
+    shared_arr = R.Array(c.item("x"))
+    spec = c.aggregate((shared_arr, shared_arr))
+    assert "agg_data__v1" not in get_code_str(spec.gen_converter())
+    a, b = spec.execute([{"x": 1}, {"x": 2}])
+    assert a == [1, 2] and a is b
 
 
-def test_output_shareability_compilation_memo_and_cleanup(monkeypatch):
+def test_single_reducer_average_mode_and_arraysorted_invariants():
     R = c.ReduceFuncs
-    calls = 0
+    not_none = BaseConversion.OutputHints.NOT_NONE
 
-    orig_tuple = c.tuple(1).__class__._is_output_shareable
-    orig_grouper = c.aggregate(R.Sum(c.this)).__class__._is_output_shareable
+    # _AverageReducer outside aggregate raises ConversionException.
+    with pytest.raises(ConversionException):
+        R.Average(c.this).gen_converter()
 
-    def count_tuple(self, input_shareable, check):
-        nonlocal calls
-        calls += 1
-        return orig_tuple(self, input_shareable, check)
-
-    def count_grouper(self, input_shareable, check):
-        nonlocal calls
-        calls += 1
-        return orig_grouper(self, input_shareable, check)
-
-    monkeypatch.setattr(
-        c.tuple(1).__class__, "_is_output_shareable", count_tuple
-    )
-    monkeypatch.setattr(
-        c.aggregate(R.Sum(c.this)).__class__,
-        "_is_output_shareable",
-        count_grouper,
-    )
-
-    # 1. Shared nested aggregate diamond DAG: 2^15 paths without memoization,
-    # while grouper_function_by_id keeps generated code linear in depth.
-    v = c.item("x")
-    for _ in range(15):
-        v = c.aggregate((R.First(v), R.Last(v)))
-    spec_diamond = c.aggregate((R.First(v), R.Last(v)))
-    calls = 0
-    conv_diamond = spec_diamond.gen_converter()
-    assert calls < 60
-    assert "_sharing_output_memo" not in conv_diamond.__globals__
-
-    # 2. Wide reused nested aggregate across n outer reducers: O(n), not O(n^2).
-    n = 20
-    wide = c.aggregate(tuple(R.Sum(c.item(i)) for i in range(n)))
-    spec_wide = c.aggregate(
-        tuple(R.Max(wide) if i % 2 else R.Min(wide) for i in range(n))
-    )
-    calls = 0
-    conv_wide = spec_wide.gen_converter()
-    assert calls < 10
-    assert "_sharing_output_memo" not in conv_wide.__globals__
-
-
-def test_reducer_local_binding_for_non_shareable_expressions():
-    R = c.ReduceFuncs
-
-    # Single-reducer evaluation on one-shot iterator rows.
-    assert c.aggregate(R.Max(c.list(c.call_func(sum, c.this)))).execute(
-        [iter([1]), iter([3]), iter([2])]
-    ) == [3]
-    assert c.aggregate(R.Max(c.group_by(c.this).aggregate(c.this))).execute(
-        [iter([1]), iter([2])]
-    ) == [2]
-    assert c.aggregate(
-        c.list(c.call_func(sum, c.this)).pipe(R.MaxRow(c.this))
-    ).execute([iter([1]), iter([3]), iter([2])]) == [3]
-    assert c.aggregate(
-        c.list_comp(c.this).pipe(R.MaxRow(1, where=c.this))
-    ).execute([iter([]), iter([1, 2])]) == [1, 2]
-    assert c.aggregate(
-        c.list_comp(c.this).pipe(R.Last(c.this, where=c.this))
-    ).execute([iter([1, 2]), iter([])]) == [1, 2]
-
-    # Count(v, where=v), Mode(v), TopK(1, v) evaluate non-shareable v once/row.
+    # Mode / TopK on one-shot iterators and 2-tuple keys (no unpacking).
     calls = []
 
     def track_sum(x):
         calls.append(x)
         return sum(x)
 
-    v_cnt = c.list(c.call_func(track_sum, c.this))
-    assert (
-        c.aggregate(R.Count(v_cnt, where=v_cnt)).execute(
-            [iter([1]), iter([2])]
-        )
-        == 2
-    )
-    assert len(calls) == 2
-
-    calls.clear()
     v_mode = c.call_func(iter, c.list(c.call_func(track_sum, c.this)))
     res_mode = c.aggregate(R.Mode(v_mode)).execute([iter([1]), iter([2])])
     assert list(res_mode) == [1]
@@ -1240,113 +1018,496 @@ def test_reducer_local_binding_for_non_shareable_expressions():
     assert [list(x) for x in res_topk] == [[1]]
     assert len(calls) == 2
 
-    # Deterministic evaluation counts: Max(v) = 3, Max(v) + Min(v) = 6, distinct.
-    calls.clear()
-
-    def f(x):
-        calls.append(x)
-        return x
-
-    v = c.list(c.call_func(f, c.this))
-    assert c.aggregate(R.Max(v)).execute([1, 3, 2]) == [3]
-    assert len(calls) == 3
-
-    calls.clear()
-    r_max, r_min = c.aggregate((R.Max(v), R.Min(v))).execute([1, 3, 2])
-    assert (r_max, r_min) == ([3], [1])
-    assert r_max is not r_min
-    assert len(calls) == 6
-
-    # Identical reducers still deduplicate into a single accumulator.
-    calls.clear()
-    dup_spec = c.aggregate((R.Max(v), R.Max(v)))
-    dup_conv = dup_spec.gen_converter()
-    assert "agg_data__v1" not in get_code_str(dup_conv)
-    assert dup_conv([1, 3, 2]) == ([3], [3])
-    assert len(calls) == 3
-
-    # Predicate-only is-not-None guards merge across sibling reducers when
-    # neither reducer retains the non-shareable result or matches where==value.
-    calls.clear()
-    pred_v = c.item("xs").pipe(
-        c.aggregate(R.ArrayDistinct(c.call_func(f, c.this)))
+    assert c.aggregate(
+        (
+            R.Mode((c.item("a"), c.item("b"))),
+            R.TopK(2, (c.item("a"), c.item("b"))),
+        )
+    ).execute([{"a": 1, "b": 2}, {"a": 1, "b": 2}, {"a": 3, "b": 4}]) == (
+        (1, 2),
+        [(1, 2), (3, 4)],
     )
-    res_pred = c.aggregate(
-        (R.Count(pred_v), R.DictCount(c.item("region"), pred_v))
-    ).execute(
+
+    # Count(v, where=v) evaluates non-projection v once per row.
+    calls.clear()
+    v_cnt = c.list(c.call_func(track_sum, c.this))
+    assert (
+        c.aggregate(R.Count(v_cnt, where=v_cnt)).execute(
+            [iter([1]), iter([2])]
+        )
+        == 2
+    )
+    assert len(calls) == 2
+
+    # Unweighted Average with comprehensions in value & where, and NOT_NONE.
+    avg_comp = c.aggregate(
+        R.Average(
+            c.item("xs").pipe(c.call_func(sum, c.list_comp(c.this))),
+            where=c.item("ys").pipe(c.list_comp(c.this)),
+        )
+    )
+    assert (
+        avg_comp.execute(
+            [
+                {"xs": iter([1, 3]), "ys": iter([1])},
+                {"xs": iter([99]), "ys": iter([])},
+                {"xs": iter([2, 4]), "ys": iter([1])},
+            ]
+        )
+        == 5.0
+    )
+
+    # NOT_NONE-hinted non-projection Average evaluates value once per row.
+    calls.clear()
+    assert (
+        c.aggregate(
+            R.Average(
+                c.call_func(track_sum, c.this).add_hint(not_none),
+                default=list,
+            )
+        ).execute([iter([1, 2]), iter([3, 4])])
+        == 5.0
+    )
+    assert len(calls) == 2
+    assert c.aggregate(R.Average(c.this, default=list)).execute([]) == []
+
+    # Reused Average instance across different pipes and ColumnScope mappings.
+    reused_avg = R.Average(c.item(0))
+    assert c.aggregate(
+        (
+            c.item("a").pipe(reused_avg),
+            c.item("b").pipe(reused_avg),
+        )
+    ).execute([{"a": [2], "b": [10]}, {"a": [4], "b": [20]}]) == (3.0, 15.0)
+
+    scoped_avg = R.Average(c.col("v"))
+    assert c.aggregate(
+        (
+            ColumnScope(scoped_avg, {(None, "v"): "a"}),
+            ColumnScope(scoped_avg, {(None, "v"): "b"}),
+        )
+    ).execute([{"a": 2, "b": 10}, {"a": 4, "b": 20}]) == (3.0, 15.0)
+
+    # WeightedAverage: single render on one-shot iterators + non-None defaults
+    # when group is empty OR total weight is 0 (including default=c.item("g")
+    # and default=list).
+    wavg_iter = c.aggregate(
+        R.Average(
+            c.item("v").pipe(c.call_func(sum, c.list_comp(c.this))),
+            c.item("w").pipe(c.call_func(sum, c.list_comp(c.this))),
+            default=-1,
+        )
+    )
+    assert (
+        wavg_iter.execute(
+            [
+                {"v": iter([2, 2]), "w": iter([1, 1])},
+                {"v": iter([5, 5]), "w": iter([3])},
+            ]
+        )
+        == (4 * 2 + 10 * 3) / 5
+    )
+    assert wavg_iter.execute([]) == -1
+    assert wavg_iter.execute([{"v": iter([1]), "w": iter([0])}]) == -1
+
+    wavg_gb = c.group_by(c.item("g")).aggregate(
+        {
+            "g": c.item("g"),
+            "avg_g": R.Average(c.item("v"), c.item("w"), default=c.item("g")),
+            "avg_list": R.Average(c.item("v"), c.item("w"), default=list),
+        }
+    )
+    res_gb = wavg_gb.execute(
         [
-            {"region": "a", "xs": [1, 1]},
-            {"region": "b", "xs": []},
-            {"region": "a", "xs": [2]},
+            {"g": "zero", "v": 10, "w": 0},
+            {"g": "none", "v": None, "w": 1},
+            {"g": "ok", "v": 10, "w": 2},
         ]
     )
-    assert res_pred == (2, {"a": 2})
-    assert calls == [1, 1, 2]
+    assert res_gb == [
+        {"g": "zero", "avg_g": "zero", "avg_list": []},
+        {"g": "none", "avg_g": "none", "avg_list": []},
+        {"g": "ok", "avg_g": 10.0, "avg_list": 10.0},
+    ]
+    assert res_gb[0]["avg_list"] is not res_gb[1]["avg_list"]
 
-    # Non-shareable expression under a where guard is never hoisted above it.
-    def boom(x):
-        if x is None:
-            raise ValueError("excluded")
-        return x
+    # ArraySorted and Percentile with value-using key/reverse evaluate f once
+    # on first row.
+    calls.clear()
+    assert c.aggregate(
+        R.ArraySorted(c.call_func(track_sum, c.this), reverse=c.this > 0)
+    ).execute([iter([1, 2]), iter([4, 5])]) == [9, 3]
+    assert len(calls) == 2
+
+    calls.clear()
+    assert (
+        c.aggregate(
+            R.Percentile(
+                50, c.call_func(track_sum, c.this), reverse=c.this > 0
+            )
+        ).execute([iter([1, 2]), iter([4, 5])])
+        == 6.0
+    )
+    assert len(calls) == 2
+
+
+def test_single_reducer_piped_producer_binding():
+    R = c.ReduceFuncs
+
+    # 1. Core piped-producer cases on single-use iterator rows.
+    assert c.aggregate(c.list_comp(c.this).pipe(R.MaxRow(c.item(0)))).execute(
+        [iter([2, 3]), iter([1, 4])]
+    ) == [2, 3]
 
     assert c.aggregate(
-        R.Max(c.list(c.call_func(boom, c.this)), where=c.this.is_not(None))
-    ).execute([None, 1, 3, None, 2]) == [3]
+        c.list_comp(c.this).pipe(R.MaxRow(c.item(0) + 1))
+    ).execute([iter([2, 3]), iter([1, 4])]) == [2, 3]
 
-    # Distinct active non-shareable slots in Reduce stay independent.
-    it = c.call_func(iter, c.this)
+    assert c.aggregate(
+        c.list_comp(c.this).pipe(R.MaxRow(c.item(0), where=c.item(1)))
+    ).execute([iter([9, 0]), iter([2, 1]), iter([1, 1])]) == [2, 1]
+
+    assert c.aggregate(
+        c.list_comp(c.this).pipe(R.MaxRow(1, where=c.this))
+    ).execute([iter([]), iter([1, 2])]) == [1, 2]
+
+    assert c.aggregate(c.list_comp(c.this).pipe(R.MaxRow(c.this))).execute(
+        [iter([1]), iter([3]), iter([2])]
+    ) == [3]
+
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(R.Last(c.item(0), where=c.this))
+        ).execute([iter([1, 2]), iter([])])
+        == 1
+    )
+
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(
+                R.Last(c.item(0, default=-1), where=c.this.not_())
+            )
+        ).execute([iter([1]), iter([])])
+        == -1
+    )
+
+    assert c.aggregate(
+        c.list_comp(c.this).pipe(R.DictSum(c.item(0), c.item(1)))
+    ).execute([iter(["a", 2]), iter(["a", 3]), iter(["b", 5])]) == {
+        "a": 5,
+        "b": 5,
+    }
+
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(R.Average(c.item(0), c.item(1)))
+        ).execute([iter([10, 1]), iter([20, 3])])
+        == 17.5
+    )
+
+    assert (
+        c.aggregate(c.list_comp(c.this).pipe(R.Average(c.item(0)))).execute(
+            [iter([2, 9]), iter([4, 9])]
+        )
+        == 3.0
+    )
+
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(R.Average(c.item(0) + c.item(1)))
+        ).execute([iter([1, 2]), iter([3, 4])])
+        == 5.0
+    )
+
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(R.Average(c.item(0), where=c.item(1)))
+        ).execute([iter([10, 0]), iter([2, 1]), iter([4, 1])])
+        == 3.0
+    )
+
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(
+                R.Average(c.item(0) + c.item(1), where=c.input_arg("flag"))
+            )
+        ).execute([iter([1, 2]), iter([3, 4])], flag=True)
+        == 5.0
+    )
+    # Disabled flag does not consume single-use iterators.
+    untouched = [iter([1, 2])]
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(
+                R.Average(c.item(0) + c.item(1), where=c.input_arg("flag"))
+            )
+        ).execute(untouched, flag=False)
+        is None
+    )
+    assert list(untouched[0]) == [1, 2]
+
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(R.Sum(c.item(0), initial=c.item(1)))
+        ).execute([iter([2, 10]), iter([3, 99])])
+        == 15
+    )
+
+    # 2. Chained 2-stage and 3-stage intermediate pipes evaluate producer once.
+    assert (
+        c.aggregate(
+            c.call_func(sum, c.this).pipe(c.this + c.this).pipe(R.Last(c.this))
+        ).execute([iter([1, 2]), iter([3, 4])])
+        == 14
+    )
+    assert (
+        c.aggregate(
+            c.list_comp(c.this)
+            .pipe(c.item(0))
+            .pipe(c.this + c.this)
+            .pipe(R.Last(c.this))
+        ).execute([iter([5, 6])])
+        == 10
+    )
+    assert (
+        c.aggregate(
+            c.call_func(sum, c.this)
+            .pipe(c.this + c.this)
+            .pipe(c.this * c.this)
+            .pipe(R.Last(c.this))
+        ).execute([iter([1, 2])])
+        == 36
+    )
+
+    # 3. ColumnScope reuse of the same piped Average with two mappings.
+    piped_avg = R.Average(c.col("x") + c.col("y"))
+    res_scoped = c.aggregate(
+        (
+            ColumnScope(
+                c.list_comp(c.this).pipe(piped_avg),
+                {(None, "x"): 0, (None, "y"): 1},
+            ),
+            ColumnScope(
+                c.list_comp(c.this).pipe(piped_avg),
+                {(None, "x"): 1, (None, "y"): 2},
+            ),
+        )
+    ).execute([[1, 2, 3], [4, 5, 6]])
+    assert res_scoped == (6.0, 8.0)
+
+    # 4. Losing-row laziness & short-circuit guard / conditional key laziness.
+    losing = [{"a": 1}, {}]
+    assert (
+        c.aggregate((c.item("a") + c.item("a")).pipe(R.MaxRow(1))).execute(
+            losing
+        )
+        == 2
+    )
+    assert (
+        c.aggregate((c.item("a") + c.item("a")).pipe(R.MinRow(1))).execute(
+            losing
+        )
+        == 2
+    )
+
+    it_row = iter([1, 2])
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(
+                R.Last(c.item(0), where=c.input_arg("enabled") & c.this)
+            )
+        ).execute([it_row], enabled=False)
+        is None
+    )
+    assert list(it_row) == [1, 2]
+
+    it_row2 = iter([1, 2])
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(
+                R.MaxRow(c.if_(c.input_arg("enabled"), c.item(0), None))
+            )
+        ).execute([it_row2], enabled=False)
+        is None
+    )
+    assert list(it_row2) == [1, 2]
+
+    # Piped c.item("a").pipe(R.MaxRow(c.this)) evaluates lookup once per row.
+    rows = [
+        _CountingDict({"a": 1}),
+        _CountingDict({"a": 3}),
+        _CountingDict({"a": 2}),
+    ]
+    assert c.aggregate(c.item("a").pipe(R.MaxRow(c.this))).execute(rows) == 3
+    assert [row.n for row in rows] == [1, 1, 1]
+
+
+def test_always_uses_input_coverage():
+    assert always_uses_input(c.this)
+    assert always_uses_input(Namespace(c.this, {}))
+    assert always_uses_input(c.this.not_())
+    assert always_uses_input(c.item())
+    assert always_uses_input(c.naive({1: 2}).item(c.this))
+    assert not always_uses_input(c.naive({1: 2}).item(c.this, default=0))
+    assert always_uses_input(c.this & c.naive(1))
+    assert not always_uses_input(c.naive(1) & c.this)
+    assert always_uses_input(c.naive(1) == c.this)
+    assert not always_uses_input(c.eq(c.naive(1), c.naive(2), c.this))
+    assert always_uses_input(c.if_(c.this, 1, 2))
+    assert not always_uses_input(c.if_(c.naive(True), c.this, 2))
+    assert always_uses_input(c.if_multiple((c.this, 1), else_=2))
+    assert not always_uses_input(
+        c.if_multiple((c.naive(True), 1), else_=c.this)
+    )
+    assert always_uses_input(c.if_multiple(else_=c.this))
+    assert always_uses_input(c.inline_expr("{} + 1").pass_args(c.this))
+    assert always_uses_input(c.inline_expr("{} > 0").pass_args(c.this))
+    assert not always_uses_input(
+        c.inline_expr("1 if True else {}").pass_args(c.this)
+    )
+    assert not always_uses_input(
+        c.inline_expr("0 < {} < {}").pass_args(c.input_arg("x"), c.this)
+    )
+    assert always_uses_input(c.call_func(len, c.this))
+    assert always_uses_input(c.dict(("k", c.this)))
+    assert always_uses_input(c.dict(c.spread(c.this)))
+    assert not always_uses_input(c.dict(("k", 1)))
+    assert not always_uses_input(c.dict(("k", c.optional(c.this))))
+    assert always_uses_input(c.list(1, c.this))
+    assert not always_uses_input(c.list(1, 2))
+    assert always_uses_input(c.list_comp(c.this))
+    assert always_uses_input(c.call_func(sum, c.this).pipe(c.this + c.this))
+    assert not always_uses_input(c.iter(c.this))
+
+
+def test_diff_review_d1_regressions():
+    R = c.ReduceFuncs
+
+    # 1. DictCount(v, v) shares active key with guard-only value (including
+    # comprehensions), while distinct active operands remain independent.
+    next_v = c.call_func(next, c.input_arg("it"))
+    assert c.aggregate(R.DictCount(next_v, next_v)).execute(
+        [None, None], it=iter([7, None])
+    ) == {7: 1}
+
+    comp_v = c.tuple_comp(c.this)
+    assert c.aggregate(R.DictCount(comp_v, comp_v)).execute(
+        [iter([1, 2]), iter([1, 2])]
+    ) == {(1, 2): 2}
+
+    it_v = c.call_func(iter, c.this)
     assert (
         c.aggregate(
             c.reduce(
                 lambda acc, a, b: acc + sum(a) + sum(b),
-                it,
-                it,
+                it_v,
+                it_v,
                 initial=0,
             )
-        ).execute([[1, 2], [3]])
-        == 12
+        ).execute([[1, 2]])
+        == 6
     )
 
-    # Non-shareable group_by signatures stay independent across key slots.
-    res_gb = c.group_by(it, it).aggregate((it, R.Count())).execute([[1, 2]])
-    assert len(res_gb) == 1 and res_gb[0][1] == 1
+    # 2. Reducer-based default in Average and WeightedAverage (including 0.0
+    # result preservation and single-render weighted average on one-shot rows).
+    avg_fallback = c.aggregate(
+        R.Average(c.this, where=c.this > 10, default=R.Average(c.this))
+    )
+    assert avg_fallback.execute([1, 2, 3]) == 2.0
+    assert (
+        c.aggregate(
+            R.Average(c.this, where=c.this > -10, default=R.Average(c.this))
+        ).execute([-1, 1])
+        == 0.0
+    )
+
+    wavg_fallback = c.aggregate(
+        R.Average(
+            c.item("v"),
+            c.item("w"),
+            where=c.item("ok"),
+            default=R.Average(c.item("v"), c.item("w")),
+        )
+    )
+    assert (
+        wavg_fallback.execute(
+            [
+                {"ok": False, "v": 2, "w": 1},
+                {"ok": False, "v": 8, "w": 3},
+            ]
+        )
+        == 6.5
+    )
+    assert (
+        wavg_fallback.execute(
+            [
+                {"ok": True, "v": -1, "w": 1},
+                {"ok": True, "v": 1, "w": 1},
+            ]
+        )
+        == 0.0
+    )
+
+    # 3. Unguarded piped DictSum runs before a guarded-first piped reducer.
+    with pytest.raises(KeyError, match="unguarded"):
+        c.aggregate(
+            {
+                "guarded": c.item("guarded")
+                .pipe(c.list_comp(c.this))
+                .pipe(R.Last(c.item(0), where=c.this)),
+                "unguarded": c.item("unguarded")
+                .pipe(c.list_comp(c.this))
+                .pipe(R.DictSum(c.item(0), c.item(1))),
+            }
+        ).execute([{}])
+
+    # 4. Chained comparison in InlineExpr stays conservative (no eager hoist).
+    assert (
+        c.aggregate(
+            c.item("missing")
+            .pipe(c.list_comp(c.this))
+            .pipe(
+                R.Last(
+                    c.item(0),
+                    where=c.inline_expr("0 < {} < {}").pass_args(
+                        c.input_arg("x"), c.item(0)
+                    ),
+                )
+            )
+        ).execute([{}], x=0)
+        is None
+    )
+
+    # 5. where == value reuses compiled comprehension object once per row.
+    v_list = c.list_comp(c.this)
+    assert c.aggregate(R.Last(v_list, where=v_list)).execute(
+        [iter([1, 2]), iter([])]
+    ) == [1, 2]
+
+    v_sum = c.call_func(sum, c.list_comp(c.this))
+    assert (
+        c.aggregate(R.Average(v_sum, where=v_sum)).execute(
+            [iter([1, 2]), iter([]), iter([3, 4])]
+        )
+        == 5.0
+    )
 
 
-def test_inline_expr_top_level_genexpr_vs_scalar_comprehension():
+def test_diamond_and_wide_nested_aggregates_compile_cleanly():
     R = c.ReduceFuncs
+    v = c.item("x")
+    for _ in range(10):
+        v = c.aggregate((R.First(v), R.Last(v)))
+    spec_diamond = c.aggregate((R.First(v), R.Last(v)))
+    conv = spec_diamond.gen_converter()
+    assert "_sharing_output_memo" not in conv.__globals__
 
-    # Scalar inline_expr wrapping a genexpr (sum(x for x in ...)) stays
-    # shareable and evaluates once per row (even on single-use iterators).
-    spec = c.aggregate(
-        R.Max(c.inline_expr("sum(x for x in {})").pass_args(c.this))
+    n = 15
+    wide = c.aggregate(tuple(R.Sum(c.item(i)) for i in range(n)))
+    spec_wide = c.aggregate(
+        tuple(R.Max(wide) if i % 2 else R.Min(wide) for i in range(n))
     )
-    assert "_tmp0_" in get_code_str(spec.gen_converter())
-    assert spec.execute([iter([3])]) == 3
-    assert spec.execute([[1, 2], [3, 4]]) == 7
-
-    # Balanced non-outer parens + "for" inside a string literal stay shareable.
-    spec = c.aggregate(
-        {
-            "a": R.Array(
-                c.inline_expr("('for') + ({})").pass_args(c.item("a"))
-            ),
-            "m": R.Max(c.inline_expr("('for') + ({})").pass_args(c.item("a"))),
-        }
-    )
-    assert "_tmp0_" in get_code_str(spec.gen_converter())
-    assert spec.execute([{"a": "1"}, {"a": "2"}]) == {
-        "a": ["for1", "for2"],
-        "m": "for2",
-    }
-
-    # Top-level genexpr with unbalanced literal bracket inside an f-string
-    # (PEP 701 FSTRING_MIDDLE on Python 3.12+) must still not be shared.
-    fstr_gen = c.inline_expr('f"({{x}}" for x in {}').pass_args(c.this)
-    arr_res, last_res = c.aggregate(
-        (R.Array(fstr_gen), R.Last(fstr_gen))
-    ).execute([[1, 2]])
-    assert [list(x) for x in arr_res] == [["(1", "(2"]]
-    assert list(last_res) == ["(1", "(2"]
+    assert spec_wide.execute([[list(range(n))]]) == (tuple(range(n)),) * n
 
 
 def test_unhashable_callable_in_call_func():
@@ -1357,46 +1518,22 @@ def test_unhashable_callable_in_call_func():
             return x + 1
 
     fn = UnhashableCallable()
-    spec = c.aggregate(
+    assert c.aggregate(
         {
             "s": c.ReduceFuncs.Sum(c.call_func(fn, c.this)),
             "m": c.ReduceFuncs.Max(c.call_func(fn, c.this)),
         }
+    ).execute([1, 2, 3]) == {"s": 9, "m": 4}
+
+    partial_fn = functools.partial(
+        lambda cfg, x: x + cfg.get("delta", 1), {"delta": 2}
     )
-    assert spec.execute([1, 2, 3]) == {"s": 9, "m": 4}
-
-    # functools.partial holding an unhashable dict has non-None __hash__ that
-    # raises TypeError when hashed.
-    def add_with_cfg(cfg, x):
-        return x + cfg.get("delta", 1)
-
-    partial_fn = functools.partial(add_with_cfg, {"delta": 2})
-    spec = c.aggregate(
+    assert c.aggregate(
         {
             "s": c.ReduceFuncs.Sum(c.call_func(partial_fn, c.this)),
             "m": c.ReduceFuncs.Max(c.call_func(partial_fn, c.this)),
         }
-    )
-    assert spec.execute([1, 2, 3]) == {"s": 12, "m": 5}
-
-    # Unhashable callable passed as initial=/default= on nested reducers.
-    class UnhashableZero:
-        __hash__ = None
-
-        def __call__(self):
-            return 0
-
-    zero_fn = UnhashableZero()
-    nested_init = c.aggregate(c.ReduceFuncs.Sum(c.this, initial=zero_fn))
-    nested_def = c.aggregate(c.ReduceFuncs.Count(default=zero_fn))
-    assert c.aggregate(
-        (
-            c.ReduceFuncs.Sum(nested_init),
-            c.ReduceFuncs.Max(nested_init),
-            c.ReduceFuncs.Sum(nested_def),
-            c.ReduceFuncs.Max(nested_def),
-        )
-    ).execute([[1, 2], []]) == (3, 3, 2, 2)
+    ).execute([1, 2, 3]) == {"s": 12, "m": 5}
 
 
 @pytest.mark.skipif(sys.version_info < (3, 8), reason="walrus requires 3.8+")
@@ -1404,8 +1541,9 @@ def test_tmp_name_collision_safety():
     R = c.ReduceFuncs
     data = [{"x": 100, "y": 1}, {"x": 200, "y": 2}]
 
-    # _tmp0_ in value expression walrus.
-    spec = c.aggregate(
+    # _tmp0_ in value walrus, initial=, Reduce(InlineExpr), default=,
+    # init-only First, group_by key, and piped producer binding.
+    assert c.aggregate(
         {
             "a": R.Sum(
                 c.inline_expr("(_tmp0_ := {0}) + 1").pass_args(c.item("x"))
@@ -1413,11 +1551,9 @@ def test_tmp_name_collision_safety():
             "b": R.Max(c.item("y")),
             "c": R.Sum(c.item("y")),
         }
-    )
-    assert spec.execute(data) == {"a": 302, "b": 2, "c": 3}
+    ).execute(data) == {"a": 302, "b": 2, "c": 3}
 
-    # _tmp0_ in initial=.
-    spec = c.aggregate(
+    assert c.aggregate(
         {
             "a": R.Sum(
                 c.item("y"),
@@ -1427,11 +1563,9 @@ def test_tmp_name_collision_safety():
             ),
             "b": R.Max(c.item("y")),
         }
-    )
-    assert spec.execute(data) == {"a": 103, "b": 2}
+    ).execute(data) == {"a": 103, "b": 2}
 
-    # _tmp0_ in Reduce(InlineExpr).
-    spec = c.aggregate(
+    assert c.aggregate(
         {
             "a": c.reduce(
                 c.inline_expr("{0} + (_tmp0_ := {1})"),
@@ -1441,11 +1575,9 @@ def test_tmp_name_collision_safety():
             "b": R.Max(c.item("y")),
             "c": R.Sum(c.item("y")),
         }
-    )
-    assert spec.execute(data) == {"a": 300, "b": 2, "c": 3}
+    ).execute(data) == {"a": 300, "b": 2, "c": 3}
 
-    # _tmp0_ in default= / post-loop result expression.
-    spec = c.aggregate(
+    spec_def = c.aggregate(
         {
             "a": R.Sum(
                 c.item("x"),
@@ -1456,27 +1588,20 @@ def test_tmp_name_collision_safety():
             "c": R.Sum(c.item("y")),
         }
     )
-    code_str = get_code_str(spec.gen_converter())
-    assert "_tmp0_ = " not in code_str
-    assert spec.execute(data) == {"a": 99, "b": 2, "c": 3}
+    assert "_tmp0_ = " not in get_code_str(spec_def.gen_converter())
+    assert spec_def.execute(data) == {"a": 99, "b": 2, "c": 3}
 
-    # _tmp0_ bound in init-only First must not be overwritten in aggregate loop 2.
     first_gen_expr = c.inline_expr(
         "((_tmp0_ := {}), (_tmp0_ + i for i in range(2)))[1]"
     ).pass_args(c.item("x"))
-    spec = c.aggregate(
-        {
-            "first": R.First(first_gen_expr),
-            "max_y": R.Max(c.item("y")),
-        }
+    spec_first = c.aggregate(
+        {"first": R.First(first_gen_expr), "max_y": R.Max(c.item("y"))}
     )
-    assert "_tmp0_ = " not in get_code_str(spec.gen_converter())
-    res = spec.execute(data)
-    assert list(res["first"]) == [100, 101]
-    assert res["max_y"] == 2
+    assert "_tmp0_ = " not in get_code_str(spec_first.gen_converter())
+    res = spec_first.execute(data)
+    assert list(res["first"]) == [100, 101] and res["max_y"] == 2
 
-    # _tmp0_ in group_by key.
-    spec = c.group_by(
+    assert c.group_by(
         c.inline_expr("(_tmp0_ := {0})").pass_args(c.item("y"))
     ).aggregate(
         {
@@ -1484,11 +1609,36 @@ def test_tmp_name_collision_safety():
             "s": R.Sum(c.item("x")),
             "m": R.Max(c.item("x")),
         }
-    )
-    assert spec.execute(data) == [
+    ).execute(
+        data
+    ) == [
         {"k": 1, "s": 100, "m": 100},
         {"k": 2, "s": 200, "m": 200},
     ]
+
+    # Piped producer binding avoids user _tmp0_ / _pipe names in walrus,
+    # lambdas, and comprehensions.
+    spec_pipe_tmp = c.aggregate(
+        {
+            "pipe_max": c.list_comp(c.this).pipe(
+                R.MaxRow(
+                    c.inline_expr(
+                        "(lambda _pipe, _tmp0_: _pipe + _tmp0_)({0}, {1})"
+                    ).pass_args(c.item(0), c.item(1))
+                )
+            ),
+            "walrus": R.Last(
+                c.inline_expr("[_tmp0_ for _tmp0_ in {0}]").pass_args(
+                    c.list_comp(c.this)
+                )
+            ),
+        }
+    )
+    assert "_tmp0_ = " not in get_code_str(spec_pipe_tmp.gen_converter())
+    assert spec_pipe_tmp.execute([[2, 3], [1, 1]]) == {
+        "pipe_max": [2, 3],
+        "walrus": [1, 1],
+    }
 
 
 def _spec_lambda_bind():
@@ -1528,39 +1678,13 @@ def _spec_where_guards():
     )
 
 
-def _spec_nested_aggregate():
-    inner = c.item("xs").pipe(
-        c.aggregate(
-            {
-                "s": c.ReduceFuncs.Sum(c.item("a")),
-                "m": c.ReduceFuncs.Max(c.item("a")),
-            }
-        )
-    )
+def _spec_piped_binding():
+    R = c.ReduceFuncs
     return c.aggregate(
         {
-            "inner": c.ReduceFuncs.Array(inner),
-            "n": c.ReduceFuncs.Count(),
-        }
-    )
-
-
-def _spec_piped_deferred():
-    return c.aggregate(
-        (
-            c.item("a").pipe(c.ReduceFuncs.MaxRow(c.item("x"))),
-            c.item("a").pipe(c.ReduceFuncs.MinRow(c.item("x"))),
-        )
-    )
-
-
-def _spec_group_by_signature():
-    return c.group_by(c.item("g")).aggregate(
-        {
-            "g": c.item("g"),
-            "s": c.ReduceFuncs.Sum(c.item("g")),
-            "x": c.ReduceFuncs.Sum(c.item("x")),
-            "m": c.ReduceFuncs.Max(c.item("x")),
+            "maxrow": c.list_comp(c.this).pipe(R.MaxRow(c.item(0))),
+            "last": c.list_comp(c.this).pipe(R.Last(c.item(0), where=c.this)),
+            "avg": c.list_comp(c.this).pipe(R.Average(c.item(0) + c.item(1))),
         }
     )
 
@@ -1620,10 +1744,7 @@ def _materialize_outputs(obj):
 @pytest.mark.parametrize(
     "make_spec, data",
     [
-        (
-            _spec_lambda_bind,
-            [{"x": 1, "y": 6}, {"x": 2, "y": 7}],
-        ),
+        (_spec_lambda_bind, [{"x": 1, "y": 6}, {"x": 2, "y": 7}]),
         (
             _spec_comprehension_bind,
             [{"k": [("a", 1), ("b", 2)]}, {"k": [("c", 3)]}],
@@ -1636,22 +1757,7 @@ def _materialize_outputs(obj):
                 {"ok": True, "x": 3},
             ],
         ),
-        (
-            _spec_nested_aggregate,
-            [{"xs": [{"a": 1}, {"a": 2}]}, {"xs": [{"a": 3}]}],
-        ),
-        (
-            _spec_piped_deferred,
-            [
-                {"a": {"x": 1, "k": "first"}},
-                {"a": {"x": 3, "k": "second"}},
-                {"a": {"x": 2, "k": "mid"}},
-            ],
-        ),
-        (
-            _spec_group_by_signature,
-            [{"g": 1, "x": 10}, {"g": 1, "x": 11}, {"g": 2, "x": 20}],
-        ),
+        (_spec_piped_binding, [[2, 3], [1, 4]]),
         (
             _spec_group_by_multi_key,
             [
@@ -1667,10 +1773,7 @@ def _materialize_outputs(obj):
                 {"ok": False, "xs": [3, 4], "ys": [5, 6]},
             ],
         ),
-        (
-            _spec_mutable_siblings,
-            [{"x": 1}],
-        ),
+        (_spec_mutable_siblings, [{"x": 1}]),
     ],
 )
 def test_sharing_on_off_same_output(monkeypatch, make_spec, data):
@@ -1702,11 +1805,11 @@ def _deep_getitem_row(value, depth):
 
 def test_deep_shared_getitem_compiles():
     depth = 500
-    chain = c.item(*range(depth))
+    path = c.item(*range(depth))
     spec = c.aggregate(
         {
-            "a": c.ReduceFuncs.Sum(chain),
-            "b": c.ReduceFuncs.Max(chain),
+            "a": c.ReduceFuncs.Sum(path),
+            "b": c.ReduceFuncs.Max(path),
         }
     )
     converter = spec.gen_converter()

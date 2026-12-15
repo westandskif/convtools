@@ -11,7 +11,7 @@ from copy import copy
 from datetime import date, datetime
 from decimal import Decimal
 from io import StringIO
-from itertools import chain, repeat, zip_longest
+from itertools import chain
 from keyword import iskeyword
 from random import Random
 from typing import (
@@ -192,15 +192,6 @@ class BaseConversion(Generic[CT]):
     # generated code is a constant / arg name / label lookup; it may be
     # omitted when its value is unused
     droppable_when_unused = False
-    # whether whole expression may be cached in a per-row reducer temporary
-    shareable_in_reducer = True
-
-    def _is_output_shareable(
-        self,
-        input_shareable: bool,
-        check: "Callable[[BaseConversion, bool], bool]",
-    ) -> bool:
-        return self.shareable_in_reducer
 
     class ContentTypes:
         """Defines types of conversion content for bitmask calculations."""
@@ -508,7 +499,6 @@ class BaseConversion(Generic[CT]):
     INPUT_ARG_RENAME_MAP = "_input_arg_rename_map"
     INPUT_ARG_RENAMED_STACK = "_input_arg_renamed_stack"
     SIGNATURE_PARAM_NAMES = "_signature_param_names"
-    SHARING_OUTPUT_MEMO = "_sharing_output_memo"
     # Any literal key written into ctx must be listed here, including names
     # generated code assigns at run time; names produced by gen_random_name
     # are exempt. The strict test dict enforces it.
@@ -526,7 +516,6 @@ class BaseConversion(Generic[CT]):
             INPUT_ARG_RENAME_MAP,
             INPUT_ARG_RENAMED_STACK,
             SIGNATURE_PARAM_NAMES,
-            SHARING_OUTPUT_MEMO,
             "__convtools__code_storage",
             "__exceptions_to_dump_sources",
             "__builtins__",
@@ -568,7 +557,6 @@ class BaseConversion(Generic[CT]):
         ctx[cls.INPUT_ARG_RENAME_MAP] = {}
         ctx[cls.INPUT_ARG_RENAMED_STACK] = []
         ctx[cls.SIGNATURE_PARAM_NAMES] = set()
-        ctx[cls.SHARING_OUTPUT_MEMO] = {}
         ctx["__convtools__code_storage"] = CodeStorage()
         ctx["__exceptions_to_dump_sources"] = cls.exceptions_to_dump_sources
         return ctx
@@ -785,7 +773,6 @@ class BaseConversion(Generic[CT]):
             del ctx[self.INPUT_ARG_RENAME_MAP]
             del ctx[self.INPUT_ARG_RENAMED_STACK]
             del ctx[self.SIGNATURE_PARAM_NAMES]
-            del ctx[self.SHARING_OUTPUT_MEMO]
 
             if debug or (self.contents & self.ContentTypes.BREAKPOINT):
                 ctx["__convtools__code_storage"].dump_sources()
@@ -929,13 +916,7 @@ class BaseConversion(Generic[CT]):
         return self.attr(method_name).apply(args, kwargs)
 
     def as_type(self, callable_) -> "Call":
-        conv = ensure_conversion(callable_)
-        res = conv.call(self)
-        if isinstance(conv, NaiveConversion) and (
-            conv.value is list or conv.value is dict or conv.value is set
-        ):
-            res.shareable_in_reducer = False
-        return res
+        return ensure_conversion(callable_).call(self)
 
     def or_(self, *args, **kwargs) -> "Or":
         resulting_args = []
@@ -1768,9 +1749,6 @@ class ThisConversion(BaseConversion):
     def gen_code_and_update_ctx(self, code_input, ctx):
         return code_input
 
-    def _is_output_shareable(self, input_shareable, check):
-        return input_shareable
-
     def clone(self):
         result = ThisConversion()
         result.output_hints = self.output_hints
@@ -1949,9 +1927,6 @@ class Namespace(BaseConversion):
         ):
             return False
         return super().is_dependency_trackable(dependency)
-
-    def _is_output_shareable(self, input_shareable, check):
-        return check(self.conversion, input_shareable)
 
 
 class FunctionCtx:
@@ -2204,9 +2179,6 @@ class Or(OrAndEqBaseConversion):
 
     op = " or "
 
-    def _is_output_shareable(self, input_shareable, check):
-        return all(check(arg, input_shareable) for arg in self.args)
-
 
 class And(OrAndEqBaseConversion):
     """Join params with `and` expression; supports default.
@@ -2220,9 +2192,6 @@ class And(OrAndEqBaseConversion):
 
     op = " and "
 
-    def _is_output_shareable(self, input_shareable, check):
-        return all(check(arg, input_shareable) for arg in self.args)
-
 
 class Eq(OrAndEqBaseConversion):
     """Join params with `==` expression; supports default.
@@ -2235,13 +2204,6 @@ class Eq(OrAndEqBaseConversion):
     """
 
     op = " == "
-
-    def _is_output_shareable(self, input_shareable, check):
-        return (
-            check(self.args[0], input_shareable)
-            if len(self.args) == 1
-            else True
-        )
 
 
 class If(BaseConversion):
@@ -2295,11 +2257,6 @@ class If(BaseConversion):
         self.conversion: InlineExpr = type_cast(
             InlineExpr, self.ensure_conversion(conversion)
         )
-
-    def _is_output_shareable(self, input_shareable, check):
-        return check(
-            self.conversion.kwargs["if_true"], input_shareable
-        ) and check(self.conversion.kwargs["if_false"], input_shareable)
 
     def gen_code_and_update_ctx(self, code_input, ctx):
         return self.conversion.gen_code_and_update_ctx(code_input, ctx)
@@ -2359,11 +2316,6 @@ class IfMultiple(BaseConversion):
         ]
         value_weights.append(self.else_.total_weight)
         self.total_weight += max(value_weights) - sum(value_weights)
-
-    def _is_output_shareable(self, input_shareable, check):
-        return all(
-            check(v, input_shareable) for _, v in self.condition_to_value_pairs
-        ) and check(self.else_, input_shareable)
 
     def gen_code_and_update_ctx(self, code_input, ctx):
         code = Code()
@@ -2623,13 +2575,6 @@ class GetItem(BaseMethodConversion):
     def wrap_path_item(self, code_input, path_item):
         return f"{code_input}[{path_item}]"
 
-    def _is_output_shareable(self, input_shareable, check):
-        if not self.indexes:
-            return check(self.hardcoded_version, input_shareable)
-        if self.default is not None:
-            return check(self.default, input_shareable)
-        return True
-
     def gen_code_and_update_ctx(self, code_input, ctx):
         if self.hardcoded_version is not None:
             return self.hardcoded_version.gen_code_and_update_ctx(
@@ -2745,12 +2690,6 @@ class Call(BaseMethodConversion):
             else {}
         )
 
-    def _is_output_shareable(self, input_shareable, check):
-        return self.shareable_in_reducer and not (
-            isinstance(self.self_conv, NaiveConversion)
-            and _is_iterator_callable(self.self_conv.value)
-        )
-
     def gen_code_and_update_ctx(self, code_input, ctx):
         code_self, code_input = self.get_self_and_input_code(code_input, ctx)
 
@@ -2792,9 +2731,6 @@ def ApplyFunc(  # pylint:disable=invalid-name
         expr = InlineExpr("{}(**{})").pass_args(func, kwargs)
     else:
         expr = InlineExpr("{}()").pass_args(func)
-    raw_func = func.value if isinstance(func, NaiveConversion) else func
-    if _is_iterator_callable(raw_func):
-        expr.shareable_in_reducer = False
     return expr
 
 
@@ -2891,22 +2827,9 @@ class BaseComp(BaseMethodConversion):
         code_self, _ = self.get_self_and_input_code(code_input, ctx)
         return code_self
 
-    def _element_is_shareable(self, input_shareable, check) -> bool:
-        if self.generator_item.custom_for_params:
-            elem_in = input_shareable
-        elif isinstance(self.self_conv, GeneratorComp):
-            elem_in = self.self_conv._element_is_shareable(
-                input_shareable, check
-            )
-        else:
-            elem_in = True
-        return check(self.generator_item.item, elem_in)
-
 
 class GeneratorComp(BaseComp):
     """Generates python generator comprehension code."""
-
-    shareable_in_reducer = False
 
     def gen_code_and_update_ctx(self, code_input, ctx):
         item_code, param_code = self.get_item_n_param_codes(ctx)
@@ -2977,7 +2900,6 @@ class GeneratorComp(BaseComp):
 class SetComp(BaseComp):
     """Set comprehension."""
 
-    shareable_in_reducer = False
     base_type_to_cast = set
 
     def gen_code_and_update_ctx(self, code_input, ctx):
@@ -2999,7 +2921,6 @@ class SetComp(BaseComp):
 class ListComp(BaseComp):
     """List comprehension."""
 
-    shareable_in_reducer = False
     base_type_to_cast = list
 
     def gen_code_and_update_ctx(self, code_input, ctx):
@@ -3034,9 +2955,6 @@ class TupleComp(BaseComp):
 
     base_type_to_cast = tuple
 
-    def _is_output_shareable(self, input_shareable, check):
-        return self._element_is_shareable(input_shareable, check)
-
     def gen_code_and_update_ctx(self, code_input, ctx):
         item_code, param_code = self.get_item_n_param_codes(ctx)
         code_iterable = self.get_iterable_code(code_input, ctx)
@@ -3060,18 +2978,16 @@ class TupleComp(BaseComp):
 
     def sort(self, key=None, reverse=False) -> "BaseConversion":
         target = self if _conversion_uses_input(reverse) else self.to_iter()
-        sorted_tuple = convtools_ordering.SortConversion(
-            key=key, reverse=reverse
-        ).as_type(tuple)
-        if not output_is_shareable(self, input_shareable=False):
-            sorted_tuple.shareable_in_reducer = False
-        return target.pipe(sorted_tuple)
+        return target.pipe(
+            convtools_ordering.SortConversion(
+                key=key, reverse=reverse
+            ).as_type(tuple)
+        )
 
 
 class DictComp(BaseMethodConversion):
     """Dict comprehension."""
 
-    shareable_in_reducer = False
     self_content_type = (
         BaseMethodConversion.self_content_type
         | BaseConversion.ContentTypes.LOOKUP_USAGE
@@ -3382,9 +3298,6 @@ class Tuple_(BaseCollectionConversion):
     JOINED_ITEMS_SUFFIX = ")"
     EMPTY_JOINED_ITEMS_CODE = "()"
 
-    def _is_output_shareable(self, input_shareable, check):
-        return all(check(c, input_shareable) for c in (self.conversions or ()))
-
     def gen_collection_from_generator(self, generator_code, code_input, ctx):
         return f"tuple({generator_code})"
 
@@ -3392,7 +3305,6 @@ class Tuple_(BaseCollectionConversion):
 class List_(BaseCollectionConversion):
     """Define list."""
 
-    shareable_in_reducer = False
     weight = Weights.LIST_INIT
     JOINED_ITEMS_PREFIX = "["
     JOINED_ITEMS_SUFFIX = "]"
@@ -3405,7 +3317,6 @@ class List_(BaseCollectionConversion):
 class Set_(BaseCollectionConversion):
     """Define set."""
 
-    shareable_in_reducer = False
     weight = Weights.SET_INIT
     JOINED_ITEMS_PREFIX = "{"
     JOINED_ITEMS_SUFFIX = "}"
@@ -3418,7 +3329,6 @@ class Set_(BaseCollectionConversion):
 class Dict_(BaseCollectionConversion):
     """Define dict."""
 
-    shareable_in_reducer = False
     weight = Weights.DICT_INIT
     JOINED_ITEMS_PREFIX = "{"
     JOINED_ITEMS_SUFFIX = "}"
@@ -3487,8 +3397,6 @@ class Dict_(BaseCollectionConversion):
 class TakeWhile(BaseConversion):
     """Faster `itertools.takewhile`."""
 
-    shareable_in_reducer = False
-
     def __init__(self, condition):
         super().__init__()
         self.condition = self.ensure_conversion(condition)
@@ -3554,8 +3462,6 @@ class TakeWhile(BaseConversion):
 
 class DropWhile(BaseConversion):
     """Faster `itertools.dropwhile`."""
-
-    shareable_in_reducer = False
 
     def __init__(self, condition):
         super().__init__()
@@ -3625,14 +3531,6 @@ class Dispatcher(BaseConversion):
             None if default is _none else self.ensure_conversion(default)
         )
         self.number_of_input_uses = 2
-
-    def _is_output_shareable(self, input_shareable, check):
-        return all(
-            check(v, input_shareable) for v in self.key_to_conversion.values()
-        ) and (
-            self.default_conversion is None
-            or check(self.default_conversion, input_shareable)
-        )
 
     def gen_code_and_update_ctx(self, code_input, ctx):
         var_input = "data_"
@@ -3968,66 +3866,45 @@ class PipeConversion(BaseConversion):
             "unexpected label_input type", type(label_arg), label_arg
         )
 
-    def _is_output_shareable(self, input_shareable, check):
-        return check(self.where, check(self.what, input_shareable))
-
     def gen_code_and_update_ctx(self, code_input, ctx):
         if self.to_be_inlined:
             managers = ctx.get("current_reduce_manager")
             if managers and self.where.contents & self.ContentTypes.REDUCER:
                 reduce_manager = managers[-1]
-                memo = ctx.setdefault(self.SHARING_OUTPUT_MEMO, {})
+                stage = self.what
+                tail = self.where
+                if self.label_input is None and self.label_output is None:
+                    while (
+                        isinstance(tail, PipeConversion)
+                        and tail.label_input is None
+                        and tail.label_output is None
+                        and not (
+                            tail.what.contents & self.ContentTypes.REDUCER
+                        )
+                        and not (
+                            isinstance(tail.what, NaiveConversion)
+                            and callable(tail.what.value)
+                        )
+                    ):
+                        stage = PipeConversion(stage, tail.what)
+                        tail = tail.where
                 loop_input = reduce_manager.resolve_loop_input(code_input)
                 if loop_input != code_input:
-                    loop_what_code = self.what.gen_code_and_update_ctx(
+                    loop_what_code = stage.gen_code_and_update_ctx(
                         loop_input, ctx
                     )
-                    what_shareable = output_is_shareable(
-                        self.what,
-                        loop_what_code,
-                        reduce_manager.input_shareable,
-                        memo=memo,
-                    )
-                    what_trivial = is_trivial_conversion(
-                        self.what, reduce_manager.input_trivial
-                    )
-                    if (
-                        self.where.self_content_type
-                        & self.ContentTypes.REDUCER
-                    ):
+                    if tail.self_content_type & self.ContentTypes.REDUCER:
                         with reduce_manager.input_remap(
                             loop_what_code, loop_what_code
-                        ), reduce_manager.input_sharing_scope(
-                            what_shareable, what_trivial
                         ):
-                            return self.where.gen_code_and_update_ctx(
+                            return tail.gen_code_and_update_ctx(
                                 loop_what_code, ctx
                             )
-                    what_code = self.what.gen_code_and_update_ctx(
-                        code_input, ctx
-                    )
-                    with reduce_manager.input_remap(
-                        what_code, loop_what_code
-                    ), reduce_manager.input_sharing_scope(
-                        what_shareable, what_trivial
-                    ):
-                        return self.where.gen_code_and_update_ctx(
-                            what_code, ctx
-                        )
-                what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
-                what_shareable = output_is_shareable(
-                    self.what,
-                    what_code,
-                    reduce_manager.input_shareable,
-                    memo=memo,
-                )
-                what_trivial = is_trivial_conversion(
-                    self.what, reduce_manager.input_trivial
-                )
-                with reduce_manager.input_sharing_scope(
-                    what_shareable, what_trivial
-                ):
-                    return self.where.gen_code_and_update_ctx(what_code, ctx)
+                    what_code = stage.gen_code_and_update_ctx(code_input, ctx)
+                    with reduce_manager.input_remap(what_code, loop_what_code):
+                        return tail.gen_code_and_update_ctx(what_code, ctx)
+                what_code = stage.gen_code_and_update_ctx(code_input, ctx)
+                return tail.gen_code_and_update_ctx(what_code, ctx)
             what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
             where_code = self.where.gen_code_and_update_ctx(what_code, ctx)
             if (
@@ -4099,109 +3976,6 @@ class PipeConversion(BaseConversion):
         return function_ctx.call_with_all_args(
             conversion
         ).gen_code_and_update_ctx(None, ctx)
-
-
-_ITERATOR_CALLABLES = frozenset(
-    {
-        iter,
-        map,
-        filter,
-        zip,
-        enumerate,
-        reversed,
-        chain,
-        chain.from_iterable,
-        zip_longest,
-        repeat,
-        iter_windows,
-    }
-)
-
-
-def _is_iterator_callable(func) -> bool:
-    try:
-        return func in _ITERATOR_CALLABLES
-    except TypeError:
-        return False
-
-
-def _is_top_level_genexpr(code: str) -> bool:
-    if "for" not in code:
-        return False
-    return isinstance(
-        ast.parse(f"({code})", mode="eval").body, ast.GeneratorExp
-    )
-
-
-def output_is_shareable(
-    conv: BaseConversion,
-    code: Optional[str] = None,
-    input_shareable: bool = True,
-    memo: "Optional[Dict[Tuple[int, bool], Tuple[BaseConversion, bool]]]" = None,
-) -> bool:
-    if code and _is_top_level_genexpr(code):
-        return False
-    cache: "Dict[Tuple[int, bool], Tuple[BaseConversion, bool]]" = (
-        {} if memo is None else memo
-    )
-
-    def _check(node: BaseConversion, in_shareable: bool) -> bool:
-        key = (id(node), in_shareable)
-        cached = cache.get(key)
-        if cached is not None:
-            return cached[1]
-        result = bool(node._is_output_shareable(in_shareable, _check))
-        cache[key] = (node, result)
-        return result
-
-    return _check(conv, bool(input_shareable))
-
-
-def is_trivial_conversion(
-    conv: BaseConversion, input_trivial: bool = False
-) -> bool:
-    if isinstance(conv, ThisConversion):
-        return bool(input_trivial)
-    if isinstance(conv, (NaiveConversion, InputArg)):
-        return True
-    if isinstance(conv, OrAndEqBaseConversion) and not conv.args:
-        return True
-    if isinstance(conv, Namespace):
-        return is_trivial_conversion(conv.conversion, input_trivial)
-    if isinstance(conv, GetItem) and not conv.indexes:
-        return is_trivial_conversion(conv.hardcoded_version, input_trivial)
-    if isinstance(conv, PipeConversion) and conv.to_be_inlined:
-        what_trivial = is_trivial_conversion(conv.what, input_trivial)
-        return (
-            what_trivial or conv.what.droppable_when_unused
-        ) and is_trivial_conversion(conv.where, what_trivial)
-    return False
-
-
-def is_trivial_sharing_expr(
-    conv: BaseConversion,
-    code: Optional[str],
-    input_trivial: bool = False,
-) -> bool:
-    return (
-        not code
-        or code.isidentifier()
-        or is_trivial_conversion(conv, input_trivial)
-    )
-
-
-def classify_sharing(
-    conv: BaseConversion,
-    code: Optional[str],
-    input_shareable: bool = True,
-    input_trivial: bool = False,
-    memo: "Optional[Dict[Tuple[int, bool], Tuple[BaseConversion, bool]]]" = None,
-) -> "Tuple[bool, bool]":
-    bindable = not is_trivial_sharing_expr(conv, code, input_trivial)
-    cross_shareable = output_is_shareable(
-        conv, code, input_shareable, memo=memo
-    )
-    return bindable, cross_shareable
 
 
 if not TYPE_CHECKING:  # pragma: no cover

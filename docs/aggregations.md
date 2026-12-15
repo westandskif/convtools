@@ -214,16 +214,21 @@ input or fewer than two reduced values; `PopulationVariance` and
 
 ## Advanced: expression sharing and label scoping
 
-* **Shared row temporaries:** `c.aggregate` and `c.group_by` share repeated
-  eager complete expressions (`where` guards, reducer values, and `group_by`
-  keys) via per-row temporaries within compatible guard scopes. Expression
-  interiors are treated as opaque (sub-expressions and common lookup prefixes
-  across distinct expressions are not hoisted); to reuse an expensive
-  sub-expression across reducers, pre-project each row first:
+* **Shared row temporaries & local binding:** `c.aggregate` and `c.group_by`
+  share repeated pure row projections (`c.this`, literal non-slice `c.item(...)`,
+  literal `c.attr(...)`, and chained item/attr paths rooted at the loop row,
+  including constant or `c.input_arg` defaults) across `where` guards, reducer
+  values, and `group_by` keys via per-row temporaries within compatible guard
+  scopes. Identical `where=` guards also merge into a single `if` block.
+  Arbitrary computed expressions (function calls, dynamic `c.input_arg`
+  indexes, comprehensions, pipes, `c.inline_expr`, etc.) are **not** shared
+  across distinct sibling reducers, preventing silent iterator exhaustion and
+  unintended mutable-container aliasing. To reuse an expensive calculation
+  across sibling reducers, pre-project each row first:
 
   ```python
-  # Before: json.loads runs twice per row because each reducer has a distinct
-  # complete expression (parsed["a"] vs parsed["b"]):
+  # Before: json.loads runs twice per row because function calls are not shared
+  # across distinct sibling reducers:
   c.aggregate({
       "sum_a": c.ReduceFuncs.Sum(c.call_func(json.loads, c.this).item("a")),
       "max_b": c.ReduceFuncs.Max(c.call_func(json.loads, c.this).item("b")),
@@ -238,20 +243,31 @@ input or fewer than two reduced values; `PopulationVariance` and
   )
   ```
 
-  `where` and value expressions are treated as deterministic and
-  side-effect-free on the row, a value shared between reducers is the same
-  object (so custom reducer callables must not mutate received values),
-  built-in single-use iterator conversions/calls and mutable container
-  conversions (`c.list`, `c.dict`, `c.set`, comprehensions, sorts, windows,
-  and wrapped/branched/nested-aggregate outputs that forward them) are not
-  shared across sibling reducers (while repeated uses inside a single reducer
-  still bind locally), and `initial=` expressions are never shared.
-  Arbitrary method calls (e.g. `.call_method("__iter__")`), custom
-  iterator-returning callables, and raw `c.inline_expr` interiors remain
-  opaque to sharing — avoid repeating custom single-use iterator calls across
-  sibling reducers.
+  Within a **single** reducer, repeated eager uses of an expression (such as
+  `Max(f(x))`, `DictSum(f(x), g(x))`, `Average(f(x))`, `Count(v, where=v)`, or
+  non-trivial piped producers consumed in multiple operand/guard positions such
+  as `c.list_comp(c.this).pipe(c.ReduceFuncs.MaxRow(c.item(0)))`) are still
+  bound once per eligible row while preserving losing-row and guard laziness.
+  Pure row projections assume ordinary `__getitem__`/attribute access with
+  stable reference semantics; `initial=` expressions are never shared across
+  reducers. Custom `c.reduce(c.inline_expr(...), ...)` templates substitute
+  arguments conservatively like macros (they do not eagerly hoist operands on
+  their own).
   Within a row, unguarded reducers run before `where=`-guarded ones; evaluation
   order across reducers is otherwise unspecified.
+* **Accumulator deduplication:** Reusing the **same reducer instance** under
+  the same rendered recipe always shares one accumulator slot. Across
+  separately constructed reducers, structural deduplication applies only to
+  safe built-ins on pure row projections with no explicit `initial=` (e.g.
+  `Sum`/`SumOrNone`, `Average`, `Count`, `Min`/`Max`, `First`/`Last`,
+  `MaxRow`/`MinRow`, `Mode`/`TopK`, `Percentile`, `Variance`/`Covariance`/
+  `Correlation`, `ArrayDistinct`, `LastN`, and post-converting `Dict*`
+  reducers). Note that uninitialized `Sum`/`SumOrNone` deduplication assumes
+  immutable/value semantics (if two separate `Sum(c.item("x"))` sum lists, they
+  share the slot; pass `initial=list` to isolate them). Mutable-container
+  reducers (`Array`, `FirstN`, `ArraySorted`, raw `Dict*`, custom `c.reduce`)
+  accumulate independently unless you intentionally reuse the same reducer
+  instance.
 * **Label scoping inside reducers:** A label written inside a reducer argument
   (`where`, a value expression, `initial`, or `default`; via `add_label`,
   `label_input`, `label_output`, or `c.cumulative` / `c.cumulative_reset`) is

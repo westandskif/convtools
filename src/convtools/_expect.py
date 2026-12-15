@@ -32,9 +32,6 @@ class Expect(BaseConversion):
             "condition is not met" if error_msg is None else error_msg
         )
 
-    def _is_output_shareable(self, input_shareable, check):
-        return check(self.conversion, input_shareable)
-
     def gen_code_and_update_ctx(self, code_input, ctx):
         ctx["ExpectException"] = ExpectException
 

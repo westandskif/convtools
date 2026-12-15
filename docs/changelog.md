@@ -2,23 +2,29 @@
 
 **Changed**
 
-- replaced AST subexpression CSE in `c.aggregate` and `c.group_by` with narrow
-  pure-Python whole-expression sharing: identical complete eager `where`,
-  reducer value, and `group_by` key expressions (as well as repeated inputs
-  within a single reducer such as `Max`, `DictSum`, or `Average`) are still
-  bound once per guard scope, while expression interiors are treated as opaque
-  and sub-expression / prefix hoisting across distinct expressions is no longer
-  performed (use explicit `c.iter(...).pipe(c.aggregate(...))` pre-projection
-  to share sub-expressions); aggregation compile times are substantially faster
+- replaced AST subexpression CSE in `c.aggregate` and `c.group_by` with
+  opt-in pure row-projection sharing (literal non-slice `c.item`, literal
+  `c.attr`, and chained paths rooted at the loop row, including constant /
+  `c.input_arg` defaults), guard merging, and intra-reducer local binding
+  (including render-once `Average` and single-reducer piped-producer binding);
+  arbitrary computed expressions are no longer shared across distinct sibling
+  reducers (use explicit `c.iter(...).pipe(c.aggregate(...))` pre-projection to
+  share them), custom `c.reduce(c.inline_expr(...), ...)` templates substitute
+  conservatively like macros, and cross-instance accumulator deduplication is
+  now opt-in on safe built-ins over pure projections with no explicit `initial=`
+  (reusing the same reducer instance still always deduplicates); aggregation
+  compile times are substantially faster
 
 **Bugfix**
 
 - fixed silent exhaustion of single-use iterators and aliasing of mutable
-  containers (including wrapped, piped, branched, and nested-aggregate
-  expressions) across sibling reducers in `c.aggregate` / `c.group_by`, while
-  binding repeated non-shareable expressions locally within each single
-  reducer and avoiding collisions between optimizer temporary names
-  (`_tmp<N>_`) and user inline expressions
+  containers across sibling reducers and separately constructed accumulators in
+  `c.aggregate` / `c.group_by`, fixed piped producers consumed multiple times
+  within a single reducer (e.g. `c.list_comp(c.this).pipe(c.ReduceFuncs.MaxRow(c.item(0)))`,
+  `c.list_comp(c.this).pipe(c.ReduceFuncs.Last(c.item(0), where=c.this))`,
+  chained intermediate pipes, and `Mode`/`TopK`/`Average`), and prevented
+  collisions between optimizer temporary names (`_tmp<N>_`) and user inline
+  expressions
 - generators and lambdas returned by `group_by` now retain their group's
   key and reducer values when evaluated after iteration advances
 - `c.aggregate` with a single `Array` or `DictLast` reducer now raises

@@ -7,8 +7,6 @@ from ._utils import Code
 class IterUnique(BaseConversion):
     """Iterate unique elements of self conversion."""
 
-    shareable_in_reducer = False
-
     def __init__(self, self_conv, element, by_):
         super().__init__()
         self.self_conv = self.ensure_conversion(self_conv)

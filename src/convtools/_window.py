@@ -105,7 +105,6 @@ class Window(BaseConversion):
 class AppliedWindow(BaseConversion):
     """Fully initialized window functions invocation."""
 
-    shareable_in_reducer = False
     self_content_type = (
         Grouper.self_content_type | BaseConversion.ContentTypes.NEW_LABEL
     )

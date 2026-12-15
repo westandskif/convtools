@@ -19,7 +19,6 @@ from ._base import (
     _conversion_uses_input,
     _None,
     _none,
-    classify_sharing,
 )
 from ._heuristics import Weights
 from ._reducer_sharing import (
@@ -27,6 +26,8 @@ from ._reducer_sharing import (
     build_guard_tree,
     collect_tmp_names,
     count_reducer_nodes,
+    is_pure_projection,
+    is_trivial_sharing_expr,
     plan_sharing,
 )
 from ._reducers import (
@@ -241,6 +242,15 @@ def _free_names(tree):
     return frozenset(collector.free_names)
 
 
+def _apply_pipe_renames(
+    text: str, pipe_renames: Tuple[Tuple[str, str], ...]
+) -> str:
+    for placeholder, tmp_name in pipe_renames:
+        if placeholder in text:
+            text = text.replace(placeholder, tmp_name)
+    return text
+
+
 class ReduceManager:
     """Build group by / aggregate code."""
 
@@ -256,8 +266,7 @@ class ReduceManager:
         "scope_label_reads",
         "accepts_reducers",
         "input_remap_binding",
-        "input_shareable",
-        "input_trivial",
+        "pipe_placeholders",
     ]
 
     def __init__(self, var_row, var_agg_data, aggregate_mode):
@@ -272,8 +281,7 @@ class ReduceManager:
         self.scope_label_reads = None
         self.accepts_reducers = False
         self.input_remap_binding: Optional[Tuple[str, str]] = None
-        self.input_shareable = True
-        self.input_trivial = False
+        self.pipe_placeholders = {}
 
     @contextmanager
     def input_remap(self, var_name: str, outer_code: str):
@@ -284,17 +292,17 @@ class ReduceManager:
         finally:
             self.input_remap_binding = prev
 
-    @contextmanager
-    def input_sharing_scope(self, shareable: bool, trivial: bool):
-        prev_shareable = self.input_shareable
-        prev_trivial = self.input_trivial
-        self.input_shareable = shareable
-        self.input_trivial = trivial
-        try:
-            yield
-        finally:
-            self.input_shareable = prev_shareable
-            self.input_trivial = prev_trivial
+    def get_pipe_placeholder(self, owner_key, loop_code_input: str) -> str:
+        key = (owner_key, loop_code_input)
+        placeholder = self.pipe_placeholders.get(key)
+        if placeholder is None:
+            idx = len(self.pipe_placeholders)
+            placeholder = "__cv_pipe_{}__".format(idx)
+            while placeholder in loop_code_input:
+                idx += 1
+                placeholder = "__cv_pipe_{}__".format(idx)
+            self.pipe_placeholders[key] = placeholder
+        return placeholder
 
     def resolve_loop_input(self, code_input: str) -> str:
         if (
@@ -343,73 +351,93 @@ class ReduceManager:
         return self.fmt_agg_data_value(len(self.records))
 
     def add_reducer_code(self, record):
-        key = record.dedup_key()
-        existing = self.dedup.get(key)
+        recipe_key = record.dedup_key()
+        dedup_key = (
+            (
+                None
+                if record.structural_dedup_eligible
+                else record.dedup_identity
+            ),
+            recipe_key,
+        )
+        existing = self.dedup.get(dedup_key)
         if existing is not None:
             return existing.slot
         slot = self.gen_agg_data_value()
         record.slot = slot
 
-        active_value = [
-            max(iw, rw) > 0
+        is_root_row = record.row_code == self.var_row
+        paired_keys = record.paired_value_keys
+        active_weights = [
+            max(iw, rw)
             for iw, rw in zip(record.init_sharing[1], record.reduce_sharing[1])
         ]
-        row_used = max(record.init_sharing[2], record.reduce_sharing[2]) > 0
-        private_by_code = {}
-        value_keys = [None] * len(record.value_codes)
-        for i, (code, shareable) in enumerate(
-            zip(record.value_codes, record.value_shareable)
+        value_keys: list = [None] * len(record.value_codes)
+        active_non_proj_by_code = {}
+        for i, (code, is_proj) in enumerate(
+            zip(record.value_codes, record.value_is_projection)
         ):
-            if shareable:
+            if is_root_row and is_proj:
                 value_keys[i] = code
-            elif active_value[i]:
-                val_key = (slot, i, code)
+            elif paired_keys is not None:
+                value_keys[i] = paired_keys[i]
+            elif active_weights[i] > 0:
+                val_key = (slot, i)
                 value_keys[i] = val_key
-                private_by_code.setdefault(code, val_key)
-        if record.row_shareable:
-            record.row_key = record.row_code
-        else:
-            row_key = private_by_code.get(record.row_code)
-            if row_key is None:
-                row_key = (slot, "r", record.row_code)
-                if row_used:
-                    private_by_code[record.row_code] = row_key
-            record.row_key = row_key
-
-        for j, (code, shareable) in enumerate(
-            zip(record.value_codes, record.value_shareable)
-        ):
-            if not shareable and not active_value[j]:
-                val_key = private_by_code.get(code)
-                if val_key is None:
-                    if code == record.where_code:
-                        val_key = (slot, j, code)
-                        private_by_code[code] = val_key
-                    else:
-                        val_key = code
-                value_keys[j] = val_key
+                active_non_proj_by_code.setdefault(code, val_key)
+        for i, code in enumerate(record.value_codes):
+            if value_keys[i] is None:
+                value_keys[i] = active_non_proj_by_code.get(code, (slot, i))
         record.value_keys = tuple(value_keys)
 
         if record.where_code is None:
             record.where_key = None
-        elif record.where_shareable:
+        elif is_root_row and record.where_is_projection:
             record.where_key = record.where_code
         else:
-            record.where_key = private_by_code.get(
-                record.where_code, record.where_code
+            matched_key = None
+            for i, (code, is_proj) in enumerate(
+                zip(record.value_codes, record.value_is_projection)
+            ):
+                if code == record.where_code and not (is_root_row and is_proj):
+                    matched_key = record.value_keys[i]
+                    break
+            if matched_key is not None:
+                record.where_key = matched_key
+            else:
+                record.where_key = ("where", record.where_code)
+                record.where_bindable = False
+
+        pipe_placement = None
+        bind_guard = None
+        if record.pipe_binding is not None:
+            pipe_placement, bind_token, placeholder, bind_expr = (
+                record.pipe_binding
             )
+            if bind_token is None:
+                bind_token = object()
+            bind_guard = ("bind", bind_token, placeholder, bind_expr)
 
         guard_chain = []
+        if pipe_placement == "before_where":
+            guard_chain.append(bind_guard)
         if record.where_code is not None:
-            guard_chain.append((False, record.where_key, record.where_code))
-        for val_key, code, flag in zip(
-            record.value_keys, record.value_codes, record.not_none_flags
+            guard_chain.append(("if", record.where_key, record.where_code))
+        if pipe_placement == "after_where":
+            guard_chain.append(bind_guard)
+        for idx, (val_key, code, flag) in enumerate(
+            zip(record.value_keys, record.value_codes, record.not_none_flags)
         ):
+            if pipe_placement == ("before_not_none", idx):
+                guard_chain.append(bind_guard)
             if flag:
-                guard_chain.append((True, val_key, code))
+                guard_chain.append(("not_none", val_key, code))
+        if pipe_placement == "before_body":
+            guard_chain.append(bind_guard)
+
         record.guard_chain = tuple(guard_chain)
         self.records.append(record)
-        self.dedup[key] = record
+        self.dedup[dedup_key] = record
         return slot
 
     def fmt_agg_data_value(self, index):
@@ -422,7 +450,7 @@ class ReduceManager:
     def _record_kwargs(self, record, active_bindings):
         kwargs = {
             "result": record.slot,
-            "row": active_bindings.get(record.row_key, record.row_code),
+            "row": record.row_code,
         }
         for i, (key, code) in enumerate(
             zip(record.value_keys, record.value_codes)
@@ -430,19 +458,31 @@ class ReduceManager:
             kwargs["value{}".format(i)] = active_bindings.get(key, code)
         return kwargs
 
-    def _emit_lines(self, code, lines, record, active_bindings):
+    def _emit_lines(self, code, lines, record, active_bindings, pipe_renames):
         if not lines:
             return
         kwargs = self._record_kwargs(record, active_bindings)
         for line in lines:
-            code.add_line(line % kwargs, 0)
+            code.add_line(_apply_pipe_renames(line % kwargs, pipe_renames), 0)
 
     def _emit_scope(
-        self, code, node, plan, with_init, active_bindings, after_temps=None
+        self,
+        code,
+        node,
+        plan,
+        with_init,
+        active_bindings,
+        pipe_renames=(),
+        after_temps=None,
     ):
         local_temps = plan.temps.get(id(node), ())
         for tmp_name, key, tmp_code in local_temps:
-            code.add_line("{} = {}".format(tmp_name, tmp_code), 0)
+            code.add_line(
+                "{} = {}".format(
+                    tmp_name, _apply_pipe_renames(tmp_code, pipe_renames)
+                ),
+                0,
+            )
             active_bindings[key] = tmp_name
         if after_temps is not None:
             after_temps()
@@ -455,6 +495,7 @@ class ReduceManager:
                     record.prepare_first_lines,
                     record,
                     active_bindings,
+                    pipe_renames,
                 )
             if self.aggregate_mode:
                 code.add_line("checksum_ += 1", 0)
@@ -467,20 +508,50 @@ class ReduceManager:
                         record.reduce_lines,
                         record,
                         active_bindings,
+                        pipe_renames,
                     )
             code.incr_indent_level(-1)
         elif not with_init and node.reducers:
             for record in node.reducers:
                 self._emit_lines(
-                    code, record.reduce_lines, record, active_bindings
+                    code,
+                    record.reduce_lines,
+                    record,
+                    active_bindings,
+                    pipe_renames,
                 )
-        for (
-            is_not_none,
-            guard_key,
-            guard_expr,
-        ), child in node.children.items():
-            rendered = active_bindings.get(guard_key, guard_expr)
-            if is_not_none:
+
+        def _emit_bind_child(guard, child):
+            _, _, placeholder, bind_expr = guard
+            tmp_name = plan.bind_names.get(id(child), placeholder)
+            code.add_line(
+                "{} = {}".format(
+                    tmp_name, _apply_pipe_renames(bind_expr, pipe_renames)
+                ),
+                0,
+            )
+            next_renames = (
+                pipe_renames + ((placeholder, tmp_name),)
+                if tmp_name != placeholder
+                else pipe_renames
+            )
+            self._emit_scope(
+                code, child, plan, with_init, active_bindings, next_renames
+            )
+
+        for guard, child in node.children.items():
+            if guard[0] == "bind" and child.reducers:
+                _emit_bind_child(guard, child)
+        for guard, child in node.children.items():
+            if guard[0] == "bind":
+                if not child.reducers:
+                    _emit_bind_child(guard, child)
+                continue
+            kind, guard_key, guard_expr = guard
+            rendered = _apply_pipe_renames(
+                active_bindings.get(guard_key, guard_expr), pipe_renames
+            )
+            if kind == "not_none":
                 guard_line = (
                     "if {} is not None:".format(rendered)
                     if rendered.isidentifier()
@@ -489,7 +560,9 @@ class ReduceManager:
             else:
                 guard_line = "if {}:".format(rendered)
             code.add_line(guard_line, 1)
-            self._emit_scope(code, child, plan, with_init, active_bindings)
+            self._emit_scope(
+                code, child, plan, with_init, active_bindings, pipe_renames
+            )
             code.incr_indent_level(-1)
         for _, key, _ in local_temps:
             del active_bindings[key]
@@ -677,11 +750,6 @@ def {converter_name}({code_args}):
 """
 
 
-class _AggResultItemNamespace(Namespace):
-    def _is_output_shareable(self, input_shareable, check):
-        return input_shareable
-
-
 class Grouper(BaseConversion):
     """Fully initialized GroupBy conversion.
 
@@ -703,7 +771,7 @@ class Grouper(BaseConversion):
     AGG_DATA = Namespace(
         LazyEscapedString(AGG_DATA_NAME), {AGG_DATA_NAME: None}
     )
-    AGG_RESULT_ITEM = _AggResultItemNamespace(
+    AGG_RESULT_ITEM = Namespace(
         LazyEscapedString(AGG_RESULT_ITEM_NAME), {AGG_RESULT_ITEM_NAME: None}
     )
     AGG_RESULT_ITEM.weight = Weights.UNPREDICTABLE
@@ -732,9 +800,6 @@ class Grouper(BaseConversion):
                 if len(self.by)
                 else self.AGG_RESULT_ITEM
             )
-
-    def _is_output_shareable(self, input_shareable, check):
-        return check(self.conversion, check(self.reducer, True))
 
     to_iter = delegate_input_switching_method("to_iter")
     iter = delegate_input_switching_method("iter", True)
@@ -895,15 +960,14 @@ class Grouper(BaseConversion):
                             self, var_agg_data_cls, ctx
                         )
                     )
-                    memo = ctx.setdefault(self.SHARING_OUTPUT_MEMO, {})
                     signature_items = []
                     for i, (by_, code) in enumerate(
                         zip(self.by, code_signatures)
                     ):
-                        sig_bindable, sig_shareable = classify_sharing(
-                            by_, code, memo=memo
+                        sig_bindable = not is_trivial_sharing_expr(by_, code)
+                        sig_key = (
+                            code if is_pure_projection(by_) else ("sig", i)
                         )
-                        sig_key = code if sig_shareable else ("sig", i, code)
                         signature_items.append((sig_key, code, sig_bindable))
                     grouper_code = GROUPER_TEMPLATE.format(
                         converter_name=converter_name,

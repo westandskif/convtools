@@ -1116,7 +1116,7 @@ def test_aggregate_reducers_reuse():
         assert (
             code_str.count("is _none:") == 4
             and code_str.count('row_["b"]') == 2
-            and code_str.count('row_["c"] * row_["c"]') == 2
+            and code_str.count('"c" in row_') == 2
         )
 
     data = [
@@ -1191,7 +1191,9 @@ def test_aggregate_reducers_reuse():
     ]
     result = converter(data)
     assert result == [[0, -1, 0], [0, 7, 0], [0, 0, 77], 77]
-    assert calls == [77]
+    # Non-projection calls are not shared across distinct sibling reducers,
+    # while Max still binds locally so track(77) runs once per sibling.
+    assert calls == [77, 77]
 
     converter = c.aggregate(
         [
