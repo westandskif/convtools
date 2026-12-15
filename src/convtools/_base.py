@@ -11,7 +11,7 @@ from copy import copy
 from datetime import date, datetime
 from decimal import Decimal
 from io import StringIO
-from itertools import chain
+from itertools import chain, repeat, zip_longest
 from keyword import iskeyword
 from random import Random
 from typing import (
@@ -191,6 +191,8 @@ class BaseConversion(Generic[CT]):
     # generated code is a constant / arg name / label lookup; it may be
     # omitted when its value is unused
     droppable_when_unused = False
+    # whether whole expression may be cached in a per-row reducer temporary
+    shareable_in_reducer = True
 
     class ContentTypes:
         """Defines types of conversion content for bitmask calculations."""
@@ -1627,6 +1629,7 @@ class NaiveConversion(BaseConversion):
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
     )
     droppable_when_unused = True
+    shareable_in_reducer = False
 
     types_to_repr = {type(None), bool, int}
     weight = Weights.STEP
@@ -1814,6 +1817,7 @@ class InputArg(BaseConversion):
         | BaseConversion.ContentTypes.ARG_USAGE
     ) & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
     droppable_when_unused = True
+    shareable_in_reducer = False
     trackable_dependency = True
     weight = Weights.STEP
     RESERVED_NAMES = frozenset(
@@ -2827,6 +2831,8 @@ class BaseComp(BaseMethodConversion):
 class GeneratorComp(BaseComp):
     """Generates python generator comprehension code."""
 
+    shareable_in_reducer = False
+
     def gen_code_and_update_ctx(self, code_input, ctx):
         item_code, param_code = self.get_item_n_param_codes(ctx)
         code_iterable = self.get_iterable_code(code_input, ctx)
@@ -2896,6 +2902,7 @@ class GeneratorComp(BaseComp):
 class SetComp(BaseComp):
     """Set comprehension."""
 
+    shareable_in_reducer = False
     base_type_to_cast = set
 
     def gen_code_and_update_ctx(self, code_input, ctx):
@@ -2917,6 +2924,7 @@ class SetComp(BaseComp):
 class ListComp(BaseComp):
     """List comprehension."""
 
+    shareable_in_reducer = False
     base_type_to_cast = list
 
     def gen_code_and_update_ctx(self, code_input, ctx):
@@ -2981,6 +2989,7 @@ class TupleComp(BaseComp):
 class DictComp(BaseMethodConversion):
     """Dict comprehension."""
 
+    shareable_in_reducer = False
     self_content_type = (
         BaseMethodConversion.self_content_type
         | BaseConversion.ContentTypes.LOOKUP_USAGE
@@ -3298,6 +3307,7 @@ class Tuple_(BaseCollectionConversion):
 class List_(BaseCollectionConversion):
     """Define list."""
 
+    shareable_in_reducer = False
     weight = Weights.LIST_INIT
     JOINED_ITEMS_PREFIX = "["
     JOINED_ITEMS_SUFFIX = "]"
@@ -3310,6 +3320,7 @@ class List_(BaseCollectionConversion):
 class Set_(BaseCollectionConversion):
     """Define set."""
 
+    shareable_in_reducer = False
     weight = Weights.SET_INIT
     JOINED_ITEMS_PREFIX = "{"
     JOINED_ITEMS_SUFFIX = "}"
@@ -3322,6 +3333,7 @@ class Set_(BaseCollectionConversion):
 class Dict_(BaseCollectionConversion):
     """Define dict."""
 
+    shareable_in_reducer = False
     weight = Weights.DICT_INIT
     JOINED_ITEMS_PREFIX = "{"
     JOINED_ITEMS_SUFFIX = "}"
@@ -3390,6 +3402,8 @@ class Dict_(BaseCollectionConversion):
 class TakeWhile(BaseConversion):
     """Faster `itertools.takewhile`."""
 
+    shareable_in_reducer = False
+
     def __init__(self, condition):
         super().__init__()
         self.condition = self.ensure_conversion(condition)
@@ -3455,6 +3469,8 @@ class TakeWhile(BaseConversion):
 
 class DropWhile(BaseConversion):
     """Faster `itertools.dropwhile`."""
+
+    shareable_in_reducer = False
 
     def __init__(self, condition):
         super().__init__()
@@ -3869,12 +3885,19 @@ class PipeConversion(BaseConversion):
                     loop_what_code = self.what.gen_code_and_update_ctx(
                         loop_input, ctx
                     )
+                    what_shareable = is_shareable_conversion(
+                        self.what,
+                        loop_what_code,
+                        reduce_manager.input_shareable,
+                    )
                     if (
                         self.where.self_content_type
                         & self.ContentTypes.REDUCER
                     ):
                         with reduce_manager.input_remap(
                             loop_what_code, loop_what_code
+                        ), reduce_manager.input_shareable_scope(
+                            what_shareable
                         ):
                             return self.where.gen_code_and_update_ctx(
                                 loop_what_code, ctx
@@ -3882,10 +3905,18 @@ class PipeConversion(BaseConversion):
                     what_code = self.what.gen_code_and_update_ctx(
                         code_input, ctx
                     )
-                    with reduce_manager.input_remap(what_code, loop_what_code):
+                    with reduce_manager.input_remap(
+                        what_code, loop_what_code
+                    ), reduce_manager.input_shareable_scope(what_shareable):
                         return self.where.gen_code_and_update_ctx(
                             what_code, ctx
                         )
+                what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
+                what_shareable = is_shareable_conversion(
+                    self.what, what_code, reduce_manager.input_shareable
+                )
+                with reduce_manager.input_shareable_scope(what_shareable):
+                    return self.where.gen_code_and_update_ctx(what_code, ctx)
             what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
             where_code = self.where.gen_code_and_update_ctx(what_code, ctx)
             if (
@@ -3900,7 +3931,6 @@ class PipeConversion(BaseConversion):
                 and not (
                     isinstance(what_code, str) and what_code.isidentifier()
                 )
-                and not self.where.contents & self.ContentTypes.REDUCER
             ):
                 return f"({what_code}, {where_code})[1]"
             return where_code
@@ -3958,6 +3988,55 @@ class PipeConversion(BaseConversion):
         return function_ctx.call_with_all_args(
             conversion
         ).gen_code_and_update_ctx(None, ctx)
+
+
+_ITERATOR_CALLABLES = frozenset(
+    {
+        iter,
+        map,
+        filter,
+        zip,
+        enumerate,
+        reversed,
+        chain,
+        chain.from_iterable,
+        zip_longest,
+        repeat,
+        iter_windows,
+    }
+)
+
+
+def _is_top_level_genexpr(code: str) -> bool:
+    if "for" not in code:
+        return False
+    return isinstance(
+        ast.parse(f"({code})", mode="eval").body, ast.GeneratorExp
+    )
+
+
+def is_shareable_conversion(
+    conv: BaseConversion, code: Optional[str], input_shareable: bool = True
+) -> bool:
+    if not code or code.isidentifier():
+        return False
+    while isinstance(conv, PipeConversion):
+        conv = (
+            conv.what if isinstance(conv.where, ThisConversion) else conv.where
+        )
+    if isinstance(conv, ThisConversion):
+        return bool(input_shareable)
+    if not conv.shareable_in_reducer:
+        return False
+    if isinstance(conv, Call) and isinstance(conv.self_conv, NaiveConversion):
+        try:
+            if conv.self_conv.value in _ITERATOR_CALLABLES:
+                return False
+        except TypeError:
+            pass
+    if isinstance(conv, InlineExpr) and _is_top_level_genexpr(code):
+        return False
+    return True
 
 
 if not TYPE_CHECKING:  # pragma: no cover

@@ -319,9 +319,13 @@ attributes of unknown pieces of code. Avoid using if possible.
 
 - **Code injection**: Never pass untrusted user input to inline expressions -
   they are executed as Python code.
-- **Sharing still applies**: inline expressions are ordinary generated code, so
-  reducer `where`/value expressions that happen to be inline still participate
-  in value sharing like any other expression.
+- **Whole-expression sharing still applies**: inline expressions are ordinary
+  generated code, so identical complete inline expressions that appear verbatim
+  in eager reducer `where`/value positions (or `group_by` keys) still
+  participate in whole-expression value sharing (except top-level
+  generator-expression inline snippets); expression interiors (including
+  iterator-returning calls inside raw `inline_expr` strings) remain opaque to
+  sharing.
 - **Harder to debug**: Errors in inline expressions produce less helpful
   tracebacks.
 ///

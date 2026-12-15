@@ -1082,11 +1082,13 @@ def test_group_by_reducers_reuse():
         )
         .gen_converter(debug=False)
     )
-    code_str = format_code(get_code_str(converter))
-    assert (
-        code_str.count("row_['obj']") == 1
-        or code_str.count('row_["obj"]') == 1
-    )
+    assert converter(
+        [
+            {"x": 1, "obj": {"y": 2, "z": 3}},
+            {"x": 1, "obj": {"y": 3, "z": 4}},
+            {"x": 2, "obj": {"y": 10, "z": 20}},
+        ]
+    ) == [{"x": 1, "y": 5, "z": 7}, {"x": 2, "y": 10, "z": 20}]
 
 
 def test_aggregate_reducers_reuse():
@@ -1113,8 +1115,8 @@ def test_aggregate_reducers_reuse():
         code_str = format_code(get_code_str(converter))
         assert (
             code_str.count("is _none:") == 4
-            and code_str.count('row_["c"]') == 2
             and code_str.count('row_["b"]') == 2
+            and code_str.count('row_["c"] * row_["c"]') == 2
         )
 
     data = [
@@ -1145,7 +1147,7 @@ def test_aggregate_reducers_reuse():
         {
             "a": c.ReduceFuncs.Sum(c.item(0, "data", "a").pipe(abs)),
             "b": c.ReduceFuncs.Sum(
-                c.item(0, "data", "b") + c.item(0, "data", "c")
+                c.item(0, "data", "b") + c.item(0, "data", "c", "d")
             ),
             "c": c.ReduceFuncs.Sum(c.item(0, "data", "c").item("d")),
             "e": c.ReduceFuncs.Sum(
@@ -1157,24 +1159,12 @@ def test_aggregate_reducers_reuse():
             ),
         }
     ).gen_converter(debug=False)
-    code_str = get_code_str(converter)
-    assert code_str.count('["data"]') == 2 or code_str.count("['data']") == 2
-
-    c_obj_1 = c.item(*range(50))
-    c_obj_2 = c.item(*range(100))
-    conv = c.aggregate(
-        (c.ReduceFuncs.Sum(c_obj_1),)
-        + tuple(c.ReduceFuncs.Sum(c_obj_2.item(key)) for key in "abcdefghijk"),
-    )
-    converter = conv.gen_converter(debug=False)
-    code_str = get_code_str(converter)
-    assert (
-        "_tmp0_ = row_[0][1][2][3][4][5][6][7][8][9][10][11][12][13][14][15][16][17][18][19][20][21][22][23][24][25][26][27][28][29][30][31][32][33][34][35][36][37][38][39][40][41][42][43][44][45][46][47][48][49]"
-        in code_str
-        and "_tmp1_ = _tmp0_[50][51][52][53][54][55][56][57][58][59][60][61][62][63][64][65][66][67][68][69][70][71][72][73][74][75][76][77][78][79][80][81][82][83][84][85][86][87][88][89][90][91][92][93][94][95][96][97][98][99]"
-        in code_str
-        and "_tmp2_" not in code_str
-    )
+    assert converter(
+        [
+            [{"data": {"a": -2, "b": 1, "c": {"d": 3}}}],
+            [{"data": {"a": -5, "b": 4, "c": {"d": 6}, "e": 3}}],
+        ]
+    ) == {"a": 7, "b": 14, "c": 9, "e": 3, "ee": 9}
 
     converter = c.aggregate(
         [
@@ -1194,12 +1184,8 @@ def test_aggregate_reducers_reuse():
     ]
     result = converter(data)
     code_str = get_code_str(converter)
-    assert converter(data) == [[0, -1, 0], [0, 7, 0], [0, 0, 77], 77]
-    assert (
-        code_str.count("and 77") == 2
-        and (code_str.count("and 7]") + code_str.count("and 7)")) == 3
-        and code_str.count("row_['a']") == 2
-    )
+    assert result == [[0, -1, 0], [0, 7, 0], [0, 0, 77], 77]
+    assert code_str.count("77") == 2
 
     converter = c.aggregate(
         [
@@ -1208,9 +1194,7 @@ def test_aggregate_reducers_reuse():
         ]
     ).gen_converter(debug=False)
     result = converter(data)
-    code_str = get_code_str(converter)
     assert result == [[7, -1, 0], [17, -1, 0]]
-    assert code_str.count("['a']") == 2 or code_str.count('["a"]') == 2
 
     f = c.aggregate(c.ReduceFuncs.Average(c.this)).gen_converter()
     assert f([None, 1, 2, 3, 4]) == 2.5

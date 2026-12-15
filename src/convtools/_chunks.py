@@ -22,6 +22,8 @@ _none = BaseConversion._none
 
 
 class BaseChunkBy(BaseConversion):
+    shareable_in_reducer = False
+
     def aggregate(self, *args, **kwargs) -> "BaseConversion":
         return self.iter(Aggregate(*args, **kwargs))
 

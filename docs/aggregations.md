@@ -215,13 +215,20 @@ input or fewer than two reduced values; `PopulationVariance` and
 ## Advanced: expression sharing and label scoping
 
 * **Shared row temporaries:** `c.aggregate` and `c.group_by` share repeated
-  eager `where` and value sub-expressions (including function calls) across
-  reducers via per-row temporaries. `where` and value expressions are treated
-  as deterministic and side-effect-free on the row, a value shared between
-  reducers is the same object (so custom reducer callables must not mutate
-  received values), and `initial=` expressions are never shared. Within a row,
-  unguarded reducers run before `where=`-guarded ones; evaluation order across
-  reducers is otherwise unspecified.
+  eager complete expressions (`where` guards, reducer values, and `group_by`
+  keys) via per-row temporaries within compatible guard scopes. Expression
+  interiors are treated as opaque (sub-expressions and common lookup prefixes
+  across distinct expressions are not hoisted); to reuse an expensive
+  sub-expression across reducers, pre-project each row first, e.g.
+  `c.iter(...).pipe(c.aggregate(...))`. `where` and value expressions are
+  treated as deterministic and side-effect-free on the row, a value shared
+  between reducers is the same object (so custom reducer callables must not
+  mutate received values), built-in single-use iterator conversions/calls and
+  mutable container literal/comprehension conversions (`c.list`, `c.dict`,
+  `c.set`, comprehensions) are not shared, and `initial=` expressions are never
+  shared.
+  Within a row, unguarded reducers run before `where=`-guarded ones; evaluation
+  order across reducers is otherwise unspecified.
 * **Label scoping inside reducers:** A label written inside a reducer argument
   (`where`, a value expression, `initial`, or `default`; via `add_label`,
   `label_input`, `label_output`, or `c.cumulative` / `c.cumulative_reset`) is

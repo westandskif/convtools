@@ -4,7 +4,7 @@ import ast
 from collections import defaultdict
 from contextlib import contextmanager
 from itertools import chain
-from typing import FrozenSet, Optional, Tuple, Union
+from typing import Any, FrozenSet, Optional, Tuple, Union
 
 from ._base import (
     BaseConversion,
@@ -19,15 +19,15 @@ from ._base import (
     _conversion_uses_input,
     _None,
     _none,
+    is_shareable_conversion,
 )
 from ._heuristics import Weights
 from ._reducer_sharing import (
-    _fmt_expr,
-    _structural_keys,
-    analyze_scope,
+    _TMP_NAME_RE,
     build_guard_tree,
+    collect_tmp_names,
     count_reducer_nodes,
-    init_plan,
+    plan_sharing,
 )
 from ._reducers import (
     BaseReducer,
@@ -38,17 +38,46 @@ from ._reducers import (
 from ._utils import PY_VERSION, Code, ast_unparse
 
 
-def _analyze_or_unshared(
-    root, records, with_init, signature, signature_tree=None
-):
-    """Share eager expressions; fall back to the unshared plan on overflow."""
-    plan = init_plan(records, signature, signature_tree)
-    try:
-        analyze_scope(root, plan, with_init, signature is not None, 0)
-    except RecursionError:
-        # the first attempt may have rewritten signature_tree in place
-        return init_plan(records, signature)
-    return plan
+def _structural_keys(root, intern):
+    """Map id(node) -> key for every node under root.
+
+    ``key`` is a small int interned via ``intern`` so that two subtrees get
+    the same key if their ``ast.dump`` would be equal.
+    """
+    keys = {}
+
+    def visit(node):
+        parts = []
+        for field, value in ast.iter_fields(node):
+            if isinstance(value, ast.AST):
+                parts.append((field, visit(value)))
+            elif isinstance(value, list):
+                sub_keys = []
+                for elem in value:
+                    if isinstance(elem, ast.AST):
+                        sub_keys.append(visit(elem))
+                    else:
+                        sub_keys.append(repr(elem))
+                parts.append((field, tuple(sub_keys)))
+            else:
+                parts.append((field, repr(value)))
+        raw: Any = (type(node), tuple(parts))
+        key = intern.get(raw)
+        if key is None:
+            key = len(intern)
+            intern[raw] = key
+        keys[id(node)] = key
+        return key
+
+    visit(root)
+    return keys
+
+
+def _fmt_expr(node):
+    code = ast_unparse(node).strip()
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)):
+        return code
+    return "({})".format(code)
 
 
 _DISPLAY_ATOMS = (
@@ -98,7 +127,7 @@ class _ReplaceKeys(ast.NodeTransformer):
     def visit(self, node):
         if isinstance(node, ast.expr):
             index = (
-                self.key_to_index.get(self.keys[id(node)][0])
+                self.key_to_index.get(self.keys[id(node)])
                 if self.key_to_index
                 else None
             )
@@ -227,6 +256,7 @@ class ReduceManager:
         "scope_label_reads",
         "accepts_reducers",
         "input_remap_binding",
+        "input_shareable",
     ]
 
     def __init__(self, var_row, var_agg_data, aggregate_mode):
@@ -241,6 +271,7 @@ class ReduceManager:
         self.scope_label_reads = None
         self.accepts_reducers = False
         self.input_remap_binding: Optional[Tuple[str, str]] = None
+        self.input_shareable = True
 
     @contextmanager
     def input_remap(self, var_name: str, outer_code: str):
@@ -250,6 +281,15 @@ class ReduceManager:
             yield
         finally:
             self.input_remap_binding = prev
+
+    @contextmanager
+    def input_shareable_scope(self, shareable: bool):
+        prev = self.input_shareable
+        self.input_shareable = shareable
+        try:
+            yield
+        finally:
+            self.input_shareable = prev
 
     def resolve_loop_input(self, code_input: str) -> str:
         if (
@@ -304,13 +344,13 @@ class ReduceManager:
             return existing.slot
         slot = self.gen_agg_data_value()
         record.slot = slot
-        chain = []
+        guard_chain = []
         if record.where_code is not None:
-            chain.append(record.where_code)
+            guard_chain.append((False, record.where_code))
         for code, flag in zip(record.value_codes, record.not_none_flags):
             if flag:
-                chain.append("({}) is not None".format(code))
-        record.guard_chain = tuple(chain)
+                guard_chain.append((True, code))
+        record.guard_chain = tuple(guard_chain)
         self.records.append(record)
         self.dedup[key] = record
         return slot
@@ -322,59 +362,100 @@ class ReduceManager:
             else "{}.v{}".format(self.var_agg_data, index)
         )
 
-    def _record_kwargs(self, record, plan):
+    def _record_kwargs(self, record, active_bindings):
         kwargs = {
             "result": record.slot,
-            "row": plan.rows[id(record)].code,
+            "row": active_bindings.get(record.row_code, record.row_code),
         }
-        for i, item in enumerate(plan.values[id(record)]):
-            kwargs["value{}".format(i)] = item.code
+        for i, code in enumerate(record.value_codes):
+            kwargs["value{}".format(i)] = active_bindings.get(code, code)
         return kwargs
 
-    def _emit_lines(self, code, lines, record, plan):
+    def _emit_lines(self, code, lines, record, active_bindings):
         if not lines:
             return
-        kwargs = self._record_kwargs(record, plan)
+        kwargs = self._record_kwargs(record, active_bindings)
         for line in lines:
             code.add_line(line % kwargs, 0)
 
-    def _emit_scope(self, code, node, plan, with_init, after_temps=None):
-        for tmp_name, tmp_code in plan.temps.get(id(node), ()):
+    def _emit_scope(
+        self, code, node, plan, with_init, active_bindings, after_temps=None
+    ):
+        local_temps = plan.temps.get(id(node), ())
+        for tmp_name, tmp_code in local_temps:
             code.add_line("{} = {}".format(tmp_name, tmp_code), 0)
-        if after_temps is not None:
-            after_temps()
-        if with_init and node.reducers:
-            first_slot = node.reducers[0].slot
-            code.add_line("if {} is _none:".format(first_slot), 1)
-            for record in node.reducers:
-                self._emit_lines(
-                    code, record.prepare_first_lines, record, plan
-                )
-            if self.aggregate_mode:
-                code.add_line("checksum_ += 1", 0)
-            if any(record.reduce_lines for record in node.reducers):
-                code.incr_indent_level(-1)
-                code.add_line("else:", 1)
+            active_bindings[tmp_code] = tmp_name
+        try:
+            if after_temps is not None:
+                after_temps()
+            if with_init and node.reducers:
+                first_slot = node.reducers[0].slot
+                code.add_line("if {} is _none:".format(first_slot), 1)
                 for record in node.reducers:
-                    self._emit_lines(code, record.reduce_lines, record, plan)
-            code.incr_indent_level(-1)
-        elif not with_init and node.reducers:
-            for record in node.reducers:
-                self._emit_lines(code, record.reduce_lines, record, plan)
-        for guard, child in node.children.items():
-            item = plan.guards.get(id(child))
-            code.add_line(
-                "if {}:".format(guard if item is None else item.code), 1
-            )
-            self._emit_scope(code, child, plan, with_init)
-            code.incr_indent_level(-1)
+                    self._emit_lines(
+                        code,
+                        record.prepare_first_lines,
+                        record,
+                        active_bindings,
+                    )
+                if self.aggregate_mode:
+                    code.add_line("checksum_ += 1", 0)
+                if any(record.reduce_lines for record in node.reducers):
+                    code.incr_indent_level(-1)
+                    code.add_line("else:", 1)
+                    for record in node.reducers:
+                        self._emit_lines(
+                            code,
+                            record.reduce_lines,
+                            record,
+                            active_bindings,
+                        )
+                code.incr_indent_level(-1)
+            elif not with_init and node.reducers:
+                for record in node.reducers:
+                    self._emit_lines(
+                        code, record.reduce_lines, record, active_bindings
+                    )
+            for (is_not_none, guard_expr), child in node.children.items():
+                rendered = active_bindings.get(guard_expr, guard_expr)
+                if is_not_none:
+                    guard_line = (
+                        "if {} is not None:".format(rendered)
+                        if rendered.isidentifier()
+                        else "if ({}) is not None:".format(rendered)
+                    )
+                else:
+                    guard_line = "if {}:".format(rendered)
+                code.add_line(guard_line, 1)
+                self._emit_scope(code, child, plan, with_init, active_bindings)
+                code.incr_indent_level(-1)
+        finally:
+            for _, tmp_code in local_temps:
+                del active_bindings[tmp_code]
 
     def gen_group_by_code(
-        self, var_signature_to_agg_data, code_signature, signature_tree
+        self,
+        var_signature_to_agg_data,
+        code_signatures,
+        signature_shareable,
+        forbidden_names=(),
     ):
         root = build_guard_tree(self.records)
-        plan = _analyze_or_unshared(
-            root, self.records, True, code_signature, signature_tree
+        used_tmp_names = collect_tmp_names(
+            self.records, forbidden_names, code_signatures
+        )
+        plan = plan_sharing(
+            root,
+            True,
+            signature_codes=code_signatures,
+            signature_shareable=signature_shareable,
+            forbidden_names=used_tmp_names,
+        )
+        sig_codes = plan.signature_codes or code_signatures
+        code_signature = (
+            sig_codes[0]
+            if len(sig_codes) == 1
+            else "({})".format(", ".join(sig_codes))
         )
         code = Code()
         code.add_line("for {} in data_:".format(self.var_row), 1)
@@ -384,21 +465,24 @@ class ReduceManager:
                 "{} = {}[{}]".format(
                     self.var_agg_data,
                     var_signature_to_agg_data,
-                    plan.signature.code,
+                    code_signature,
                 ),
                 0,
             )
 
-        self._emit_scope(code, root, plan, True, after_temps=_assign_agg_data)
+        self._emit_scope(
+            code, root, plan, True, {}, after_temps=_assign_agg_data
+        )
         return code
 
-    def gen_aggregate_code(self):
+    def gen_aggregate_code(self, forbidden_names=()):
         code = Code()
         if not self.records:
             return code
+        used_tmp_names = collect_tmp_names(self.records, forbidden_names)
         with_init_root = build_guard_tree(self.records)
-        with_init_plan = _analyze_or_unshared(
-            with_init_root, self.records, True, None
+        with_init_plan = plan_sharing(
+            with_init_root, True, forbidden_names=used_tmp_names
         )
         expected_checksum = count_reducer_nodes(with_init_root)
 
@@ -408,8 +492,8 @@ class ReduceManager:
         )
         reduce_plan = None
         if reduce_root is not None:
-            reduce_plan = _analyze_or_unshared(
-                reduce_root, reduce_records, False, None
+            reduce_plan = plan_sharing(
+                reduce_root, False, forbidden_names=used_tmp_names
             )
 
         code.add_line("checksum_ = 0", 0)
@@ -418,7 +502,7 @@ class ReduceManager:
             code.add_line("for {} in it_:".format(self.var_row), 1)
         else:
             code.add_line("for {} in data_:".format(self.var_row), 1)
-        self._emit_scope(code, with_init_root, with_init_plan, True)
+        self._emit_scope(code, with_init_root, with_init_plan, True, {})
         code.add_line("if checksum_ == {}:".format(expected_checksum), 1)
         if ConverterOptionsCtx.get_option_value("debug"):
             code.add_line(
@@ -429,7 +513,7 @@ class ReduceManager:
 
         if reduce_records:
             code.add_line("for {} in it_:".format(self.var_row), 1)
-            self._emit_scope(code, reduce_root, reduce_plan, False)
+            self._emit_scope(code, reduce_root, reduce_plan, False, {})
         return code
 
     def gen_group_by_data_container(self, grouper, container_name, ctx):
@@ -583,6 +667,9 @@ class Grouper(BaseConversion):
                 if len(self.by)
                 else self.AGG_RESULT_ITEM
             )
+        self.shareable_in_reducer = is_shareable_conversion(
+            self.conversion, "0"
+        )
 
     to_iter = delegate_input_switching_method("to_iter")
     iter = delegate_input_switching_method("iter", True)
@@ -650,16 +737,10 @@ class Grouper(BaseConversion):
                 finally:
                     reduce_manager.accepts_reducers = False
 
-                by_is_single = len(self.by) == 1
                 code_signatures = [
                     by_.gen_code_and_update_ctx(var_row, ctx)
                     for by_ in self.by
                 ]
-                code_signature = (
-                    code_signatures[0]
-                    if by_is_single
-                    else f"({', '.join(code_signatures)})"
-                )
 
                 key_trees = [
                     ast.parse(code_by, mode="eval").body
@@ -670,11 +751,15 @@ class Grouper(BaseConversion):
                 key_to_index: dict = {}
                 for index, key_tree in enumerate(key_trees):
                     key_to_index.setdefault(
-                        _structural_keys(key_tree, intern)[id(key_tree)][0],
+                        _structural_keys(key_tree, intern)[id(key_tree)],
                         index,
                     )
                 replacer = _ReplaceKeys(
-                    _structural_keys(result_tree, intern),
+                    (
+                        _structural_keys(result_tree, intern)
+                        if key_to_index
+                        else None
+                    ),
                     key_to_index,
                     [_free_names(key_tree) for key_tree in key_trees],
                     var_signature,
@@ -723,12 +808,17 @@ class Grouper(BaseConversion):
                     "code_result": f"    return {code_final_result}",
                 }
 
+                forbidden_names = frozenset(
+                    _TMP_NAME_RE.findall(code_final_result)
+                )
                 if self.aggregate_mode:
                     converter_name = f"aggregate{suffix}"
                     grouper_code = AGGREGATE_TEMPLATE.format(
                         converter_name=converter_name,
                         code_init_agg_vars=reduce_manager.gen_init_aggregate_vars(),
-                        code_aggregate=reduce_manager.gen_aggregate_code().to_string(
+                        code_aggregate=reduce_manager.gen_aggregate_code(
+                            forbidden_names=forbidden_names
+                        ).to_string(
                             base_indent_level=1,
                         ),
                         **agg_template_kwargs,
@@ -740,18 +830,19 @@ class Grouper(BaseConversion):
                             self, var_agg_data_cls, ctx
                         )
                     )
+                    signature_shareable = [
+                        is_shareable_conversion(by_, code)
+                        for by_, code in zip(self.by, code_signatures)
+                    ]
                     grouper_code = GROUPER_TEMPLATE.format(
                         converter_name=converter_name,
                         var_signature_to_agg_data=var_signature_to_agg_data,
                         var_agg_data_cls=var_agg_data_cls,
                         code_group_by=reduce_manager.gen_group_by_code(
                             var_signature_to_agg_data=var_signature_to_agg_data,
-                            code_signature=code_signature,
-                            signature_tree=(
-                                key_trees[0]
-                                if by_is_single
-                                else ast.Tuple(elts=key_trees, ctx=ast.Load())
-                            ),
+                            code_signatures=code_signatures,
+                            signature_shareable=signature_shareable,
+                            forbidden_names=forbidden_names,
                         ).to_string(base_indent_level=1),
                         **agg_template_kwargs,
                     )

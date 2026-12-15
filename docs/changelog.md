@@ -1,7 +1,22 @@
 ## Unreleased
 
+**Changed**
+
+- replaced AST subexpression CSE in `c.aggregate` and `c.group_by` with narrow
+  pure-Python whole-expression sharing: identical complete eager `where`,
+  reducer value, and `group_by` key expressions (as well as repeated inputs
+  within a single reducer such as `Max`, `DictSum`, or `Average`) are still
+  bound once per guard scope, while expression interiors are treated as opaque
+  and sub-expression / prefix hoisting across distinct expressions is no longer
+  performed (use explicit `c.iter(...).pipe(c.aggregate(...))` pre-projection
+  to share sub-expressions); aggregation compile times are substantially faster
+
 **Bugfix**
 
+- fixed silent exhaustion of single-use iterators (such as `map(...)` or
+  generators) when repeated across sibling reducers in `c.aggregate` /
+  `c.group_by`, and fixed collisions between optimizer temporary names
+  (`_tmp<N>_`) and user inline expressions
 - generators and lambdas returned by `group_by` now retain their group's
   key and reducer values when evaluated after iteration advances
 - `c.aggregate` with a single `Array` or `DictLast` reducer now raises

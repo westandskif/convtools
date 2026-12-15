@@ -206,6 +206,7 @@ class JoinConversion(BaseConversion):
         ``"full"``
     """
 
+    shareable_in_reducer = False
     self_content_type = (
         BaseConversion.self_content_type
         | BaseConversion.ContentTypes.NONE_USAGE

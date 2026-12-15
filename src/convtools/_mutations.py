@@ -170,6 +170,8 @@ class IterMutConversion(TapConversion):
     Returns: generator of mutated elements.
     """
 
+    shareable_in_reducer = False
+
     def gen_code_and_update_ctx(self, code_input, ctx):
         suffix = self.gen_random_suffix(ctx, "iter_mut_")
         converter_name = f"iter_mut_{suffix}"

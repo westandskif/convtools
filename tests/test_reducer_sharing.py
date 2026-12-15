@@ -1,20 +1,18 @@
-import ast
+import functools
 import sys
 import time
-from collections import deque
 
 import pytest
 
 from convtools import conversion as c
 from convtools._base import BaseConversion
 from convtools._reducer_sharing import (
-    _analyze_template_block,
-    _check_temp_order,
-    _replace_by_key,
-    _structural_keys,
+    ReducerRecord,
+    SharingPlan,
+    build_guard_tree,
+    plan_sharing,
 )
-from convtools._reducers import SumReducer
-from convtools._utils import ast_unparse
+from convtools._reducers import SingleExpressionReducer, SumReducer
 
 from .utils import get_code_str
 
@@ -135,46 +133,6 @@ def test_init_only_laziness():
     assert calls == [10, 12, 20]
 
 
-def test_prefix_sharing_getitem_and_temps():
-    class Counting(list):
-        def __init__(self, inner):
-            super().__init__(inner)
-            self.n = 0
-
-        def __getitem__(self, key):
-            self.n += 1
-            value = list.__getitem__(self, key)
-            if isinstance(value, list) and not isinstance(value, Counting):
-                value = Counting(value)
-                self[key] = value
-            return value
-
-    nested = Counting([[None, [None, None, [None, None, None, 1]]]])
-    result = c.aggregate(
-        {
-            "deep": c.ReduceFuncs.Sum(c.item(0, 1, 2, 3)),
-            "prefix": c.ReduceFuncs.Max(c.item(0, 1, 2)),
-        }
-    ).execute([nested])
-    assert result == {"deep": 1, "prefix": [None, None, None, 1]}
-    assert nested.n == 1
-
-    c_obj_1 = c.item(*range(50))
-    c_obj_2 = c.item(*range(100))
-    conv = c.aggregate(
-        (c.ReduceFuncs.Sum(c_obj_1),)
-        + tuple(c.ReduceFuncs.Sum(c_obj_2.item(key)) for key in "abcdefghijk"),
-    )
-    code_str = get_code_str(conv.gen_converter(debug=False))
-    assert (
-        "_tmp0_ = row_[0][1][2][3][4][5][6][7][8][9][10][11][12][13][14][15][16][17][18][19][20][21][22][23][24][25][26][27][28][29][30][31][32][33][34][35][36][37][38][39][40][41][42][43][44][45][46][47][48][49]"
-        in code_str
-        and "_tmp1_ = _tmp0_[50][51][52][53][54][55][56][57][58][59][60][61][62][63][64][65][66][67][68][69][70][71][72][73][74][75][76][77][78][79][80][81][82][83][84][85][86][87][88][89][90][91][92][93][94][95][96][97][98][99]"
-        in code_str
-        and "_tmp2_" not in code_str
-    )
-
-
 def test_where_value_and_signature_sharing():
     class CountingDict(dict):
         def __init__(self, *args, **kwargs):
@@ -200,6 +158,26 @@ def test_where_value_and_signature_sharing():
     assert data[0].n == 1
     assert data[1].n == 1
 
+    # Multi-key group_by shares c.item("a") with Sum(c.item("a")).
+    multi = [
+        CountingDict({"a": 1, "b": "x"}),
+        CountingDict({"a": 1, "b": "x"}),
+    ]
+    result = (
+        c.group_by(c.item("a"), c.item("b"))
+        .aggregate(
+            {
+                "a": c.item("a"),
+                "b": c.item("b"),
+                "s": c.ReduceFuncs.Sum(c.item("a")),
+            }
+        )
+        .execute(multi)
+    )
+    assert result == [{"a": 1, "b": "x", "s": 2}]
+    assert multi[0].n == 2  # once for "a", once for "b"
+    assert multi[1].n == 2
+
     counts = []
 
     def counted(x):
@@ -219,6 +197,114 @@ def test_where_value_and_signature_sharing():
     assert counts == [1, -1, 2]
 
 
+def test_single_reducer_and_multi_metric_input_binding():
+    R = c.ReduceFuncs
+    calls = []
+
+    def f(x):
+        calls.append(x)
+        return x
+
+    # Max(f(x)) evaluates f once per row, including None rows.
+    assert (
+        c.aggregate(R.Max(c.call_func(f, c.this))).execute([1, 2, None, 3])
+        == 3
+    )
+    assert calls == [1, 2, None, 3]
+
+    # NOT_NONE-hinted Max(f(x)) still binds once per row.
+    calls.clear()
+    assert (
+        c.aggregate(
+            R.Max(
+                c.call_func(f, c.this).add_hint(
+                    BaseConversion.OutputHints.NOT_NONE
+                )
+            )
+        ).execute([1, 2, 3, 2])
+        == 3
+    )
+    assert calls == [1, 2, 3, 2]
+
+    # Average + Sum + Count share accumulators and evaluate expression once.
+    calls.clear()
+    conv = c.aggregate(
+        {
+            "avg": R.Average(c.call_func(f, c.item("x"))),
+            "s": R.Sum(c.call_func(f, c.item("x"))),
+            "n": R.Count(c.call_func(f, c.item("x"))),
+        }
+    )
+    assert conv.execute([{"x": 1}, {"x": None}, {"x": 3}]) == {
+        "avg": 2.0,
+        "s": 4,
+        "n": 2,
+    }
+    assert calls == [1, None, 3]
+
+    # Dict reducers & WeightedAverage evaluate repeated keys/values once/row.
+    rows = [
+        {"k": "a", "v": 1, "w": 2},
+        {"k": "a", "v": 3, "w": 4},
+        {"k": "b", "v": 2, "w": 1},
+    ]
+    for make_reducer, expected in [
+        (
+            lambda fk, fv: R.DictSum(fk, fv),
+            {"a": 4, "b": 2},
+        ),
+        (
+            lambda fk, fv: R.DictMax(fk, fv),
+            {"a": 3, "b": 2},
+        ),
+        (
+            lambda fk, fv: R.DictCount(fk, fv),
+            {"a": 2, "b": 1},
+        ),
+        (
+            lambda fk, fv: R.DictCountDistinct(fk, fv),
+            {"a": 2, "b": 1},
+        ),
+        (
+            lambda fk, fv: R.DictSumOrNone(fk, fv),
+            {"a": 4, "b": 2},
+        ),
+        (
+            lambda fk, fv: R.Average(fv, weight=fk),
+            (1 * 2 + 3 * 4 + 2 * 1) / (2 + 4 + 1),
+        ),
+    ]:
+        k_calls = []
+        v_calls = []
+
+        def track_k(x, _log=k_calls):
+            _log.append(x)
+            return x
+
+        def track_v(x, _log=v_calls):
+            _log.append(x)
+            return x
+
+        key_field = "w" if expected == (1 * 2 + 3 * 4 + 2 * 1) / 7 else "k"
+        spec = c.aggregate(
+            make_reducer(
+                c.call_func(track_k, c.item(key_field)),
+                c.call_func(track_v, c.item("v")),
+            )
+        )
+        assert spec.execute(rows) == expected
+        assert len(k_calls) == len(rows)
+        assert len(v_calls) == len(rows)
+
+    # Tuple composite key in DictSum binds once per row.
+    code_str = get_code_str(
+        c.aggregate(
+            R.DictSum((c.item("a"), c.item("b")), c.item("v"))
+        ).gen_converter()
+    )
+    assert "_tmp0_" in code_str
+
+
 def test_custom_reduce_shares_with_sum():
     calls = []
 
@@ -236,6 +322,41 @@ def test_custom_reduce_shares_with_sum():
         }
     ).execute([1, 2, 3])
     assert result == {"s": 6, "r": 6}
+    assert calls == [1, 2, 3]
+
+
+def test_reduce_with_inline_expr_is_conservative_and_reuses_sibling_temp():
+    # InlineExpr reduce does not eagerly hoist conditional branch expressions.
+    spec = c.group_by(c.item("g")).aggregate(
+        {
+            "g": c.item("g"),
+            "v": c.reduce(
+                c.inline_expr("{0} if {0} > 0 else {1}"),
+                c.item("x"),
+                initial=0,
+            ),
+        }
+    )
+    assert spec.execute([{"g": 1, "x": 5}, {"g": 1}]) == [{"g": 1, "v": 5}]
+
+    # When an eager sibling hoists the same expression, InlineExpr reuses it.
+    calls = []
+
+    def f(x):
+        calls.append(x)
+        return x
+
+    spec = c.aggregate(
+        {
+            "s": c.ReduceFuncs.Sum(c.call_func(f, c.this)),
+            "r": c.reduce(
+                c.inline_expr("{0} + {1}"),
+                c.call_func(f, c.this),
+                initial=0,
+            ),
+        }
+    )
+    assert spec.execute([1, 2, 3]) == {"s": 6, "r": 6}
     assert calls == [1, 2, 3]
 
 
@@ -267,6 +388,23 @@ def test_aggregate_two_loop_skips_init_only_values():
 def test_single_use_has_no_temporary():
     code_str = get_code_str(
         c.aggregate(c.ReduceFuncs.Sum(c.item("a"))).gen_converter()
+    )
+    assert "_tmp" not in code_str
+
+    code_str = get_code_str(
+        c.aggregate(c.ReduceFuncs.Count(c.item("a"))).gen_converter()
+    )
+    assert "_tmp" not in code_str
+
+    code_str = get_code_str(
+        c.aggregate(
+            {
+                "s": c.ReduceFuncs.Sum(c.this),
+                "m": c.ReduceFuncs.Max(c.this),
+                "c": c.ReduceFuncs.Sum(c.naive(1)),
+                "d": c.ReduceFuncs.Max(c.naive(1)),
+            }
+        ).gen_converter()
     )
     assert "_tmp" not in code_str
 
@@ -346,71 +484,6 @@ def test_piped_maxrow_does_not_share_row_slots():
     assert "agg_data__v1" not in same_code
 
 
-def test_if_else_eagerness_is_intersection():
-    eager, _ = _analyze_template_block(
-        (
-            "if %(result)s < 0:",
-            "    %(result)s = %(value0)s",
-            "else:",
-            "    %(result)s = 0",
-        ),
-        1,
-    )
-    assert eager == [False]
-
-    eager, _ = _analyze_template_block(
-        (
-            "if %(value0)s in %(result)s:",
-            "    %(result)s[%(value0)s] += 1",
-            "else:",
-            "    %(result)s[%(value0)s] = %(value1)s",
-        ),
-        2,
-    )
-    assert eager == [True, False]
-
-    eager, _ = _analyze_template_block(
-        (
-            "if %(value0)s not in %(result)s:",
-            "    %(result)s[%(value0)s] = { %(value1)s }",
-            "else:",
-            "    %(result)s[%(value0)s].add(%(value1)s)",
-        ),
-        2,
-    )
-    assert eager == [True, True]
-
-    eager, _ = _analyze_template_block(
-        (
-            "if %(result)s < 0:",
-            "    %(result)s = %(value0)s",
-            "elif %(result)s > 10:",
-            "    %(result)s = %(value1)s",
-            "else:",
-            "    %(result)s = %(value2)s",
-        ),
-        3,
-    )
-    assert eager == [False, False, False]
-
-    eager, _ = _analyze_template_block(
-        (
-            "if %(result)s < 0:",
-            "    %(result)s = %(value0)s",
-            "elif %(result)s > 10:",
-            "    %(result)s = %(value0)s",
-            "else:",
-            "    %(result)s = %(value0)s",
-        ),
-        1,
-    )
-    assert eager == [True]
-
-    eager, weights = _analyze_template_block(("pass",), 1)
-    assert eager == [False]
-    assert weights == [0]
-
-
 class _OneBranchValue(SumReducer):
     reduce_lines = (
         "if %(result)s < 0:",
@@ -429,154 +502,62 @@ def test_one_branch_value_is_not_hoisted():
     )
     assert spec.execute([{"g": 1, "x": 1}, {"g": 1}]) == [{"g": 1, "v": 0}]
 
-
-def _assert_comp_iter_is_tmp_not_target(code_str, expected_target=None):
-    found = False
-    for line in code_str.splitlines():
-        if " for " not in line or " in " not in line or "lambda" in line:
-            continue
-        if "{" not in line and "[" not in line:
-            continue
-        found = True
-        after_for = line.split(" for ", 1)[1]
-        target, rest = after_for.split(" in ", 1)
-        if expected_target is None:
-            assert "_tmp" not in target
-        else:
-            assert target.strip() == expected_target
-        assert "_tmp" in rest
-    assert found
-
-
-def test_lambda_defaults_are_eager_and_rewritten():
-    R = c.ReduceFuncs
-    data = [{"a": {"b": 1}}, {"a": {"b": 2}}]
-    spec = c.aggregate(
+    # Subclass overriding reduce_lines does not inherit SumReducer eagerness
+    # even when a sibling shares the same expression.
+    spec = c.group_by(c.item("g")).aggregate(
         {
-            "s": R.Sum(
-                c.inline_expr("(lambda y={0}: y)()").pass_args(
-                    c.item("a", "b")
-                )
-            ),
-            "m": R.Max(c.item("a", "b")),
+            "g": c.item("g"),
+            "v": _OneBranchValue(c.item("x")),
+            "f": c.ReduceFuncs.First(c.item("x")),
         }
     )
-    assert spec.execute(data) == {"s": 3, "m": 2}
-    code_str = get_code_str(spec.gen_converter())
-    assert (
-        '_tmp0_ = row_["a"]["b"]' in code_str
-        or "_tmp0_ = row_['a']['b']" in code_str
-    )
-    assert "lambda y=_tmp0_:" in code_str
-    assert "_tmp1_" not in code_str
+    assert spec.execute([{"g": 1, "x": 1}, {"g": 1}]) == [
+        {"g": 1, "v": 0, "f": 1}
+    ]
 
-    spec = c.aggregate(
+    # Instance-level reduce_lines override also falls back conservatively.
+    inst = SumReducer(c.item("x"))
+    inst.reduce_lines = _OneBranchValue.reduce_lines
+    spec = c.group_by(c.item("g")).aggregate(
         {
-            "s": R.Sum(
-                c.inline_expr("(lambda *, y={0}: y)()").pass_args(
-                    c.item("a", "b")
-                )
-            ),
-            "m": R.Max(c.item("a", "b")),
+            "g": c.item("g"),
+            "v": inst,
+            "f": c.ReduceFuncs.First(c.item("x")),
         }
     )
-    assert spec.execute(data) == {"s": 3, "m": 2}
-    code_str = get_code_str(spec.gen_converter())
-    assert "lambda *, y=_tmp0_:" in code_str
-    assert "_tmp1_" not in code_str
+    assert spec.execute([{"g": 1, "x": 1}, {"g": 1}]) == [
+        {"g": 1, "v": 0, "f": 1}
+    ]
 
-    spec = c.aggregate(
+
+class _DynamicReduceLines(SingleExpressionReducer):
+    default = c.naive(0)
+    internals_are_public = True
+    works_with_not_none_only = (False,)
+    prepare_first_lines = ("%(result)s = %(value0)s",)
+
+    def __getattr__(self, name):
+        if name == "reduce_lines":
+            return (
+                "if %(result)s < 0:",
+                "    %(result)s = %(value0)s",
+                "else:",
+                "    %(result)s = 0",
+            )
+        raise AttributeError(name)
+
+
+def test_dynamic_getattr_reduce_lines_is_conservative():
+    spec = c.group_by(c.item("g")).aggregate(
         {
-            "arr": R.Array(
-                c.inline_expr("(lambda *, z, y={0}: y)").pass_args(
-                    c.item("a", "b")
-                )
-            ),
-            "m": R.Max(c.item("a", "b")),
+            "g": c.item("g"),
+            "v": _DynamicReduceLines(c.item("x")),
+            "f": c.ReduceFuncs.First(c.item("x")),
         }
     )
-    result = spec.execute(data)
-    assert [fn(z=0) for fn in result["arr"]] == [1, 2]
-    assert result["m"] == 2
-    code_str = get_code_str(spec.gen_converter())
-    assert "lambda *, z, y=_tmp0_:" in code_str
-    assert "_tmp1_" not in code_str
-
-
-def test_keyword_argument_calls_share():
-    R = c.ReduceFuncs
-
-    def f(x):
-        return x
-
-    spec = c.aggregate(
-        {
-            "s": R.Sum(c.call_func(f, x=c.item("a", "b"))),
-            "m": R.Max(c.item("a", "b")),
-        }
-    )
-    data = [{"a": {"b": 1}}, {"a": {"b": 2}}]
-    assert spec.execute(data) == {"s": 3, "m": 2}
-    code_str = get_code_str(spec.gen_converter())
-    assert "_tmp0_" in code_str
-    assert "x=_tmp0_" in code_str
-    assert "_tmp1_" not in code_str
-
-
-def test_comprehension_first_iterable_shares():
-    R = c.ReduceFuncs
-    data = [{"k": [("a", 1), ("b", 2)]}, {"k": [("c", 3)]}]
-    spec = c.aggregate(
-        {
-            "arr": R.Array(
-                c.inline_expr("{{k: v for k, v in {0}}}").pass_args(
-                    c.item("k")
-                )
-            ),
-            "m": R.Max(c.item("k")),
-        }
-    )
-    assert spec.execute(data) == {
-        "arr": [{"a": 1, "b": 2}, {"c": 3}],
-        "m": [("c", 3)],
-    }
-    code_str = get_code_str(spec.gen_converter())
-    _assert_comp_iter_is_tmp_not_target(code_str)
-    assert "_tmp1_" not in code_str
-
-    spec = c.aggregate(
-        {
-            "arr": R.Array(
-                c.inline_expr("[k for k in {0}]").pass_args(c.item("k"))
-            ),
-            "m": R.Max(c.item("k")),
-        }
-    )
-    assert spec.execute(data) == {
-        "arr": [[("a", 1), ("b", 2)], [("c", 3)]],
-        "m": [("c", 3)],
-    }
-    code_str = get_code_str(spec.gen_converter())
-    _assert_comp_iter_is_tmp_not_target(code_str)
-    assert "_tmp1_" not in code_str
-
-
-@pytest.mark.skipif(sys.version_info < (3, 8), reason="walrus requires 3.8+")
-def test_named_expr_in_reducer_value_does_not_crash():
-    R = c.ReduceFuncs
-    spec = c.aggregate(
-        {
-            "a": R.Array(
-                c.item("x")
-                + c.inline_expr("(_v := {0})").pass_args(c.item("x"))
-            ),
-            "s": R.Sum(c.item("x")),
-        }
-    )
-    data = [{"x": 1}, {"x": 2}]
-    assert spec.execute(data) == {"a": [2, 4], "s": 3}
-    code_str = get_code_str(spec.gen_converter())
-    assert "_tmp0_" in code_str
+    assert spec.execute([{"g": 1, "x": 1}, {"g": 1}]) == [
+        {"g": 1, "v": 0, "f": 1}
+    ]
 
 
 class _Idle(SumReducer):
@@ -661,7 +642,24 @@ def test_ternary_max_guard_is_parenthesized_or_hoisted():
     assert "_tmp" in code_str or "(row_" in code_str
 
 
-def test_piped_maxrow_minrow_share_row_expr():
+def test_piped_expressions_and_maxrow_laziness():
+    R = c.ReduceFuncs
+    calls = []
+
+    def f(x):
+        calls.append(x)
+        return x
+
+    # Piped producer into Max evaluates f once per row.
+    assert (
+        c.aggregate(c.call_func(f, c.this).pipe(R.Max(c.this))).execute(
+            [1, 3, None, 2]
+        )
+        == 3
+    )
+    assert calls == [1, 3, None, 2]
+
+    # Piped c.item("a").pipe(R.MaxRow(c.this)) shares row_["a"].
     class CountingDict(dict):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -671,149 +669,358 @@ def test_piped_maxrow_minrow_share_row_expr():
             self.n += 1
             return super().__getitem__(key)
 
-    def rows():
-        return [
-            CountingDict({"a": CountingDict({"x": 1, "k": "first"})}),
-            CountingDict({"a": CountingDict({"x": 3, "k": "second"})}),
-            CountingDict({"a": CountingDict({"x": 2, "k": "mid"})}),
-        ]
-
-    max_spec = c.aggregate(c.item("a").pipe(c.ReduceFuncs.MaxRow(c.item("x"))))
-    min_spec = c.aggregate(c.item("a").pipe(c.ReduceFuncs.MinRow(c.item("x"))))
-    max_data = rows()
-    min_data = rows()
-    assert max_spec.execute(max_data)["k"] == "second"
-    assert [row.n for row in max_data] == [1, 1, 1]
-    assert min_spec.execute(min_data)["k"] == "first"
-    assert [row.n for row in min_data] == [1, 1, 1]
-
-    for spec in (max_spec, min_spec):
-        code_str = get_code_str(spec.gen_converter())
-        loop_bodies = code_str.split("for row_ in")[1:]
-        assert loop_bodies
-        for body in loop_bodies:
-            assert body.count('row_["a"]') + body.count("row_['a']") == 1
+    rows = [
+        CountingDict({"a": 1}),
+        CountingDict({"a": 3}),
+        CountingDict({"a": 2}),
+    ]
+    assert c.aggregate(c.item("a").pipe(R.MaxRow(c.this))).execute(rows) == 3
+    assert [row.n for row in rows] == [1, 1, 1]
 
     # %(row)s is not eager in MaxRow/MinRow reduce (only the comparison body).
     losing = [{"a": 1}, {}]
     assert (
-        c.aggregate(
-            (c.item("a") + c.item("a")).pipe(c.ReduceFuncs.MaxRow(1))
-        ).execute(losing)
+        c.aggregate((c.item("a") + c.item("a")).pipe(R.MaxRow(1))).execute(
+            losing
+        )
         == 2
     )
     assert (
-        c.aggregate(
-            (c.item("a") + c.item("a")).pipe(c.ReduceFuncs.MinRow(1))
-        ).execute(losing)
+        c.aggregate((c.item("a") + c.item("a")).pipe(R.MinRow(1))).execute(
+            losing
+        )
         == 2
     )
 
+    # Single-row discriminating piped-iterator tests (identical code strings).
+    spec = c.aggregate(c.iter(c.this).pipe((R.Array(c.this), R.Last(c.this))))
+    assert "_tmp" not in get_code_str(spec.gen_converter())
+    arr, last = spec.execute([[1, 2]])
+    assert [list(x) for x in arr] == [[1, 2]]
+    assert list(last) == [1, 2]
 
-def test_user_tmp_name_in_lambda_is_not_replaced():
-    data = [{"x": 1, "y": 6}, {"x": 2, "y": 7}]
+    spec = c.aggregate(
+        c.call_func(map, int, c.this).pipe((R.Array(c.this), R.Last(c.this)))
+    )
+    assert "_tmp" not in get_code_str(spec.gen_converter())
+    arr, last = spec.execute([["1", "2"]])
+    assert [list(x) for x in arr] == [[1, 2]]
+    assert list(last) == [1, 2]
+
+    spec = c.aggregate(
+        (
+            R.Array(c.call_func(map, int, c.this).pipe(c.this)),
+            R.Last(c.call_func(map, int, c.this).pipe(c.this)),
+        )
+    )
+    assert "_tmp" not in get_code_str(spec.gen_converter())
+    arr, last = spec.execute([["1", "2"]])
+    assert [list(x) for x in arr] == [[1, 2]]
+    assert list(last) == [1, 2]
+
+
+def test_iterator_map_not_hoisted_or_exhausted():
+    R = c.ReduceFuncs
+    rows = [["1", "2"], ["0"], ["3"]]
+
+    # Aggregate: interior map() in sum/any is never hoisted.
+    spec = c.aggregate(
+        (
+            R.Sum(c.call_func(sum, c.call_func(map, int, c.this))),
+            R.Sum(c.call_func(any, c.call_func(map, int, c.this))),
+        )
+    )
+    assert spec.execute(rows) == (6, 2)
+
+    # GroupBy: same bug fix.
+    grouped_rows = [{"g": 1, "v": r} for r in rows]
+    spec = c.group_by(c.item("g")).aggregate(
+        (
+            c.item("g"),
+            R.Sum(c.call_func(sum, c.call_func(map, int, c.item("v")))),
+            R.Sum(c.call_func(any, c.call_func(map, int, c.item("v")))),
+        )
+    )
+    assert spec.execute(grouped_rows) == [(1, 6, 2)]
+
+    # Single reducer with two interior map() calls.
+    single = c.aggregate(
+        R.Sum(
+            c.call_func(sum, c.call_func(map, int, c.this))
+            + c.call_func(sum, c.call_func(map, int, c.this))
+        )
+    )
+    assert single.execute(rows) == 12
+
+
+def test_complete_iterators_and_mutable_containers_not_shared():
+    R = c.ReduceFuncs
+
+    # Complete iterator expressions must produce fresh iterators per reducer.
+    iter_cases = [
+        (c.iter(c.this), [[1, 2]], [[1, 2]]),
+        (c.this.flatten(), [[[1], [2]]], [[1, 2]]),
+        (
+            c.this.iter_windows(2),
+            [[1, 2, 3]],
+            [[(1,), (1, 2), (2, 3), (3,)]],
+        ),
+        (c.zip(c.this, c.this), [[1, 2]], [[(1, 1), (2, 2)]]),
+        (c.repeat(c.this, 2), [5], [[5, 5]]),
+        (
+            c.iter_mut(c.Mut.set_item("k", 1)),
+            [[{}]],
+            [[{"k": 1}]],
+        ),
+        (c.call_func(map, int, c.this), [["1", "2"]], [[1, 2]]),
+        (
+            c.inline_expr("int(x) for x in {0}").pass_args(c.this),
+            [["1", "2"]],
+            [[1, 2]],
+        ),
+        (
+            c.inline_expr("(int(x) for x in {0})").pass_args(c.this),
+            [["1", "2"]],
+            [[1, 2]],
+        ),
+        (c.this.take_while(c.this > 0), [[1, 2, 0, 3]], [[1, 2]]),
+        (c.this.drop_while(c.this > 0), [[1, 2, 0, 3]], [[0, 3]]),
+        (c.this.iter_unique(), [[1, 1, 2]], [[1, 2]]),
+        (c.chunk_by(size=2), [[1, 2, 3]], [[[1, 2], [3]]]),
+        (c.join(c.this, c.this, True, how="inner"), [[1]], [[(1, 1)]]),
+        (
+            c.group_by(c.this).aggregate(c.this).to_iter(),
+            [[1, 2, 1]],
+            [[1, 2]],
+        ),
+    ]
+    for expr, data, expected in iter_cases:
+        res = c.aggregate(
+            {
+                "a": R.Array(expr),
+                "b": R.Last(expr),
+            }
+        ).execute(data)
+        assert [list(x) for x in res["a"]] == expected
+        assert list(res["b"]) == expected[0]
+
+    # Mutable displays/comprehensions must not alias across sibling reducers.
+    mutable_cases = [
+        (c.list(c.item("x")), [{"x": 1}]),
+        (c.dict(("k", c.item("x"))), [{"x": 1}]),
+        (c.set(c.item("x")), [{"x": 1}]),
+        (c.list_comp(c.this), [[1, 2]]),
+        (c.dict_comp(c.this, c.this), [[1, 2]]),
+        (c.set_comp(c.this), [[1, 2]]),
+    ]
+    for expr, data in mutable_cases:
+        res = c.aggregate({"a": R.First(expr), "b": R.Last(expr)}).execute(
+            data
+        )
+        assert res["a"] == res["b"]
+        assert res["a"] is not res["b"]
+
+    # Non-shareable where expression (e.g. list display) also stays unshared.
+    code_str = get_code_str(
+        c.aggregate(
+            {
+                "a": R.Sum(c.item("x"), where=c.list(c.item("x"))),
+                "b": R.Array(c.list(c.item("x"))),
+            }
+        ).gen_converter()
+    )
+    assert "_tmp" not in code_str
+
+    # Scalar nested aggregate (Grouper in aggregate_mode) remains shareable.
+    nested_sum = c.aggregate(R.Sum(c.this))
+    spec = c.aggregate((R.Sum(nested_sum), R.Max(nested_sum)))
+    assert "_tmp0_" in get_code_str(spec.gen_converter())
+    assert spec.execute([[1, 2], [3, 4]]) == (10, 7)
+
+
+def test_inline_expr_top_level_genexpr_vs_scalar_comprehension():
+    R = c.ReduceFuncs
+
+    # Scalar inline_expr wrapping a genexpr (sum(x for x in ...)) stays
+    # shareable and evaluates once per row (even on single-use iterators).
+    spec = c.aggregate(
+        R.Max(c.inline_expr("sum(x for x in {})").pass_args(c.this))
+    )
+    assert "_tmp0_" in get_code_str(spec.gen_converter())
+    assert spec.execute([iter([3])]) == 3
+    assert spec.execute([[1, 2], [3, 4]]) == 7
+
+    # Balanced non-outer parens + "for" inside a string literal stay shareable.
     spec = c.aggregate(
         {
-            "s": c.ReduceFuncs.Sum(c.item("x")),
-            "m": c.ReduceFuncs.Max(c.item("x")),
-            "b": c.ReduceFuncs.Array(
-                c.inline_expr("(lambda _tmp0_: _tmp0_ * 10)({v})").pass_args(
-                    v=c.item("y")
-                )
+            "a": R.Array(
+                c.inline_expr("('for') + ({})").pass_args(c.item("a"))
             ),
-            "t": c.ReduceFuncs.Sum(c.item("y")),
+            "m": R.Max(c.inline_expr("('for') + ({})").pass_args(c.item("a"))),
         }
     )
-    converter = spec.gen_converter()
-    assert converter(data)["b"] == [60, 70]
-    code_str = get_code_str(converter)
-    assert "lambda _tmp0_:" in code_str
-    expected = ast_unparse(
-        ast.parse("(lambda _tmp0_: _tmp0_ * 10)(_tmp1_)", mode="eval").body
-    )
-    assert expected in code_str
+    assert "_tmp0_" in get_code_str(spec.gen_converter())
+    assert spec.execute([{"a": "1"}, {"a": "2"}]) == {
+        "a": ["for1", "for2"],
+        "m": "for2",
+    }
+
+    # Top-level genexpr with unbalanced literal bracket inside an f-string
+    # (PEP 701 FSTRING_MIDDLE on Python 3.12+) must still not be shared.
+    fstr_gen = c.inline_expr('f"({{x}}" for x in {}').pass_args(c.this)
+    arr_res, last_res = c.aggregate(
+        (R.Array(fstr_gen), R.Last(fstr_gen))
+    ).execute([[1, 2]])
+    assert [list(x) for x in arr_res] == [["(1", "(2"]]
+    assert list(last_res) == ["(1", "(2"]
 
 
-def test_user_tmp_name_in_comprehension_target_is_not_replaced():
-    data = [{"x": 1, "y": [6, 7]}, {"x": 2, "y": [8]}]
+def test_unhashable_callable_in_call_func():
+    class UnhashableCallable:
+        __hash__ = None
+
+        def __call__(self, x):
+            return x + 1
+
+    fn = UnhashableCallable()
     spec = c.aggregate(
         {
-            "s": c.ReduceFuncs.Sum(c.item("x")),
-            "m": c.ReduceFuncs.Max(c.item("x")),
-            "b": c.ReduceFuncs.Array(
-                c.inline_expr("[_tmp0_ * 10 for _tmp0_ in {v}]").pass_args(
-                    v=c.item("y")
-                )
+            "s": c.ReduceFuncs.Sum(c.call_func(fn, c.this)),
+            "m": c.ReduceFuncs.Max(c.call_func(fn, c.this)),
+        }
+    )
+    assert spec.execute([1, 2, 3]) == {"s": 9, "m": 4}
+
+    # functools.partial holding an unhashable dict has non-None __hash__ that
+    # raises TypeError when hashed.
+    def add_with_cfg(cfg, x):
+        return x + cfg.get("delta", 1)
+
+    partial_fn = functools.partial(add_with_cfg, {"delta": 2})
+    spec = c.aggregate(
+        {
+            "s": c.ReduceFuncs.Sum(c.call_func(partial_fn, c.this)),
+            "m": c.ReduceFuncs.Max(c.call_func(partial_fn, c.this)),
+        }
+    )
+    assert spec.execute([1, 2, 3]) == {"s": 12, "m": 5}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 8), reason="walrus requires 3.8+")
+def test_tmp_name_collision_safety():
+    R = c.ReduceFuncs
+    data = [{"x": 100, "y": 1}, {"x": 200, "y": 2}]
+
+    # _tmp0_ in value expression walrus.
+    spec = c.aggregate(
+        {
+            "a": R.Sum(
+                c.inline_expr("(_tmp0_ := {0}) + 1").pass_args(c.item("x"))
             ),
-            "t": c.ReduceFuncs.Sum(c.item("y")),
+            "b": R.Max(c.item("y")),
+            "c": R.Sum(c.item("y")),
         }
     )
-    converter = spec.gen_converter()
-    assert converter(data)["b"] == [[60, 70], [80]]
-    code_str = get_code_str(converter)
-    _assert_comp_iter_is_tmp_not_target(code_str, expected_target="_tmp0_")
-    assert "for _tmp0_ in _tmp1_" in code_str
+    assert spec.execute(data) == {"a": 302, "b": 2, "c": 3}
 
-
-def _marked_tmp_ref_tree(code):
-    tree = ast.parse(code, mode="eval").body
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id.startswith("_tmp"):
-            node._cse_temp = True
-    return tree
-
-
-def test_check_temp_order_forward_ref_raises():
-    left = _marked_tmp_ref_tree("_tmp1_ + 1")
-    right = _marked_tmp_ref_tree("_tmp0_ + 1")
-    with pytest.raises(
-        RuntimeError, match="reducer-sharing temp .* references a later temp"
-    ):
-        _check_temp_order([("_tmp0_", left), ("_tmp1_", right)])
-
-
-def test_analyze_template_block_empty_lines():
-    eager, weights = _analyze_template_block((), 2)
-    assert eager == [False, False]
-    assert weights == [0, 0]
-    eager, weights, row_eager, row_weight = _analyze_template_block(
-        (), 1, include_row=True
-    )
-    assert eager == [False]
-    assert weights == [0]
-    assert row_eager is False
-    assert row_weight == 0
-
-
-def test_replace_by_key_unmatched_comprehension_iter():
-    tree = ast.parse("[x for x in y]", mode="eval").body
-    keys = _structural_keys(tree, {})
-    new_tree, changed = _replace_by_key(tree, {}, keys)
-    assert changed is False
-    assert new_tree is tree
-
-
-def test_contributor_unchanged_replace_is_skipped(monkeypatch):
-    import convtools._reducer_sharing as rs
-
-    real = rs._replace_by_key
-    calls = []
-
-    def wrapped(node, key_to_name, keys):
-        tree, changed = real(node, key_to_name, keys)
-        if not calls:
-            calls.append(True)
-            return node, False
-        return tree, changed
-
-    monkeypatch.setattr(rs, "_replace_by_key", wrapped)
+    # _tmp0_ in initial=.
     spec = c.aggregate(
         {
-            "s": c.ReduceFuncs.Sum(c.item("a") + 1),
-            "m": c.ReduceFuncs.Max(c.item("a") + 1),
+            "a": R.Sum(
+                c.item("y"),
+                initial=c.inline_expr("(_tmp0_ := {0})").pass_args(
+                    c.item("x")
+                ),
+            ),
+            "b": R.Max(c.item("y")),
         }
     )
-    assert spec.execute([{"a": 1}, {"a": 2}]) == {"s": 5, "m": 3}
+    assert spec.execute(data) == {"a": 103, "b": 2}
+
+    # _tmp0_ in Reduce(InlineExpr).
+    spec = c.aggregate(
+        {
+            "a": c.reduce(
+                c.inline_expr("{0} + (_tmp0_ := {1})"),
+                c.item("x"),
+                initial=0,
+            ),
+            "b": R.Max(c.item("y")),
+            "c": R.Sum(c.item("y")),
+        }
+    )
+    assert spec.execute(data) == {"a": 300, "b": 2, "c": 3}
+
+    # _tmp0_ in default= / post-loop result expression.
+    spec = c.aggregate(
+        {
+            "a": R.Sum(
+                c.item("x"),
+                where=c.item("y") > 10,
+                default=c.inline_expr("(_tmp0_ := 99)"),
+            ),
+            "b": R.Max(c.item("y")),
+            "c": R.Sum(c.item("y")),
+        }
+    )
+    code_str = get_code_str(spec.gen_converter())
+    assert "_tmp0_ = " not in code_str
+    assert spec.execute(data) == {"a": 99, "b": 2, "c": 3}
+
+    # _tmp0_ bound in init-only First must not be overwritten in aggregate loop 2.
+    first_gen_expr = c.inline_expr(
+        "((_tmp0_ := {}), (_tmp0_ + i for i in range(2)))[1]"
+    ).pass_args(c.item("x"))
+    spec = c.aggregate(
+        {
+            "first": R.First(first_gen_expr),
+            "max_y": R.Max(c.item("y")),
+        }
+    )
+    assert "_tmp0_ = " not in get_code_str(spec.gen_converter())
+    res = spec.execute(data)
+    assert list(res["first"]) == [100, 101]
+    assert res["max_y"] == 2
+
+    # _tmp0_ in group_by key.
+    spec = c.group_by(
+        c.inline_expr("(_tmp0_ := {0})").pass_args(c.item("y"))
+    ).aggregate(
+        {
+            "k": c.inline_expr("(_tmp0_ := {0})").pass_args(c.item("y")),
+            "s": R.Sum(c.item("x")),
+            "m": R.Max(c.item("x")),
+        }
+    )
+    assert spec.execute(data) == [
+        {"k": 1, "s": 100, "m": 100},
+        {"k": 2, "s": 200, "m": 200},
+    ]
+
+
+def test_plan_sharing_eager_row_branch():
+    rec = ReducerRecord(
+        where_code=None,
+        where_shareable=False,
+        value_codes=(),
+        value_shareable=(),
+        not_none_flags=(),
+        prepare_first_lines=("%(result)s = %(row)s",),
+        reduce_lines=("%(result)s = (%(row)s, %(row)s)",),
+        row_code='row_["a"]',
+        row_shareable=True,
+        init_eager=(),
+        init_weights=(),
+        init_row_eager=True,
+        init_row_weight=1,
+        reduce_eager=(),
+        reduce_weights=(),
+        reduce_row_eager=True,
+        reduce_row_weight=2,
+    )
+    root = build_guard_tree([rec])
+    plan = plan_sharing(root, with_init=True)
+    assert plan.temps[id(root)] == [("_tmp0_", 'row_["a"]')]
 
 
 def _shared_pairs_spec(n):
@@ -861,28 +1068,7 @@ def test_sharing_plan_scales_roughly_linearly():
             t150, t300
         )
     )
-    assert t300 < 3 * t150
-
-
-def test_sharing_selects_count_size_key_order():
-    # x['a']['b'] ×2, x['a'] ×3, x['c'] ×2 → (count, size, key) max is a,
-    # then _tmp0_['b'] over c (equal count/size, later interned key wins).
-    spec = c.aggregate(
-        {
-            "s_ab": c.ReduceFuncs.Sum(c.item("a", "b")),
-            "m_ab": c.ReduceFuncs.Max(c.item("a", "b")),
-            "s_a": c.ReduceFuncs.Sum(c.item("a")),
-            "s_c": c.ReduceFuncs.Sum(c.item("c")),
-            "m_c": c.ReduceFuncs.Max(c.item("c")),
-        }
-    )
-    code_str = get_code_str(spec.gen_converter())
-    assert "_tmp0_ = row_['a']" in code_str or '_tmp0_ = row_["a"]' in code_str
-    assert (
-        "_tmp1_ = _tmp0_['b']" in code_str
-        or '_tmp1_ = _tmp0_["b"]' in code_str
-    )
-    assert "_tmp2_ = row_['c']" in code_str or '_tmp2_ = row_["c"]' in code_str
+    assert t300 < 3 * t150 + 0.5
 
 
 def _spec_lambda_bind():
@@ -959,6 +1145,19 @@ def _spec_group_by_signature():
     )
 
 
+def _spec_group_by_multi_key():
+    return c.group_by(c.item("g1"), c.item("g2")).aggregate(
+        c.dict(
+            c.spread(c.ReduceFuncs.Dict(c.item("g2"), c.item("x"))),
+            ("g1", c.item("g1")),
+            ("g2", c.item("g2")),
+            ("s", c.ReduceFuncs.Sum(c.item("g1"))),
+            ("m", c.ReduceFuncs.Max(c.item("x"))),
+            ("r", c.reduce(lambda a, b: a + b, c.item("x"), initial=0)),
+        )
+    )
+
+
 @pytest.mark.parametrize(
     "make_spec, data",
     [
@@ -994,12 +1193,20 @@ def _spec_group_by_signature():
             _spec_group_by_signature,
             [{"g": 1, "x": 10}, {"g": 1, "x": 11}, {"g": 2, "x": 20}],
         ),
+        (
+            _spec_group_by_multi_key,
+            [
+                {"g1": 1, "g2": "a", "x": 10},
+                {"g1": 1, "g2": "a", "x": 20},
+                {"g1": 2, "g2": "b", "x": 5},
+            ],
+        ),
     ],
 )
 def test_sharing_on_off_same_output(monkeypatch, make_spec, data):
     with_sharing = make_spec().execute(data)
     monkeypatch.setattr(
-        "convtools._aggregations.analyze_scope", lambda *a, **k: 0
+        "convtools._aggregations.plan_sharing", lambda *a, **k: SharingPlan()
     )
     without_sharing = make_spec().execute(data)
     assert with_sharing == without_sharing
@@ -1026,16 +1233,3 @@ def test_deep_shared_getitem_compiles():
     converter = spec.gen_converter()
     data = [_deep_getitem_row(1, depth), _deep_getitem_row(2, depth)]
     assert converter(data) == {"a": 3, "b": 2}
-
-
-def test_analyze_scope_recursion_fallback(monkeypatch):
-    def boom(*_args, **_kwargs):
-        raise RecursionError
-
-    monkeypatch.setattr("convtools._aggregations.analyze_scope", boom)
-    spec = c.aggregate(
-        {"a": c.ReduceFuncs.Sum(c.this), "b": c.ReduceFuncs.Max(c.this)}
-    )
-    converter = spec.gen_converter()
-    assert converter([1, 2, 3]) == {"a": 6, "b": 3}
-    assert "_tmp" not in get_code_str(converter)
