@@ -1,11 +1,10 @@
 """Define aggregations with various reduce functions."""
 
 import ast
-import re
 from collections import defaultdict
 from contextlib import contextmanager
 from itertools import chain
-from typing import Any, Dict, FrozenSet, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple, Union
 
 from ._base import (
     BaseConversion,
@@ -25,15 +24,7 @@ from ._base import (
     _none,
 )
 from ._heuristics import Weights
-from ._reducer_sharing import (
-    _TMP_NAME_RE,
-    build_guard_tree,
-    collect_tmp_names,
-    count_reducer_nodes,
-    is_pure_projection,
-    is_trivial_sharing_expr,
-    plan_sharing,
-)
+from ._reducer_sharing import PipeScope, is_trivial_sharing_expr
 from ._reducers import (
     BaseReducer,
     ListSortedOnceWrapper,
@@ -246,14 +237,24 @@ def _free_names(tree):
     return frozenset(collector.free_names)
 
 
-_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+_is_ascii: Any
+if hasattr(str, "isascii"):
+    _is_ascii = str.isascii
+else:  # pragma: no cover
+
+    def _is_ascii(s: str) -> bool:
+        try:
+            s.encode("ascii")
+            return True
+        except UnicodeEncodeError:
+            return False
 
 
-def _collect_inline_identifiers(root) -> FrozenSet[str]:
-    """Collect identifiers from InlineExpr/EscapedString nodes under root."""
-    names = set()
+def _collect_inline_strings(roots) -> Tuple[str, ...]:
+    """Collect raw code strings from InlineExpr/EscapedString nodes."""
+    strings: List[str] = []
     seen = set()
-    stack = [root]
+    stack = list(roots)
     while stack:
         node = stack.pop()
         obj_id = id(node)
@@ -261,9 +262,9 @@ def _collect_inline_identifiers(root) -> FrozenSet[str]:
             continue
         seen.add(obj_id)
         if isinstance(node, InlineExpr):
-            names.update(_IDENT_RE.findall(node.code_str))
+            strings.append(node.code_str)
         elif isinstance(node, EscapedString):
-            names.update(_IDENT_RE.findall(node.s))
+            strings.append(node.s)
         if isinstance(node, BaseConversion):
             if isinstance(node, (NaiveConversion, Grouper)):
                 continue
@@ -276,7 +277,7 @@ def _collect_inline_identifiers(root) -> FrozenSet[str]:
         elif isinstance(node, dict):
             stack.extend(node.keys())
             stack.extend(node.values())
-    return frozenset(names)
+    return tuple(strings)
 
 
 class ReduceManager:
@@ -286,36 +287,44 @@ class ReduceManager:
         "var_row",
         "var_agg_data",
         "aggregate_mode",
-        "reducer_root",
+        "inline_roots",
         "records",
         "dedup",
+        "reducer_slot_memo",
         "label_writes",
         "label_external_reads",
         "scope_label_writes",
         "scope_label_reads",
         "accepts_reducers",
         "input_remap_binding",
-        "pipe_vars",
-        "forbidden_pipe_names",
+        "pipe_scope_by_var",
+        "pipe_scope_memo",
+        "pipe_var_counter",
+        "pipe_prefix",
+        "inline_strings",
     ]
 
-    def __init__(
-        self, var_row, var_agg_data, aggregate_mode, reducer_root=None
-    ):
+    is_trivial_expr = staticmethod(is_trivial_sharing_expr)
+
+    def __init__(self, var_row, var_agg_data, aggregate_mode, inline_roots=()):
         self.var_row = var_row
         self.var_agg_data = var_agg_data
         self.aggregate_mode = aggregate_mode
-        self.reducer_root = reducer_root
-        self.records = []
-        self.dedup = {}
+        self.inline_roots = inline_roots
+        self.records: List[Any] = []
+        self.dedup: Dict[Any, Any] = {}
+        self.reducer_slot_memo: Dict[Tuple[Any, ...], Any] = {}
         self.label_writes = set()
         self.label_external_reads = set()
         self.scope_label_writes = None
         self.scope_label_reads = None
         self.accepts_reducers = False
         self.input_remap_binding: Optional[Tuple[str, str]] = None
-        self.pipe_vars: Dict[Tuple[Any, str], str] = {}
-        self.forbidden_pipe_names: Optional[FrozenSet[str]] = None
+        self.pipe_scope_by_var: Dict[str, PipeScope] = {}
+        self.pipe_scope_memo: Dict[Tuple[Any, ...], PipeScope] = {}
+        self.pipe_var_counter = 0
+        self.pipe_prefix: Optional[str] = None
+        self.inline_strings: Optional[Tuple[str, ...]] = None
 
     @contextmanager
     def input_remap(self, var_name: str, outer_code: str):
@@ -326,27 +335,90 @@ class ReduceManager:
         finally:
             self.input_remap_binding = prev
 
-    def get_pipe_var(
-        self, owner_key, loop_code_input: str, conv: BaseConversion, ctx
-    ) -> str:
-        key = (owner_key, loop_code_input)
-        pipe_var = self.pipe_vars.get(key)
-        if pipe_var is None:
-            if self.forbidden_pipe_names is None:
-                self.forbidden_pipe_names = (
-                    _collect_inline_identifiers(self.reducer_root)
-                    if self.reducer_root is not None
-                    else frozenset()
+    @contextmanager
+    def clear_input_remap(self):
+        prev = self.input_remap_binding
+        self.input_remap_binding = None
+        try:
+            yield
+        finally:
+            self.input_remap_binding = prev
+
+    def get_pipe_chain(self, var_name: str) -> Tuple[PipeScope, ...]:
+        scope = self.pipe_scope_by_var.get(var_name)
+        return scope.chain if scope is not None else ()
+
+    @staticmethod
+    def _pipe_scope_ctx_key(ctx):
+        col_scopes = tuple(
+            (id(mapping), row_name)
+            for mapping, row_name in ctx.get("__column_ref_scopes", ())
+        )
+        namespaces = ctx.get(BaseConversion.NAMESPACES)
+        ns_items = (
+            tuple(sorted(namespaces[-1].items()))
+            if namespaces and namespaces[-1]
+            else ()
+        )
+        return (col_scopes, ns_items)
+
+    def lookup_pipe_scope(
+        self,
+        owner_key,
+        loop_input: str,
+        ctx,
+    ) -> Optional[PipeScope]:
+        key = (owner_key, loop_input, self._pipe_scope_ctx_key(ctx))
+        return self.pipe_scope_memo.get(key)
+
+    def register_pipe_scope(
+        self,
+        owner_key,
+        loop_input: str,
+        expr_code: str,
+        parent_chain: Tuple[PipeScope, ...],
+        ctx,
+    ) -> PipeScope:
+        key = (owner_key, loop_input, self._pipe_scope_ctx_key(ctx))
+        scope = self.pipe_scope_memo.get(key)
+        if scope is not None:
+            return scope
+        generated_names = ctx[BaseConversion.GENERATED_NAMES]
+        reserved = ctx[BaseConversion.INPUT_ARG_RENAME_MAP]
+        signature_names = ctx[BaseConversion.SIGNATURE_PARAM_NAMES]
+        fixed_names = BaseConversion.FIXED_CTX_NAMES
+        if self.pipe_prefix is None:
+            if self.inline_strings is None:
+                self.inline_strings = _collect_inline_strings(
+                    self.inline_roots
                 )
-            forbidden = self.forbidden_pipe_names.union(
-                _IDENT_RE.findall(loop_code_input)
-            )
-            while True:
-                pipe_var = conv.gen_random_name("_pipe_row", ctx)
-                if pipe_var not in forbidden:
-                    break
-            self.pipe_vars[key] = pipe_var
-        return pipe_var
+            all_strings = list(self.inline_strings)
+            all_strings.extend(generated_names)
+            all_strings.extend(reserved)
+            all_strings.extend(signature_names)
+            all_strings.extend(fixed_names)
+            prefix = "_pipe"
+            suffix_num = 0
+            while any(prefix in s for s in all_strings):
+                prefix = "_pipe{}_".format(suffix_num)
+                suffix_num += 1
+            self.pipe_prefix = prefix
+        while True:
+            pipe_var = "{}{}_".format(self.pipe_prefix, self.pipe_var_counter)
+            self.pipe_var_counter += 1
+            if (
+                pipe_var not in expr_code
+                and pipe_var not in generated_names
+                and pipe_var not in reserved
+                and pipe_var not in signature_names
+                and pipe_var not in fixed_names
+            ):
+                break
+        generated_names.add(pipe_var)
+        scope = PipeScope(pipe_var, expr_code, parent_chain)
+        self.pipe_scope_by_var[pipe_var] = scope
+        self.pipe_scope_memo[key] = scope
+        return scope
 
     def resolve_loop_input(self, code_input: str) -> str:
         if (
@@ -398,75 +470,19 @@ class ReduceManager:
         return self.fmt_agg_data_value(len(self.records))
 
     def add_reducer_code(self, record):
-        recipe_key = record.dedup_key()
         dedup_key = (
             (
                 None
                 if record.structural_dedup_eligible
                 else record.dedup_identity
             ),
-            recipe_key,
+            record.dedup_key(),
         )
         existing = self.dedup.get(dedup_key)
         if existing is not None:
             return existing.slot
         slot = self.gen_agg_data_value()
         record.slot = slot
-
-        is_root_row = record.row_code == self.var_row
-        paired_keys = record.paired_value_keys
-        active_weights = [
-            max(iw, rw)
-            for iw, rw in zip(record.init_sharing[1], record.reduce_sharing[1])
-        ]
-        value_keys: list = [None] * len(record.value_codes)
-        active_non_proj_by_code = {}
-        for i, (code, is_proj) in enumerate(
-            zip(record.value_codes, record.value_is_projection)
-        ):
-            if is_root_row and is_proj:
-                value_keys[i] = code
-            elif paired_keys is not None:
-                value_keys[i] = paired_keys[i]
-            elif active_weights[i] > 0:
-                val_key = (slot, i)
-                value_keys[i] = val_key
-                active_non_proj_by_code.setdefault(code, val_key)
-        for i, code in enumerate(record.value_codes):
-            if value_keys[i] is None:
-                value_keys[i] = active_non_proj_by_code.get(code, (slot, i))
-        record.value_keys = tuple(value_keys)
-
-        if record.where_code is None:
-            record.where_key = None
-        elif is_root_row and record.where_is_projection:
-            record.where_key = record.where_code
-        else:
-            matched_key = None
-            for i, (code, is_proj) in enumerate(
-                zip(record.value_codes, record.value_is_projection)
-            ):
-                if code == record.where_code and not (is_root_row and is_proj):
-                    matched_key = record.value_keys[i]
-                    break
-            if matched_key is not None:
-                record.where_key = matched_key
-            else:
-                record.where_key = ("where", record.paired_where_token or slot)
-                record.where_bindable = False
-
-        guard_chain = []
-        if record.pipe_binding is not None:
-            guard_chain.append(("bind", *record.pipe_binding))
-        if record.where_code is not None:
-            guard_chain.append(("if", record.where_key, record.where_code))
-        for val_key, code, flag in zip(
-            record.value_keys, record.value_codes, record.not_none_flags
-        ):
-            if flag:
-                guard_chain.append(("not_none", val_key, code))
-
-        record.guard_chain = tuple(guard_chain)
         self.records.append(record)
         self.dedup[dedup_key] = record
         return slot
@@ -478,169 +494,556 @@ class ReduceManager:
             else "{}.v{}".format(self.var_agg_data, index)
         )
 
-    def _record_kwargs(self, record, active_bindings):
+    def _choose_tmp_prefix(self, extra_code_strings=()) -> str:
+        code_strings = list(extra_code_strings)
+        seen_scopes = set()
+        for record in self.records:
+            if record.where_code is not None:
+                code_strings.append(record.where_code)
+            code_strings.extend(record.value_codes)
+            code_strings.append(record.row_code)
+            if record.initial_line is not None:
+                code_strings.append(record.initial_line)
+            code_strings.extend(record.prepare_first_lines)
+            code_strings.extend(record.reduce_lines)
+            for scope in record.pipe_scopes:
+                if scope not in seen_scopes:
+                    seen_scopes.add(scope)
+                    code_strings.append(scope.var)
+                    code_strings.append(scope.expr_code)
+        prefix = "_tv"
+        suffix_num = 0
+        while any(prefix in s for s in code_strings):
+            prefix = "_tv{}_".format(suffix_num)
+            suffix_num += 1
+        return prefix
+
+    @staticmethod
+    def _record_kwargs(record, bound):
         kwargs = {
             "result": record.slot,
             "row": record.row_code,
         }
-        for i, (key, code) in enumerate(
-            zip(record.value_keys, record.value_codes)
-        ):
-            kwargs["value{}".format(i)] = active_bindings.get(key, code)
+        for i, alias in enumerate(record.value_aliases):
+            kwargs["value{}".format(i)] = bound.get(
+                alias, record.value_codes[alias]
+            )
         return kwargs
 
-    def _emit_lines(self, code, lines, record, active_bindings):
+    @staticmethod
+    def _is_canonical_used(record, c_idx: int, with_init: bool) -> bool:
+        placeholders = [
+            "%(value{})s".format(k)
+            for k, alias in enumerate(record.value_aliases)
+            if alias == c_idx
+        ]
+        active_lines = (
+            chain(record.prepare_first_lines, record.reduce_lines)
+            if with_init
+            else record.reduce_lines
+        )
+        return any(ph in line for line in active_lines for ph in placeholders)
+
+    def _emit_branch(
+        self,
+        code,
+        record,
+        lines,
+        bound,
+        next_tmp,
+        initial_line=None,
+        eager_operands=(),
+    ):
+        if initial_line is not None:
+            code.add_line(
+                initial_line % {"result": record.slot, "row": record.row_code},
+                0,
+            )
         if not lines:
             return
-        kwargs = self._record_kwargs(record, active_bindings)
+        branch_bound = dict(bound)
+        if record.auto_bind_values:
+            n_values = len(record.value_codes)
+            top_level_canonical = set()
+            to_bind = set()
+            for c_idx in range(n_values):
+                if (
+                    record.value_aliases[c_idx] != c_idx
+                    or c_idx in branch_bound
+                    or not record.value_bindable[c_idx]
+                ):
+                    continue
+                placeholders = [
+                    "%(value{})s".format(k)
+                    for k in range(n_values)
+                    if record.value_aliases[k] == c_idx
+                ]
+                total_count = 0
+                has_top_level_use = False
+                for line in lines:
+                    line_count = sum(line.count(ph) for ph in placeholders)
+                    if line_count:
+                        total_count += line_count
+                        if not line.startswith((" ", "\t", "elif ")):
+                            has_top_level_use = True
+                if has_top_level_use:
+                    top_level_canonical.add(c_idx)
+                if total_count >= 2 and (
+                    has_top_level_use or c_idx in eager_operands
+                ):
+                    to_bind.add(c_idx)
+            if to_bind:
+                max_bind = max(to_bind)
+                for c_idx in range(max_bind + 1):
+                    if c_idx in to_bind or c_idx in top_level_canonical:
+                        tmp = next_tmp()
+                        code.add_line(
+                            "{} = {}".format(tmp, record.value_codes[c_idx]),
+                            0,
+                        )
+                        branch_bound[c_idx] = tmp
+        kwargs = self._record_kwargs(record, branch_bound)
         for line in lines:
             code.add_line(line % kwargs, 0)
 
-    def _emit_scope(
+    def _emit_where_guard(self, code, record, bound, with_init, next_tmp):
+        where_code = record.where_code
+        if record.where_shared_value_index is not None:
+            c_idx = record.value_aliases[record.where_shared_value_index]
+            if self._is_canonical_used(record, c_idx, with_init):
+                if where_code.isidentifier():
+                    bound[c_idx] = where_code
+                    code.add_line("if {}:".format(where_code), 1)
+                else:
+                    tmp = next_tmp()
+                    code.add_line("{} = {}".format(tmp, where_code), 0)
+                    bound[c_idx] = tmp
+                    code.add_line("if {}:".format(tmp), 1)
+                return
+        code.add_line("if {}:".format(where_code), 1)
+
+    def _emit_single_record(
         self,
         code,
-        node,
-        plan,
-        with_init,
-        active_bindings,
-        after_temps=None,
-    ):
-        local_temps = plan.temps.get(id(node), ())
-        for tmp_name, key, tmp_code in local_temps:
-            code.add_line("{} = {}".format(tmp_name, tmp_code), 0)
-            active_bindings[key] = tmp_name
-        if after_temps is not None:
-            after_temps()
-        if with_init and node.reducers:
-            first_slot = node.reducers[0].slot
-            code.add_line("if {} is _none:".format(first_slot), 1)
-            for record in node.reducers:
-                self._emit_lines(
+        record,
+        with_init: bool,
+        pipe_counts,
+        next_tmp,
+        already_in_where: bool,
+        shared_where_var: Optional[str],
+    ) -> int:
+        indents = 0
+        bound: Dict[int, str] = {}
+        in_init_guard = False
+        where_done = already_in_where
+        init_blocks = 0
+
+        if (
+            already_in_where
+            and record.where_shared_value_index is not None
+            and shared_where_var is not None
+        ):
+            bound[record.value_aliases[record.where_shared_value_index]] = (
+                shared_where_var
+            )
+
+        # Step 0: init-only outer guard (always outermost for First)
+        if with_init and not record.reduce_lines:
+            code.add_line("if {} is _none:".format(record.slot), 1)
+            indents += 1
+            in_init_guard = True
+
+        # Step 1: input-independent where
+        if (
+            record.where_code is not None
+            and not where_done
+            and not record.where_uses_input
+        ):
+            self._emit_where_guard(code, record, bound, with_init, next_tmp)
+            indents += 1
+            where_done = True
+
+        # Step 2: lazy pipe bindings
+        for scope in record.pipe_scopes:
+            if pipe_counts[scope] > 1:
+                code.add_line("if {} is _none:".format(scope.var), 1)
+                code.add_line("{} = {}".format(scope.var, scope.expr_code), -1)
+            else:
+                code.add_line("{} = {}".format(scope.var, scope.expr_code), 0)
+
+        # Step 3: input-dependent where
+        if record.where_code is not None and not where_done:
+            self._emit_where_guard(code, record, bound, with_init, next_tmp)
+            indents += 1
+
+        # Step 4: not_none guards (binds for all reducers including custom)
+        checked_not_none = set()
+        shared_where_canonical = (
+            record.value_aliases[record.where_shared_value_index]
+            if record.where_shared_value_index is not None
+            else None
+        )
+        for i, flag in enumerate(record.not_none_flags):
+            if not flag:
+                continue
+            c_idx = record.value_aliases[i]
+            if c_idx in checked_not_none or c_idx == shared_where_canonical:
+                continue
+            checked_not_none.add(c_idx)
+            if (
+                c_idx not in bound
+                and record.value_bindable[c_idx]
+                and self._is_canonical_used(record, c_idx, with_init)
+            ):
+                tmp = next_tmp()
+                code.add_line(
+                    "{} = {}".format(tmp, record.value_codes[c_idx]), 0
+                )
+                bound[c_idx] = tmp
+                code.add_line("if {} is not None:".format(tmp), 1)
+            else:
+                expr_code = bound.get(c_idx, record.value_codes[c_idx])
+                guard_line = (
+                    "if {} is not None:".format(expr_code)
+                    if expr_code.isidentifier()
+                    else "if ({}) is not None:".format(expr_code)
+                )
+                code.add_line(guard_line, 1)
+            indents += 1
+
+        # Step 5: init / reduce body
+        init_eager = (
+            record.eager_reduce_operands
+            if record.initial_line is not None
+            else ()
+        )
+        if in_init_guard:
+            self._emit_branch(
+                code,
+                record,
+                record.prepare_first_lines,
+                bound,
+                next_tmp,
+                initial_line=record.initial_line,
+                eager_operands=init_eager,
+            )
+            if self.aggregate_mode:
+                code.add_line("checksum_ += 1", 0)
+            init_blocks = 1
+        elif with_init:
+            code.add_line("if {} is _none:".format(record.slot), 1)
+            self._emit_branch(
+                code,
+                record,
+                record.prepare_first_lines,
+                bound,
+                next_tmp,
+                initial_line=record.initial_line,
+                eager_operands=init_eager,
+            )
+            if self.aggregate_mode:
+                code.add_line("checksum_ += 1", 0)
+            code.incr_indent_level(-1)
+            code.add_line("else:", 1)
+            self._emit_branch(
+                code,
+                record,
+                record.reduce_lines,
+                bound,
+                next_tmp,
+                eager_operands=record.eager_reduce_operands,
+            )
+            code.incr_indent_level(-1)
+            init_blocks = 1
+        else:
+            self._emit_branch(
+                code,
+                record,
+                record.reduce_lines,
+                bound,
+                next_tmp,
+                eager_operands=record.eager_reduce_operands,
+            )
+
+        # Step 6: close guards
+        code.incr_indent_level(-indents)
+        return init_blocks
+
+    def _emit_coalesced_simple_run(
+        self,
+        code,
+        run,
+        with_init: bool,
+        next_tmp,
+        shared_where_var: Optional[str],
+    ) -> int:
+        def _record_bound(record):
+            if (
+                shared_where_var is not None
+                and record.where_shared_value_index is not None
+            ):
+                return {
+                    record.value_aliases[
+                        record.where_shared_value_index
+                    ]: shared_where_var
+                }
+            return {}
+
+        if with_init:
+            code.add_line("if {} is _none:".format(run[0].slot), 1)
+            for record in run:
+                self._emit_branch(
                     code,
-                    record.prepare_first_lines,
                     record,
-                    active_bindings,
+                    record.prepare_first_lines,
+                    _record_bound(record),
+                    next_tmp,
+                    initial_line=record.initial_line,
+                    eager_operands=(
+                        record.eager_reduce_operands
+                        if record.initial_line is not None
+                        else ()
+                    ),
                 )
             if self.aggregate_mode:
                 code.add_line("checksum_ += 1", 0)
-            if any(record.reduce_lines for record in node.reducers):
+            if any(record.reduce_lines for record in run):
                 code.incr_indent_level(-1)
                 code.add_line("else:", 1)
-                for record in node.reducers:
-                    self._emit_lines(
+                for record in run:
+                    self._emit_branch(
                         code,
-                        record.reduce_lines,
                         record,
-                        active_bindings,
+                        record.reduce_lines,
+                        _record_bound(record),
+                        next_tmp,
+                        eager_operands=record.eager_reduce_operands,
                     )
             code.incr_indent_level(-1)
-        elif not with_init and node.reducers:
-            for record in node.reducers:
-                self._emit_lines(
+            return 1
+
+        for record in run:
+            self._emit_branch(
+                code,
+                record,
+                record.reduce_lines,
+                _record_bound(record),
+                next_tmp,
+                eager_operands=record.eager_reduce_operands,
+            )
+        return 0
+
+    @staticmethod
+    def _is_simple_record(record, already_in_where: bool) -> bool:
+        return (
+            (already_in_where or record.where_code is None)
+            and not record.pipe_scopes
+            and not any(record.not_none_flags)
+        )
+
+    def _emit_block_records(
+        self,
+        code,
+        records,
+        with_init: bool,
+        pipe_counts,
+        next_tmp,
+        already_in_where: bool,
+        shared_where_var: Optional[str],
+    ) -> int:
+        init_blocks = 0
+        i = 0
+        n = len(records)
+        while i < n:
+            record = records[i]
+            if self._is_simple_record(record, already_in_where):
+                has_reduce = bool(record.reduce_lines)
+                j = i + 1
+                while (
+                    j < n
+                    and self._is_simple_record(records[j], already_in_where)
+                    and bool(records[j].reduce_lines) == has_reduce
+                ):
+                    j += 1
+                if j - i >= 2:
+                    init_blocks += self._emit_coalesced_simple_run(
+                        code,
+                        records[i:j],
+                        with_init,
+                        next_tmp,
+                        shared_where_var,
+                    )
+                    i = j
+                    continue
+            init_blocks += self._emit_single_record(
+                code,
+                record,
+                with_init,
+                pipe_counts,
+                next_tmp,
+                already_in_where,
+                shared_where_var,
+            )
+            i += 1
+        return init_blocks
+
+    def _emit_loop_body(self, code, records, with_init: bool, next_tmp) -> int:
+        pipe_counts: Dict[PipeScope, int] = {}
+        pipe_order: List[PipeScope] = []
+        for record in records:
+            for scope in record.pipe_scopes:
+                if scope in pipe_counts:
+                    pipe_counts[scope] += 1
+                else:
+                    pipe_counts[scope] = 1
+                    pipe_order.append(scope)
+        for scope in pipe_order:
+            if pipe_counts[scope] > 1:
+                code.add_line("{} = _none".format(scope.var), 0)
+
+        init_blocks = 0
+        i = 0
+        n = len(records)
+        while i < n:
+            record = records[i]
+            if record.where_is_pure and bool(record.reduce_lines):
+                where_code = record.where_code
+                j = i + 1
+                while (
+                    j < n
+                    and records[j].where_is_pure
+                    and bool(records[j].reduce_lines)
+                    and records[j].where_code == where_code
+                ):
+                    j += 1
+                if j - i >= 2:
+                    run = records[i:j]
+                    needs_where_var = any(
+                        rec.where_shared_value_index is not None
+                        and self._is_canonical_used(
+                            rec,
+                            rec.value_aliases[rec.where_shared_value_index],
+                            with_init,
+                        )
+                        for rec in run
+                    )
+                    if needs_where_var and not where_code.isidentifier():
+                        shared_where_var: Optional[str] = next_tmp()
+                        code.add_line(
+                            "{} = {}".format(shared_where_var, where_code), 0
+                        )
+                        code.add_line("if {}:".format(shared_where_var), 1)
+                    else:
+                        shared_where_var = (
+                            where_code if where_code.isidentifier() else None
+                        )
+                        code.add_line("if {}:".format(where_code), 1)
+                    init_blocks += self._emit_block_records(
+                        code,
+                        run,
+                        with_init,
+                        pipe_counts,
+                        next_tmp,
+                        already_in_where=True,
+                        shared_where_var=shared_where_var,
+                    )
+                    code.incr_indent_level(-1)
+                    i = j
+                    continue
+                init_blocks += self._emit_single_record(
                     code,
-                    record.reduce_lines,
                     record,
-                    active_bindings,
+                    with_init,
+                    pipe_counts,
+                    next_tmp,
+                    already_in_where=False,
+                    shared_where_var=None,
                 )
-
-        def _emit_bind_child(guard, child):
-            _, _, pipe_var, bind_expr = guard
-            code.add_line("{} = {}".format(pipe_var, bind_expr), 0)
-            self._emit_scope(code, child, plan, with_init, active_bindings)
-
-        for guard, child in node.children.items():
-            if guard[0] == "bind" and child.reducers:
-                _emit_bind_child(guard, child)
-        for guard, child in node.children.items():
-            if guard[0] == "bind":
-                if not child.reducers:
-                    _emit_bind_child(guard, child)
+                i += 1
                 continue
-            kind, guard_key, guard_expr = guard
-            rendered = active_bindings.get(guard_key, guard_expr)
-            if kind == "not_none":
-                guard_line = (
-                    "if {} is not None:".format(rendered)
-                    if rendered.isidentifier()
-                    else "if ({}) is not None:".format(rendered)
-                )
-            else:
-                guard_line = "if {}:".format(rendered)
-            code.add_line(guard_line, 1)
-            self._emit_scope(code, child, plan, with_init, active_bindings)
-            code.incr_indent_level(-1)
-        for _, key, _ in local_temps:
-            del active_bindings[key]
+
+            if self._is_simple_record(record, False):
+                has_reduce = bool(record.reduce_lines)
+                j = i + 1
+                while (
+                    j < n
+                    and self._is_simple_record(records[j], False)
+                    and bool(records[j].reduce_lines) == has_reduce
+                ):
+                    j += 1
+                if j - i >= 2:
+                    init_blocks += self._emit_coalesced_simple_run(
+                        code, records[i:j], with_init, next_tmp, None
+                    )
+                    i = j
+                    continue
+
+            init_blocks += self._emit_single_record(
+                code,
+                record,
+                with_init,
+                pipe_counts,
+                next_tmp,
+                already_in_where=False,
+                shared_where_var=None,
+            )
+            i += 1
+        return init_blocks
 
     def gen_group_by_code(
         self,
         var_signature_to_agg_data,
         code_signatures,
-        signature_items,
-        forbidden_names=(),
+        extra_code_strings=(),
     ):
-        root = build_guard_tree(self.records)
-        used_tmp_names = collect_tmp_names(
-            self.records, forbidden_names, code_signatures
-        )
-        plan = plan_sharing(
-            root,
-            True,
-            signature_items=signature_items,
-            forbidden_names=used_tmp_names,
-        )
-        sig_codes = plan.signature_codes or code_signatures
         code_signature = (
-            sig_codes[0]
-            if len(sig_codes) == 1
-            else "({})".format(", ".join(sig_codes))
+            code_signatures[0]
+            if len(code_signatures) == 1
+            else "({})".format(", ".join(code_signatures))
         )
         code = Code()
         code.add_line("for {} in data_:".format(self.var_row), 1)
-
-        def _assign_agg_data():
-            code.add_line(
-                "{} = {}[{}]".format(
-                    self.var_agg_data,
-                    var_signature_to_agg_data,
-                    code_signature,
-                ),
-                0,
-            )
-
-        self._emit_scope(
-            code, root, plan, True, {}, after_temps=_assign_agg_data
+        code.add_line(
+            "{} = {}[{}]".format(
+                self.var_agg_data,
+                var_signature_to_agg_data,
+                code_signature,
+            ),
+            0,
         )
+        tmp_prefix = self._choose_tmp_prefix(extra_code_strings)
+        tmp_counter = [0]
+
+        def next_tmp() -> str:
+            name = "{}{}_".format(tmp_prefix, tmp_counter[0])
+            tmp_counter[0] += 1
+            return name
+
+        self._emit_loop_body(code, self.records, True, next_tmp)
         return code
 
-    def gen_aggregate_code(self, forbidden_names=()):
+    def gen_aggregate_code(self, extra_code_strings=()):
         code = Code()
         if not self.records:
             return code
-        used_tmp_names = collect_tmp_names(self.records, forbidden_names)
-        with_init_root = build_guard_tree(self.records)
-        with_init_plan = plan_sharing(
-            with_init_root, True, forbidden_names=used_tmp_names
-        )
-        expected_checksum = count_reducer_nodes(with_init_root)
+        tmp_prefix = self._choose_tmp_prefix(extra_code_strings)
+        tmp_counter = [0]
+
+        def next_tmp() -> str:
+            name = "{}{}_".format(tmp_prefix, tmp_counter[0])
+            tmp_counter[0] += 1
+            return name
 
         reduce_records = [r for r in self.records if r.reduce_lines]
-        reduce_root = (
-            build_guard_tree(reduce_records) if reduce_records else None
-        )
-        reduce_plan = None
-        if reduce_root is not None:
-            reduce_plan = plan_sharing(
-                reduce_root, False, forbidden_names=used_tmp_names
-            )
-
         code.add_line("checksum_ = 0", 0)
         if reduce_records:
             code.add_line("it_ = iter(data_)", 0)
             code.add_line("for {} in it_:".format(self.var_row), 1)
         else:
             code.add_line("for {} in data_:".format(self.var_row), 1)
-        self._emit_scope(code, with_init_root, with_init_plan, True, {})
+        expected_checksum = self._emit_loop_body(
+            code, self.records, True, next_tmp
+        )
         code.add_line("if checksum_ == {}:".format(expected_checksum), 1)
         if ConverterOptionsCtx.get_option_value("debug"):
             code.add_line(
@@ -651,7 +1054,7 @@ class ReduceManager:
 
         if reduce_records:
             code.add_line("for {} in it_:".format(self.var_row), 1)
-            self._emit_scope(code, reduce_root, reduce_plan, False, {})
+            self._emit_loop_body(code, reduce_records, False, next_tmp)
         return code
 
     def gen_group_by_data_container(self, grouper, container_name, ctx):
@@ -856,7 +1259,10 @@ class Grouper(BaseConversion):
         function_ctx.add_arg("data_", This())
 
         reduce_manager = ReduceManager(
-            var_row, var_agg_data, self.aggregate_mode, self.reducer
+            var_row,
+            var_agg_data,
+            self.aggregate_mode,
+            inline_roots=(self.reducer, self.by, self.conversion),
         )
         with function_ctx:
             if "current_reduce_manager" not in ctx:
@@ -877,50 +1283,55 @@ class Grouper(BaseConversion):
                     for by_ in self.by
                 ]
 
-                key_trees = [
-                    ast.parse(code_by, mode="eval").body
-                    for code_by in code_signatures
-                ]
-                result_tree = ast.parse(code_agg_result, mode="eval").body
-                intern: dict = {}
-                key_to_index: dict = {}
-                for index, key_tree in enumerate(key_trees):
-                    key_to_index.setdefault(
-                        _structural_keys(key_tree, intern)[id(key_tree)],
-                        index,
+                if (
+                    self.by
+                    or var_row in code_agg_result
+                    or not _is_ascii(code_agg_result)
+                ):
+                    key_trees = [
+                        ast.parse(code_by, mode="eval").body
+                        for code_by in code_signatures
+                    ]
+                    result_tree = ast.parse(code_agg_result, mode="eval").body
+                    intern: dict = {}
+                    key_to_index: dict = {}
+                    for index, key_tree in enumerate(key_trees):
+                        key_to_index.setdefault(
+                            _structural_keys(key_tree, intern)[id(key_tree)],
+                            index,
+                        )
+                    replacer = _ReplaceKeys(
+                        (
+                            _structural_keys(result_tree, intern)
+                            if key_to_index
+                            else None
+                        ),
+                        key_to_index,
+                        [_free_names(key_tree) for key_tree in key_trees],
+                        var_signature,
                     )
-                replacer = _ReplaceKeys(
-                    (
-                        _structural_keys(result_tree, intern)
-                        if key_to_index
-                        else None
-                    ),
-                    key_to_index,
-                    [_free_names(key_tree) for key_tree in key_trees],
-                    var_signature,
-                )
-                result_tree = replacer.visit(result_tree)
+                    result_tree = replacer.visit(result_tree)
 
-                if var_row in replacer.free_names:
-                    raise ConversionException(
-                        "something other than group_by keys and reducers have been used",
-                        _fmt_expr(result_tree),
-                    )
-                if replacer.changed:
-                    # display atoms splice safely without outer parentheses
-                    code_agg_result = (
-                        ast_unparse(result_tree)
-                        if isinstance(result_tree, _DISPLAY_ATOMS)
-                        else _fmt_expr(result_tree)
-                    )
-                if self.by and replacer.has_deferred_expression:
-                    # Give closures their own bindings for this group's loop
-                    # variables, even if consumed after the loop finishes.
-                    group_args = f"{var_signature}, {var_agg_data}"
-                    code_agg_result = (
-                        f"(lambda {group_args}: ({code_agg_result}))"
-                        f"({group_args})"
-                    )
+                    if var_row in replacer.free_names:
+                        raise ConversionException(
+                            "something other than group_by keys and reducers have been used",
+                            _fmt_expr(result_tree),
+                        )
+                    if replacer.changed:
+                        # display atoms splice safely without outer parentheses
+                        code_agg_result = (
+                            ast_unparse(result_tree)
+                            if isinstance(result_tree, _DISPLAY_ATOMS)
+                            else _fmt_expr(result_tree)
+                        )
+                    if self.by and replacer.has_deferred_expression:
+                        # Give closures their own bindings for this group's loop
+                        # variables, even if consumed after the loop finishes.
+                        group_args = f"{var_signature}, {var_agg_data}"
+                        code_agg_result = (
+                            f"(lambda {group_args}: ({code_agg_result}))"
+                            f"({group_args})"
+                        )
 
                 with NamespaceCtx(
                     {
@@ -938,21 +1349,28 @@ class Grouper(BaseConversion):
                         )
                     )
                 reduce_manager.check_labels()
+                code_args = function_ctx.get_def_all_args_code()
                 agg_template_kwargs = {
-                    "code_args": function_ctx.get_def_all_args_code(),
+                    "code_args": code_args,
                     "code_result": f"    return {code_final_result}",
                 }
 
-                forbidden_names = frozenset(
-                    _TMP_NAME_RE.findall(code_final_result)
-                )
+                extra_code_strings = [
+                    code_args,
+                    code_final_result,
+                    *code_signatures,
+                    *ctx[BaseConversion.GENERATED_NAMES],
+                    *ctx[BaseConversion.INPUT_ARG_RENAME_MAP],
+                    *ctx[BaseConversion.SIGNATURE_PARAM_NAMES],
+                    *BaseConversion.FIXED_CTX_NAMES,
+                ]
                 if self.aggregate_mode:
                     converter_name = f"aggregate{suffix}"
                     grouper_code = AGGREGATE_TEMPLATE.format(
                         converter_name=converter_name,
                         code_init_agg_vars=reduce_manager.gen_init_aggregate_vars(),
                         code_aggregate=reduce_manager.gen_aggregate_code(
-                            forbidden_names=forbidden_names
+                            extra_code_strings=extra_code_strings
                         ).to_string(
                             base_indent_level=1,
                         ),
@@ -965,15 +1383,6 @@ class Grouper(BaseConversion):
                             self, var_agg_data_cls, ctx
                         )
                     )
-                    signature_items = []
-                    for i, (by_, code) in enumerate(
-                        zip(self.by, code_signatures)
-                    ):
-                        sig_bindable = not is_trivial_sharing_expr(by_, code)
-                        sig_key = (
-                            code if is_pure_projection(by_) else ("sig", i)
-                        )
-                        signature_items.append((sig_key, code, sig_bindable))
                     grouper_code = GROUPER_TEMPLATE.format(
                         converter_name=converter_name,
                         var_signature_to_agg_data=var_signature_to_agg_data,
@@ -981,8 +1390,7 @@ class Grouper(BaseConversion):
                         code_group_by=reduce_manager.gen_group_by_code(
                             var_signature_to_agg_data=var_signature_to_agg_data,
                             code_signatures=code_signatures,
-                            signature_items=signature_items,
-                            forbidden_names=forbidden_names,
+                            extra_code_strings=extra_code_strings,
                         ).to_string(base_indent_level=1),
                         **agg_template_kwargs,
                     )

@@ -110,7 +110,8 @@ Reducers accept the following keyword arguments:
    expressions (the piped value when a conversion is piped into the reducer).
  * `default` - a value returned when the reducer hasn't reduced any values.
    A conversion passed as `default` is evaluated like any other aggregate
-   output expression: it may reference group-by keys, `c.input_arg(...)`,
+   output expression against the outer aggregation scope (including on piped
+   `Average`): it may reference group-by keys, `c.input_arg(...)`,
    `c.label(...)` and naive values, but not the input rows (that raises at
    compile time).
  * `initial` - an initial accumulator value for reducers that support it.
@@ -212,30 +213,51 @@ input or fewer than two reduced values; `PopulationVariance` and
 `PopulationStdDev` return `None` for empty input and `0` for one reduced value.
 
 
-## Advanced: expression sharing and label scoping
+## Advanced: execution order, expression sharing, and label scoping
 
-* **Shared row temporaries & local binding:** `c.aggregate` and `c.group_by`
-  share repeated pure row projections (`c.this`, literal non-slice `c.item(...)`,
-  literal `c.attr(...)`, and chained item/attr paths rooted at the loop row,
-  including constant or `c.input_arg` defaults) across `where` guards, reducer
-  values, and `group_by` keys via per-row temporaries within compatible guard
-  scopes. Identical pure-projection `where=` guards also merge into a single
-  `if` block. Arbitrary computed expressions (function calls, dynamic
-  `c.input_arg` indexes, comprehensions, pipes, `c.inline_expr`, etc.) —
-  including non-projection `where=` filters — are **not** shared across
-  distinct sibling reducers, preventing silent iterator exhaustion and
-  unintended mutable-container aliasing. To reuse an expensive calculation
-  across sibling reducers, pre-project each row first:
+* **Strict user-declaration execution order:** Within each input row, reducers
+  execute strictly in the order you declare them — a `where=`-guarded reducer
+  written first runs before an unguarded reducer written second, and
+  interleaved guards never reorder. Init-only `First` checks its
+  uninitialized-slot guard outermost so its `where=`, piped producer, and value
+  expressions stop running after initialization.
+* **Intra-reducer local binding, lazy piped producers, and pure-`where=`
+  coalescing:** `c.aggregate` and `c.group_by` never statically hoist
+  expressions across distinct sibling reducers or above a guard.
+  - Within a **single** reducer, repeated eager uses of an operand (such as
+    `Max(f(x))`, `DictSum(f(x), g(x))`, `Average(f(x))`, `Count(v, where=v)`,
+    or identical conversion-object operands `expr_1 is expr_0` in built-in
+    numeric two-operand reducers `Average(v, weight=v)`, `Covariance(v, v)`,
+    `Correlation(v, v)` and guard-only `DictCount(v, v)`) bind locally inside
+    the reducer's active branch. For non-projection `where=` predicates, a
+    value shares the `where=` evaluation only when the exact same conversion
+    object is passed to both (`expr is where`); pure row projections also share
+    by equal projection path. `Dict*` active operands (e.g. `Dict(v, v)`,
+    `DictSum(v, v)`) and custom `c.reduce(fn, v, v)` keep operands independent,
+    and custom `c.reduce(c.inline_expr(...), ...)` templates substitute
+    arguments conservatively like macros.
+  - Non-trivial **piped producers** bind lazily per row: a single-reducer pipe
+    (e.g. `c.call_func(json.loads, c.item("raw")).pipe(c.ReduceFuncs.First(c.item("x")))`
+    or `...pipe(c.ReduceFuncs.Sum(c.item("x"), where=c.input_arg("enabled")))`)
+    binds locally inside that reducer's active branch (inside `if slot is _none:`
+    for `First`, and after input-independent `where=`). A multi-reducer pipe
+    (e.g. `expr.pipe({"sum": R.Sum(c.this), "max": R.Max(c.this)})`) memoizes
+    lazily per row so the producer runs at most once per row and only if at
+    least one consumer reaches it; because consumers share one evaluated value
+    per row, callers who need independent traversals of an iterator producer
+    should materialize it (e.g. `c.list_comp(...)`) or construct separate pipes.
+  - Adjacent non-init-only reducers sharing an identical **pure `where=`
+    predicate** (pure row projections, immutable scalar literals,
+    `c.input_arg`, boolean/comparison/identity operators, and `in_`/`not_in`
+    against immutable scalar containers — no calls, dynamic indexes, mutable
+    containers, or labels) coalesce into a single `if` block without reordering.
+  - To share arbitrary computed expressions across sibling reducers — or to
+    share computed inputs across multiple `Percentile` reducers — pre-project
+    each row explicitly with `c.iter(...).pipe(c.aggregate(...))` or a
+    multi-reducer `expr.pipe({...})`:
 
   ```python
-  # Before: json.loads runs twice per row because function calls are not shared
-  # across distinct sibling reducers:
-  c.aggregate({
-      "sum_a": c.ReduceFuncs.Sum(c.call_func(json.loads, c.this).item("a")),
-      "max_b": c.ReduceFuncs.Max(c.call_func(json.loads, c.this).item("b")),
-  })
-
-  # After: pre-project once per row, then aggregate over the parsed dicts:
+  # Pre-project once per row, then aggregate over the parsed dicts:
   c.iter(c.call_func(json.loads, c.this)).pipe(
       c.aggregate({
           "sum_a": c.ReduceFuncs.Sum(c.item("a")),
@@ -243,35 +265,19 @@ input or fewer than two reduced values; `PopulationVariance` and
       })
   )
   ```
-
-  Within a **single** reducer, repeated eager uses of an expression (such as
-  `Max(f(x))`, `DictSum(f(x), g(x))`, `Average(f(x))`, or `Count(v, where=v)`)
-  bind once locally within the reducer's guard scope. Non-trivial piped stages
-  into a reducer (such as
-  `c.list_comp(c.this).pipe(c.ReduceFuncs.MaxRow(c.item(0)))`) bind
-  unconditionally once per row before the reducer, matching `pipe(...)`
-  outside `c.aggregate`.
-  Pure row projections assume ordinary `__getitem__`/attribute access with
-  stable reference semantics; `initial=` expressions are never shared across
-  reducers. Custom `c.reduce(c.inline_expr(...), ...)` templates substitute
-  arguments conservatively like macros (they do not eagerly hoist operands on
-  their own).
-  Within a row, unguarded reducers run before `where=`-guarded ones; evaluation
-  order across reducers is otherwise unspecified.
 * **Accumulator deduplication:** Reusing the **same reducer instance** under
   the same rendered recipe always shares one accumulator slot. Across
   separately constructed reducers, structural deduplication applies only to
-  safe built-ins on pure row projections (for both values and any `where=`
-  guard) with no explicit `initial=` (e.g.
-  `Sum`/`SumOrNone`, `Average`, `Count`, `Min`/`Max`, `First`/`Last`,
-  `MaxRow`/`MinRow`, `Mode`/`TopK`, `Percentile`, `Variance`/`Covariance`/
-  `Correlation`, `ArrayDistinct`, `LastN`, and post-converting `Dict*`
-  reducers). Note that uninitialized `Sum`/`SumOrNone` deduplication assumes
-  immutable/value semantics (if two separate `Sum(c.item("x"))` sum lists, they
-  share the slot; pass `initial=list` to isolate them). Mutable-container
-  reducers (`Array`, `FirstN`, `ArraySorted`, raw `Dict*`, custom `c.reduce`)
-  accumulate independently unless you intentionally reuse the same reducer
-  instance.
+  safe built-ins on pure row projections with an optional pure `where=`
+  predicate and no explicit `initial=` (e.g. `Sum`/`SumOrNone`, `Average`,
+  `Count`, `Min`/`Max`, `First`/`Last`, `MaxRow`/`MinRow`, `Mode`/`TopK`,
+  `Percentile`, `Variance`/`Covariance`/`Correlation`, `ArrayDistinct`,
+  `LastN`, and post-converting `Dict*` reducers). Note that uninitialized
+  `Sum`/`SumOrNone` deduplication assumes immutable/value semantics (if two
+  separate `Sum(c.item("x"))` sum lists, they share the slot; pass
+  `initial=list` to isolate them). Mutable-container reducers (`Array`,
+  `FirstN`, `ArraySorted`, raw `Dict*`, custom `c.reduce`) accumulate
+  independently unless you intentionally reuse the same reducer instance.
 * **Label scoping inside reducers:** A label written inside a reducer argument
   (`where`, a value expression, `initial`, or `default`; via `add_label`,
   `label_input`, `label_output`, or `c.cumulative` / `c.cumulative_reset`) is
@@ -279,6 +285,7 @@ input or fewer than two reduced values; `PopulationVariance` and
   the reducer, a sibling reducer, the aggregate output, or `group_by` keys
   raises `ConversionException` at compile time. For a last value use
   `c.ReduceFuncs.Last`; to reuse an expensive row calculation across reducers,
-  rely on shared temporaries or compute it within one argument. (This check is
-  per aggregate: reads inside a nested aggregate, or after the aggregate via
-  `.pipe(...)` or an enclosing expression, are not checked.)
+  pre-project with `c.iter(...).pipe(c.aggregate(...))` or a multi-reducer
+  `expr.pipe({...})`. (This check is per aggregate: reads inside a nested
+  aggregate, or after the aggregate via `.pipe(...)` or an enclosing
+  expression, are not checked.)

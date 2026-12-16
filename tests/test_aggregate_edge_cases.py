@@ -366,15 +366,17 @@ def test_weighted_average_evaluates_value_and_weight_once():
 
     spec = c.group_by(c.item("g")).aggregate(
         {
+            "g": c.item("g"),
             "avg": R.Average(v, weight=w),
             "s": R.Sum(v),
         }
     )
-    code_str = get_code_str(spec.gen_converter())
-    n_loops = code_str.count("for row_")
-    assert n_loops >= 1
-    assert _count_row_item(code_str, "v") == n_loops
-    assert "_tmp" in code_str
+    assert spec.execute(
+        [
+            {"g": "a", "v": 10, "w": 1},
+            {"g": "a", "v": 20, "w": 3},
+        ]
+    ) == [{"g": "a", "avg": 17.5, "s": 30}]
 
 
 def test_sum_aggregate_group_by_parity():

@@ -1,46 +1,78 @@
-"""Share repeated pure row projections and intra-reducer values in aggregate/group_by.
+"""Pure predicates and lean records for aggregation reducer emission.
 
-Safety: cross-reducer sharing (including ``where=`` guard merging and
-cross-instance accumulator deduplication) is opt-in for pure row projections
-rooted at the loop row (literal non-slice item/attr lookups with optional
-constant/input-arg defaults); non-projection ``where=`` guards are scoped per
-reducer; arbitrary computed expressions bind only locally within a single
-reducer (or paired unweighted Average) and never above their guards; non-trivial
-piped stages bind unconditionally once per row before the reducer; ``initial=``
-expressions are never shared across reducers.
+Safety:
+- Reducers emit top-to-bottom in user-written order; no guard-tree reordering or
+  cross-reducer static temporary hoisting is performed.
+- Adjacent identical pure-``where=`` guards (non-init-only records) coalesce
+  strictly without reordering; structural accumulator deduplication is opt-in
+  for safe built-ins on pure row projections and pure ``where=`` predicates.
+- Temporaries bind only locally inside a single reducer's active branch;
+  non-trivial piped stages bind lazily per row via ``PipeScope``.
 """
 
-import re
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+from decimal import Decimal
+from fractions import Fraction
+from typing import Any, Optional, Tuple
 
 from ._base import (
     BaseConversion,
     GetItem,
+    InlineExpr,
     InputArg,
+    List_,
     NaiveConversion,
     Namespace,
+    Not,
     OrAndEqBaseConversion,
+    Set_,
     ThisConversion,
+    Tuple_,
     _None,
 )
 
-_TMP_NAME_RE = re.compile(r"\b_tmp\d+_\b")
+_IMMUTABLE_SCALAR_TYPES = (
+    type(None),
+    bool,
+    int,
+    float,
+    str,
+    bytes,
+    complex,
+    Decimal,
+    Fraction,
+)
 
-BlockSharing = Tuple[Tuple[bool, ...], Tuple[int, ...]]
-BindingKey = Union[str, Tuple[Any, ...]]
-GuardKey = Tuple[Any, ...]
-PipeBinding = Tuple[object, str, str]
+_PURE_COMPARISON_TEMPLATES = frozenset(
+    {
+        "{0} != {1}",
+        "{0} < {1}",
+        "{0} <= {1}",
+        "{0} > {1}",
+        "{0} >= {1}",
+        "{0} is {1}",
+        "{0} is not {1}",
+    }
+)
+
+
+def _unwrap(conv: BaseConversion) -> BaseConversion:
+    while True:
+        if isinstance(conv, Namespace):
+            conv = conv.conversion
+        elif isinstance(conv, GetItem) and not conv.indexes:
+            conv = conv.hardcoded_version
+        else:
+            return conv
 
 
 def is_pure_projection(conv: BaseConversion) -> bool:
     """Return True iff conv is a pure row projection (This / literal GetItem / GetAttr)."""
+    if conv.contents & BaseConversion.ContentTypes.NEW_LABEL:
+        return False
+    conv = _unwrap(conv)
     if isinstance(conv, ThisConversion):
         return True
-    if isinstance(conv, Namespace):
-        return is_pure_projection(conv.conversion)
     if isinstance(conv, GetItem):
-        if not conv.indexes:
-            return is_pure_projection(conv.hardcoded_version)
         if conv.default is not None and not isinstance(
             conv.default, (NaiveConversion, InputArg)
         ):
@@ -57,281 +89,162 @@ def is_pure_projection(conv: BaseConversion) -> bool:
     return False
 
 
+def _is_pure_in_container(conv: BaseConversion) -> bool:
+    if conv.contents & BaseConversion.ContentTypes.NEW_LABEL:
+        return False
+    conv = _unwrap(conv)
+    if isinstance(conv, NaiveConversion):
+        value = conv.value
+        value_type = type(value)
+        if value_type in (str, bytes):
+            return True
+        if value_type in (tuple, frozenset):
+            return all(type(elem) in _IMMUTABLE_SCALAR_TYPES for elem in value)
+        return False
+    if isinstance(conv, (Tuple_, Set_, List_)):
+        return (
+            conv.conditions is None
+            and conv.conversions is not None
+            and all(
+                isinstance(elem, NaiveConversion)
+                and type(elem.value) in _IMMUTABLE_SCALAR_TYPES
+                for elem in conv.conversions
+            )
+        )
+    return False
+
+
+def is_pure_where(conv: BaseConversion) -> bool:
+    """Return True iff conv is a pure ``where=`` predicate safe to coalesce/dedup."""
+    if conv.contents & BaseConversion.ContentTypes.NEW_LABEL:
+        return False
+    conv = _unwrap(conv)
+    if is_pure_projection(conv):
+        return True
+    if isinstance(conv, NaiveConversion):
+        return type(conv.value) in _IMMUTABLE_SCALAR_TYPES
+    if isinstance(conv, InputArg):
+        return True
+    if isinstance(conv, Not):
+        return is_pure_where(conv.arg)
+    if isinstance(conv, OrAndEqBaseConversion):
+        return not conv.args or all(is_pure_where(a) for a in conv.args)
+    if isinstance(conv, InlineExpr) and not conv.kwargs:
+        if conv.code_str == "not {0}" and len(conv.args) == 1:
+            return is_pure_where(conv.args[0])
+        if conv.code_str in _PURE_COMPARISON_TEMPLATES and len(conv.args) == 2:
+            return is_pure_where(conv.args[0]) and is_pure_where(conv.args[1])
+        if (
+            conv.code_str in ("{0} in {1}", "{0} not in {1}")
+            and len(conv.args) == 2
+        ):
+            return is_pure_where(conv.args[0]) and _is_pure_in_container(
+                conv.args[1]
+            )
+    return False
+
+
 def is_trivial_sharing_expr(conv: BaseConversion, code: Optional[str]) -> bool:
     """Return True iff binding code to a temporary would be pointless."""
     if not code or code.isidentifier():
         return True
-    while True:
-        if isinstance(conv, Namespace):
-            conv = conv.conversion
-        elif isinstance(conv, GetItem) and not conv.indexes:
-            conv = conv.hardcoded_version
-        else:
-            break
+    conv = _unwrap(conv)
     return isinstance(conv, (NaiveConversion, InputArg)) or (
         isinstance(conv, OrAndEqBaseConversion) and not conv.args
     )
 
 
-class ReducerRecord(object):
-    """One reducer's generated snippets, template lines, and sharing metadata."""
+class PipeScope(object):
+    """One non-trivial piped stage inside an aggregation loop."""
 
-    __slots__ = [
+    __slots__ = ("var", "expr_code", "chain")
+
+    def __init__(
+        self,
+        var: str,
+        expr_code: str,
+        parent_chain: Tuple["PipeScope", ...] = (),
+    ):
+        self.var = var
+        self.expr_code = expr_code
+        self.chain: Tuple[PipeScope, ...] = parent_chain + (self,)
+
+
+class ReducerRecord(object):
+    """One reducer's generated snippets, template lines, and emission metadata."""
+
+    __slots__ = (
         "slot",
         "where_code",
-        "where_is_projection",
-        "where_bindable",
-        "where_key",
+        "where_is_pure",
+        "where_uses_input",
+        "where_shared_value_index",
         "value_codes",
-        "value_is_projection",
         "value_bindable",
-        "value_keys",
+        "value_aliases",
         "not_none_flags",
+        "initial_line",
         "prepare_first_lines",
         "reduce_lines",
         "row_code",
-        "init_sharing",
-        "reduce_sharing",
-        "guard_chain",
+        "auto_bind_values",
+        "eager_reduce_operands",
         "structural_dedup_eligible",
         "dedup_identity",
-        "paired_value_keys",
-        "paired_where_token",
-        "pipe_binding",
-    ]
+        "pipe_scopes",
+    )
 
     def __init__(
         self,
         where_code: Optional[str],
-        where_is_projection: bool,
-        where_bindable: bool,
+        where_is_pure: bool,
+        where_uses_input: bool,
+        where_shared_value_index: Optional[int],
         value_codes: Tuple[str, ...],
-        value_is_projection: Tuple[bool, ...],
         value_bindable: Tuple[bool, ...],
+        value_aliases: Tuple[int, ...],
         not_none_flags: Tuple[bool, ...],
+        initial_line: Optional[str],
         prepare_first_lines: Tuple[str, ...],
         reduce_lines: Tuple[str, ...],
         row_code: str,
-        init_sharing: BlockSharing,
-        reduce_sharing: BlockSharing,
+        auto_bind_values: bool,
+        eager_reduce_operands: Tuple[int, ...],
         structural_dedup_eligible: bool,
         dedup_identity: Any,
-        paired_value_keys: Optional[Tuple[BindingKey, ...]] = None,
-        paired_where_token: Optional[object] = None,
-        pipe_binding: Optional[PipeBinding] = None,
+        pipe_scopes: Tuple[PipeScope, ...] = (),
     ):
         self.slot: Optional[str] = None
         self.where_code = where_code
-        self.where_is_projection = where_is_projection
-        self.where_bindable = where_bindable
-        self.where_key: Optional[BindingKey] = where_code
+        self.where_is_pure = where_is_pure
+        self.where_uses_input = where_uses_input
+        self.where_shared_value_index = where_shared_value_index
         self.value_codes = value_codes
-        self.value_is_projection = value_is_projection
         self.value_bindable = value_bindable
-        self.value_keys: Tuple[BindingKey, ...] = value_codes
+        self.value_aliases = value_aliases
         self.not_none_flags = not_none_flags
+        self.initial_line = initial_line
         self.prepare_first_lines = prepare_first_lines
         self.reduce_lines = reduce_lines
         self.row_code = row_code
-        self.init_sharing = init_sharing
-        self.reduce_sharing = reduce_sharing
-        self.guard_chain: Tuple[GuardKey, ...] = ()
+        self.auto_bind_values = auto_bind_values
+        self.eager_reduce_operands = eager_reduce_operands
         self.structural_dedup_eligible = structural_dedup_eligible
         self.dedup_identity = dedup_identity
-        self.paired_value_keys = paired_value_keys
-        self.paired_where_token = paired_where_token
-        self.pipe_binding = pipe_binding
+        self.pipe_scopes = pipe_scopes
 
     def dedup_key(self):
         return (
             self.where_code,
+            self.where_uses_input,
             self.value_codes,
+            self.value_aliases,
             self.not_none_flags,
+            self.initial_line,
             self.prepare_first_lines,
             self.reduce_lines,
             self.row_code,
+            self.auto_bind_values,
+            self.eager_reduce_operands,
+            self.pipe_scopes,
         )
-
-
-class GuardScope(object):
-    """Tree node grouping reducers that share a prefix of guards."""
-
-    __slots__ = ["reducers", "children"]
-
-    def __init__(self):
-        self.reducers: List[ReducerRecord] = []
-        self.children: Dict[GuardKey, "GuardScope"] = {}
-
-
-class SharingPlan(object):
-    """Per-scope temporaries and resolved group_by signatures."""
-
-    __slots__ = ["temps", "signature_codes"]
-
-    def __init__(self, signature_codes: Optional[List[str]] = None):
-        self.temps: Dict[int, List[Tuple[str, BindingKey, str]]] = {}
-        self.signature_codes = signature_codes
-
-
-def build_guard_tree(records: Iterable[ReducerRecord]) -> GuardScope:
-    root = GuardScope()
-    for record in records:
-        node = root
-        for guard in record.guard_chain:
-            child = node.children.get(guard)
-            if child is None:
-                child = GuardScope()
-                node.children[guard] = child
-            node = child
-        node.reducers.append(record)
-    return root
-
-
-def collect_tmp_names(
-    records: Iterable[ReducerRecord],
-    extra_names: Iterable[str] = (),
-    signature_codes: Iterable[str] = (),
-) -> Set[str]:
-    names: Set[str] = set(extra_names)
-    for sig_code in signature_codes:
-        names.update(_TMP_NAME_RE.findall(sig_code))
-    for record in records:
-        if record.where_code is not None:
-            names.update(_TMP_NAME_RE.findall(record.where_code))
-        for code in record.value_codes:
-            names.update(_TMP_NAME_RE.findall(code))
-        names.update(_TMP_NAME_RE.findall(record.row_code))
-        if record.pipe_binding is not None:
-            names.update(_TMP_NAME_RE.findall(record.pipe_binding[2]))
-        for line in record.prepare_first_lines:
-            names.update(_TMP_NAME_RE.findall(line))
-        for line in record.reduce_lines:
-            names.update(_TMP_NAME_RE.findall(line))
-    return names
-
-
-def count_reducer_nodes(node: GuardScope) -> int:
-    total = 1 if node.reducers else 0
-    for child in node.children.values():
-        total += count_reducer_nodes(child)
-    return total
-
-
-def _record_usage(record: ReducerRecord, with_init: bool) -> BlockSharing:
-    if with_init:
-        reduce_empty = not record.reduce_lines
-        init_eager, init_weights = record.init_sharing
-        reduce_eager, reduce_weights = record.reduce_sharing
-        eager = tuple(
-            bool(ie and not reduce_empty and re_)
-            for ie, re_ in zip(init_eager, reduce_eager)
-        )
-        weights = tuple(
-            max(iw, rw) for iw, rw in zip(init_weights, reduce_weights)
-        )
-        return eager, weights
-    return record.reduce_sharing
-
-
-def plan_sharing(
-    root: GuardScope,
-    with_init: bool,
-    signature_items: Optional[List[Tuple[BindingKey, str, bool]]] = None,
-    forbidden_names: Iterable[str] = (),
-) -> SharingPlan:
-    """Bind repeated eager expressions into per-scope temporaries."""
-    plan = SharingPlan()
-    used_names: Set[str] = set(forbidden_names)
-    non_bindable: Set[BindingKey] = set()
-    usage_by_record: Dict[int, BlockSharing] = {}
-    subtree_counts: Dict[int, Dict[BindingKey, int]] = {}
-
-    def _collect_counts(scope: GuardScope) -> Dict[BindingKey, int]:
-        counts: Dict[BindingKey, int] = {}
-        for record in scope.reducers:
-            usage = _record_usage(record, with_init)
-            usage_by_record[id(record)] = usage
-            _, weights = usage
-            if record.where_key is not None and not record.where_bindable:
-                non_bindable.add(record.where_key)
-            for key, bindable, weight in zip(
-                record.value_keys,
-                record.value_bindable,
-                weights,
-            ):
-                if not bindable:
-                    non_bindable.add(key)
-                if weight > 0:
-                    counts[key] = counts.get(key, 0) + weight
-        for guard, child in scope.children.items():
-            if guard[0] != "bind":
-                guard_key = guard[1]
-                counts[guard_key] = counts.get(guard_key, 0) + 1
-            for key, cnt in _collect_counts(child).items():
-                counts[key] = counts.get(key, 0) + cnt
-        subtree_counts[id(scope)] = counts
-        return counts
-
-    root_counts = _collect_counts(root)
-    if signature_items is not None:
-        for sig_key, _, sig_bindable in signature_items:
-            if not sig_bindable:
-                non_bindable.add(sig_key)
-            root_counts[sig_key] = root_counts.get(sig_key, 0) + 1
-
-    tmp_index = 0
-
-    def _next_tmp() -> str:
-        nonlocal tmp_index
-        while True:
-            name = "_tmp{}_".format(tmp_index)
-            tmp_index += 1
-            if name not in used_names:
-                return name
-
-    active_bindings: Dict[BindingKey, str] = {}
-
-    def _bind_scope(scope: GuardScope) -> None:
-        eager_candidates: List[Tuple[BindingKey, str]] = []
-        if scope is root and signature_items is not None:
-            for sig_key, sig_code, _ in signature_items:
-                eager_candidates.append((sig_key, sig_code))
-        for record in scope.reducers:
-            eager, _ = usage_by_record[id(record)]
-            for key, code, is_eager in zip(
-                record.value_keys, record.value_codes, eager
-            ):
-                if is_eager:
-                    eager_candidates.append((key, code))
-        for guard in scope.children:
-            if guard[0] != "bind":
-                eager_candidates.append((guard[1], guard[2]))
-
-        scope_counts = subtree_counts[id(scope)]
-        local_temps: List[Tuple[str, BindingKey, str]] = []
-        for key, expr in eager_candidates:
-            if (
-                key in active_bindings
-                or key in non_bindable
-                or expr.isidentifier()
-            ):
-                continue
-            if scope_counts.get(key, 0) >= 2:
-                tmp_name = _next_tmp()
-                local_temps.append((tmp_name, key, expr))
-                active_bindings[key] = tmp_name
-
-        if local_temps:
-            plan.temps[id(scope)] = local_temps
-        if scope is root and signature_items is not None:
-            plan.signature_codes = [
-                active_bindings.get(sig_key, sig_code)
-                for sig_key, sig_code, _ in signature_items
-            ]
-        for child in scope.children.values():
-            _bind_scope(child)
-        for _, key, _ in local_temps:
-            del active_bindings[key]
-
-    _bind_scope(root)
-    return plan

@@ -6,7 +6,6 @@ import pytest
 
 from convtools import conversion as c
 from convtools._base import LazyEscapedString, Namespace
-from convtools._utils import CODE_FORMATTING_AVAILABLE, format_code
 
 from .utils import get_code_str
 
@@ -1111,9 +1110,19 @@ def test_aggregate_reducers_reuse():
             ),
         }
     ).gen_converter(debug=False)
-    if CODE_FORMATTING_AVAILABLE:
-        code_str = format_code(get_code_str(converter))
-        assert code_str.count('row_["b"]') == 2
+    # Average(c.item("b")) reuses Sum(c.item("b")) and Count(c.item("b")),
+    # so 9 result entries use 8 accumulator slots rather than 10.
+    import ast as _ast
+
+    tree = _ast.parse(get_code_str(converter))
+    init_targets = [
+        len(stmt.targets)
+        for stmt in tree.body[0].body
+        if isinstance(stmt, _ast.Assign)
+        and isinstance(stmt.value, _ast.Name)
+        and stmt.value.id == "_none"
+    ]
+    assert init_targets == [8]
 
     data = [
         {"a": 1, "b": 2, "c": 3},

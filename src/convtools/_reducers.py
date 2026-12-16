@@ -43,12 +43,13 @@ from ._base import (
     ensure_conversion,
 )
 from ._reducer_sharing import (
-    BlockSharing,
-    PipeBinding,
+    PipeScope,
     ReducerRecord,
     is_pure_projection,
+    is_pure_where,
     is_trivial_sharing_expr,
 )
+from ._utils import PY_VERSION
 
 if TYPE_CHECKING:
     from ._aggregations import ReduceManager
@@ -101,106 +102,43 @@ def _substitute_names(code, name_to_placeholder):
     return "".join(parts)
 
 
-_EAGER_1 = ((True,), (1,))
-_EAGER_2 = ((True, True), (1, 1))
+_LABEL_MASK = (
+    BaseConversion.ContentTypes.NEW_LABEL
+    | BaseConversion.ContentTypes.LABEL_USAGE
+)
 
 
-def _default_block_sharing(lines, n_values) -> BlockSharing:
-    joined = "\n".join(lines)
-    return (
-        (False,) * n_values,
-        tuple(1 if f"%(value{i})s" in joined else 0 for i in range(n_values)),
-    )
+def _owner_is_builtin(cls, attr_name: str) -> bool:
+    for base in cls.__mro__:
+        if attr_name in base.__dict__:
+            return base.__module__ == __name__
+    return False
 
 
-def _count_block_sharing(
-    reducer, lines_init, lines_reduce, n_values
-):  # pylint: disable=unused-argument
-    block = ((False,) * n_values, (0,) * n_values)
-    return block, block
-
-
-def _sum_or_none_block_sharing(
-    reducer, lines_init, lines_reduce, n_values
-):  # pylint: disable=unused-argument
-    not_none = reducer.expressions[0].has_hint(
-        BaseConversion.OutputHints.NOT_NONE
-    )
-    return ((True,), (1,)), ((True,), (1 if not_none else 2,))
-
-
-def _array_sorted_block_sharing(
-    reducer, lines_init, lines_reduce, n_values
-):  # pylint: disable=unused-argument
-    init_weight = min(2, "\n".join(lines_init).count("%(value0)s"))
-    return ((True,), (init_weight,)), ((True,), (1,))
-
-
-def _row_comparison_block_sharing(
-    reducer, lines_init, lines_reduce, n_values
-):  # pylint: disable=unused-argument
-    if n_values == 1:
-        return ((True,), (2,)), ((True,), (2,))
-    return ((True, True), (1, 1)), ((True, False), (2, 1))
-
-
-def _dict_sum_or_none_block_sharing(
-    reducer, lines_init, lines_reduce, n_values
-):  # pylint: disable=unused-argument
-    not_none = reducer.expressions[1].has_hint(
-        BaseConversion.OutputHints.NOT_NONE
-    )
-    return ((True, True), (1, 1)), ((True, True), (2, 1 if not_none else 2))
-
-
-def _dict_count_block_sharing(
-    reducer, lines_init, lines_reduce, n_values
-):  # pylint: disable=unused-argument
-    if n_values == 1:
-        return ((True,), (1,)), ((True,), (2,))
-    return ((True, False), (1, 0)), ((True, False), (2, 0))
-
-
-def _reduce_block_sharing(reducer, lines_init, lines_reduce, n_values):
-    if isinstance(reducer.to_call_with_2_args, NaiveConversion):
-        block = ((True,) * n_values, (1,) * n_values)
-        return block, block
-    return (
-        _default_block_sharing(lines_init, n_values),
-        _default_block_sharing(lines_reduce, n_values),
-    )
-
-
-def _resolve_block_sharing(
-    reducer, lines_init, lines_reduce, n_values, has_public_initial=False
-) -> Tuple[BlockSharing, BlockSharing]:
-    entry = type(reducer).__dict__.get("_block_sharing")
+def _can_use_single_agg_comp(reducer: "BaseReducer") -> bool:
     if (
-        entry is not None
-        and "prepare_first_lines" not in reducer.__dict__
-        and "reduce_lines" not in reducer.__dict__
-    ):
-        init_sharing, reduce_sharing = (
-            entry(reducer, lines_init, lines_reduce, n_values)
-            if callable(entry)
-            else entry
+        isinstance(reducer.default, _None)
+        or reducer.default.contents
+        & (
+            BaseConversion.ContentTypes.FUNCTION_OF_INPUT
+            | BaseConversion.ContentTypes.HIDDEN_INPUT_USAGE
         )
-        if has_public_initial:
-            init_sharing = reduce_sharing
-        return init_sharing, reduce_sharing
-    reduce_sharing = _default_block_sharing(lines_reduce, n_values)
-    init_sharing = (
-        reduce_sharing
-        if has_public_initial
-        else _default_block_sharing(lines_init, n_values)
-    )
-    return init_sharing, reduce_sharing
+        != 0
+    ):
+        return False
+    if not isinstance(reducer.where, _None) and any(
+        expr is reducer.where for expr in reducer.expressions
+    ):
+        return False
+    return True
 
 
-def _call_if_callable_naive(conv: BaseConversion) -> BaseConversion:
-    if isinstance(conv, NaiveConversion) and callable(conv.value):
-        conv = conv.call()
-    return conv
+def _dict_assign_reduce_lines(reducer: "BaseDictReducer") -> Tuple[str, ...]:
+    if is_pure_projection(reducer.expressions[0]) and is_pure_projection(
+        reducer.expressions[1]
+    ):
+        return ("%(result)s[%(value0)s] = %(value1)s",)
+    return ("%(result)s.__setitem__(%(value0)s, %(value1)s)",)
 
 
 class BaseReducer(BaseConversion):
@@ -271,7 +209,7 @@ class BaseReducer(BaseConversion):
             if isinstance(initial, NaiveConversion) and callable(
                 initial.value
             ):
-                initial = _call_if_callable_naive(initial)
+                initial = initial.call()
                 self.owns_accumulator = True
 
             # a caller-passed initial (or a class initial with no class
@@ -288,7 +226,9 @@ class BaseReducer(BaseConversion):
         if default is _none:
             raise ValueError("default is not provided")
 
-        default = _call_if_callable_naive(self.ensure_conversion(default))
+        default = self.ensure_conversion(default)
+        if isinstance(default, NaiveConversion) and callable(default.value):
+            default = default.call()
 
         return default, initial
 
@@ -314,37 +254,26 @@ class BaseReducer(BaseConversion):
             )
         return managers[-1]
 
-    def _resolve_pipe_binding(
-        self,
-        reduce_manager: "ReduceManager",
-        loop_code_input: str,
-        uses_input: bool,
-        ctx,
-    ) -> Tuple[Optional[PipeBinding], str]:
-        if (
-            not uses_input
-            or loop_code_input == reduce_manager.var_row
-            or loop_code_input.isidentifier()
-        ):
-            return None, loop_code_input
-        pipe_var = reduce_manager.get_pipe_var(
-            id(self), loop_code_input, self, ctx
-        )
-        return (object(), pipe_var, loop_code_input), pipe_var
-
     def _compile_where(
         self,
         reduce_manager: "ReduceManager",
         expr_input: str,
+        is_root_row: bool,
         ctx,
-    ) -> Tuple[Optional[str], bool, bool]:
+    ) -> Tuple[Optional[str], bool, bool, bool]:
         if isinstance(self.where, _None):
-            return None, False, False
+            return None, False, False, False
         with reduce_manager.label_scope():
             where_code = self.where.gen_code_and_update_ctx(expr_input, ctx)
+        where_uses_input = (
+            expr_input in where_code
+            if expr_input in reduce_manager.pipe_scope_by_var
+            else _conversion_uses_input(self.where)
+        )
         return (
             where_code,
-            is_pure_projection(self.where),
+            is_root_row and is_pure_where(self.where),
+            where_uses_input,
             not is_trivial_sharing_expr(self.where, where_code),
         )
 
@@ -353,50 +282,104 @@ class BaseReducer(BaseConversion):
         reduce_manager: "ReduceManager",
         compiled_expressions: Sequence[BaseConversion],
         expr_input: str,
-        active_weights: Sequence[int],
         where_code: Optional[str],
+        where_bindable: bool,
+        not_none_flags: List[bool],
+        prepare_first_lines: Tuple[str, ...],
+        reduce_lines: Tuple[str, ...],
+        share_same_object_operands: bool,
         ctx,
-    ) -> Tuple[List[str], List[bool], List[bool]]:
-        active_compiled_by_id: Dict[int, str] = {}
+    ) -> Tuple[List[str], List[bool], List[bool], List[int], Optional[int]]:
         value_codes: List[str] = []
         value_is_projection: List[bool] = []
         value_bindable: List[bool] = []
+        value_aliases: List[int] = list(range(len(compiled_expressions)))
+
+        exact_where_idx: Optional[int] = None
+        if where_code is not None:
+            for i, expr in enumerate(compiled_expressions):
+                if expr is self.where and not (
+                    expr.contents & BaseConversion.ContentTypes.NEW_LABEL
+                ):
+                    exact_where_idx = i
+                    break
+        where_shared_value_index: Optional[int] = (
+            exact_where_idx
+            if exact_where_idx is not None and where_bindable
+            else None
+        )
+
         for index, expression in enumerate(compiled_expressions):
             no_new_label = not (
                 expression.contents & BaseConversion.ContentTypes.NEW_LABEL
             )
-            reused_code = None
-            if (
-                where_code is not None
-                and expression is self.where
+            if index == exact_where_idx:
+                expression_code = cast(str, where_code)
+            elif (
+                index == 1
+                and expression is compiled_expressions[0]
                 and no_new_label
+                and (
+                    share_same_object_operands
+                    or (
+                        not_none_flags[1]
+                        and not any(
+                            "%(value1)s" in line
+                            for line in prepare_first_lines
+                        )
+                        and not any(
+                            "%(value1)s" in line for line in reduce_lines
+                        )
+                    )
+                )
             ):
-                reused_code = where_code
-            elif active_weights[index] == 0 and no_new_label:
-                reused_code = active_compiled_by_id.get(id(expression))
-            if reused_code is not None:
-                expression_code = reused_code
+                expression_code = value_codes[0]
+                value_aliases[1] = 0
+                if not_none_flags[1] and not not_none_flags[0]:
+                    not_none_flags[0] = True
+                    not_none_flags[1] = False
             else:
                 with reduce_manager.label_scope():
                     expression_code = expression.gen_code_and_update_ctx(
                         expr_input, ctx
                     )
-                if active_weights[index] > 0 and no_new_label:
-                    active_compiled_by_id.setdefault(
-                        id(expression), expression_code
-                    )
+                if (
+                    exact_where_idx is None
+                    and where_code is not None
+                    and where_bindable
+                    and where_shared_value_index is None
+                    and no_new_label
+                    and expression_code == where_code
+                    and not isinstance(self.where, _None)
+                    and is_pure_projection(expression)
+                    and is_pure_projection(self.where)
+                ):
+                    where_shared_value_index = index
             value_codes.append(expression_code)
             value_is_projection.append(is_pure_projection(expression))
             value_bindable.append(
                 not is_trivial_sharing_expr(expression, expression_code)
             )
-        return value_codes, value_is_projection, value_bindable
+
+        if where_shared_value_index is not None:
+            shared_canonical = value_aliases[where_shared_value_index]
+            for k, alias in enumerate(value_aliases):
+                if alias == shared_canonical:
+                    not_none_flags[k] = False
+
+        return (
+            value_codes,
+            value_is_projection,
+            value_bindable,
+            value_aliases,
+            where_shared_value_index,
+        )
 
     def _is_structural_dedup_eligible(
         self,
         is_root_row: bool,
         where_code: Optional[str],
-        where_is_projection: bool,
+        where_is_pure: bool,
         value_is_projection: Sequence[bool],
     ) -> bool:
         return (
@@ -405,22 +388,17 @@ class BaseReducer(BaseConversion):
             and "reduce_lines" not in self.__dict__
             and isinstance(self.initial, _None)
             and is_root_row
-            and (where_code is None or where_is_projection)
+            and (where_code is None or where_is_pure)
             and all(value_is_projection)
         )
 
     def _compile_default(
         self,
         reduce_manager: "ReduceManager",
-        fallback_default: Optional[BaseConversion],
         ctx,
     ) -> str:
-        default_conv = (
-            fallback_default
-            if fallback_default is not None
-            else cast(BaseConversion, self.default)
-        )
-        with reduce_manager.label_scope():
+        default_conv = cast(BaseConversion, self.default)
+        with reduce_manager.clear_input_remap(), reduce_manager.label_scope():
             return default_conv.gen_code_and_update_ctx(
                 reduce_manager.var_row, ctx
             )
@@ -433,35 +411,60 @@ class BaseReducer(BaseConversion):
             (This if post_conversion is None else post_conversion),
         ).gen_code_and_update_ctx(new_code_input, ctx)
 
-    def gen_code_and_update_ctx(self, code_input, ctx) -> str:
-        return self._gen_with_default(code_input, None, ctx)
+    def _has_loop_labels(
+        self, compiled_expressions: Sequence[BaseConversion]
+    ) -> bool:
+        if not (self.contents & _LABEL_MASK):
+            return False
+        if not isinstance(self.where, _None) and (
+            self.where.contents & _LABEL_MASK
+        ):
+            return True
+        if not isinstance(self.initial, _None) and (
+            self.initial.contents & _LABEL_MASK
+        ):
+            return True
+        if any(expr.contents & _LABEL_MASK for expr in compiled_expressions):
+            return True
+        for attr in ("key", "reverse", "to_call_with_2_args"):
+            conv = getattr(self, attr, None)
+            if isinstance(conv, BaseConversion) and (
+                conv.contents & _LABEL_MASK
+            ):
+                return True
+        return False
 
-    def _gen_with_default(
-        self,
-        code_input,
-        fallback_default: Optional[BaseConversion],
-        ctx,
-    ) -> str:
+    def gen_code_and_update_ctx(self, code_input, ctx) -> str:
         reduce_manager = self._get_reduce_manager(ctx)
         loop_code_input = reduce_manager.resolve_loop_input(code_input)
         is_root_row = loop_code_input == reduce_manager.var_row
 
         compiled_expressions = self._get_compiled_expressions()
+        memo_key: Optional[Tuple[Any, ...]] = None
+        if not self._has_loop_labels(compiled_expressions):
+            memo_key = (
+                id(self),
+                loop_code_input,
+                reduce_manager._pipe_scope_ctx_key(ctx),
+            )
+            cached_slot = reduce_manager.reducer_slot_memo.get(memo_key)
+            if cached_slot is not None:
+                default_code = self._compile_default(reduce_manager, ctx)
+                return self._gen_result_code(cached_slot, default_code, ctx)
         works_with_not_none_only = self.get_option(
             "works_with_not_none_only", ctx
         )
-        not_none_flags = tuple(
+        not_none_flags = [
             bool(works_with_not_none_only[index])
             and not expression.has_hint(BaseConversion.OutputHints.NOT_NONE)
             for index, expression in enumerate(compiled_expressions)
-        )
-        n_values = len(compiled_expressions)
+        ]
         reduce_lines = tuple(self.get_option("reduce_lines", ctx) or ())
         has_public_initial = (
             not isinstance(self.initial, _None) and self.internals_are_public
         )
         if has_public_initial:
-            prepare_first_lines: Tuple[str, ...] = ()
+            prepare_first_lines = reduce_lines
         else:
             prepare_first_lines = tuple(
                 self.get_option("prepare_first_lines", ctx) or ()
@@ -472,94 +475,124 @@ class BaseReducer(BaseConversion):
                     "(prepare_first_lines); every reducer must initialize "
                     "its result on the first row"
                 )
-        init_sharing, reduce_sharing = _resolve_block_sharing(
-            self,
-            prepare_first_lines,
-            reduce_lines,
-            n_values,
-            has_public_initial=has_public_initial,
-        )
 
-        uses_input = (
-            (
-                not isinstance(self.where, _None)
-                and _conversion_uses_input(self.where)
+        auto_bind_values = (
+            not (
+                isinstance(self, Reduce)
+                and isinstance(self.to_call_with_2_args, InlineExpr)
             )
-            or any(
-                _conversion_uses_input(expr)
-                and (
-                    not_none_flags[i]
-                    or init_sharing[1][i] > 0
-                    or reduce_sharing[1][i] > 0
-                )
-                for i, expr in enumerate(compiled_expressions)
-            )
-            or (
+            and "prepare_first_lines" not in self.__dict__
+            and "reduce_lines" not in self.__dict__
+            and (
                 has_public_initial
-                and not isinstance(self.initial, _None)
-                and _conversion_uses_input(self.initial)
+                or _owner_is_builtin(type(self), "prepare_first_lines")
             )
-            or any("%(row)s" in line for line in prepare_first_lines)
-            or any("%(row)s" in line for line in reduce_lines)
+            and _owner_is_builtin(type(self), "reduce_lines")
         )
-        pipe_binding, expr_input = self._resolve_pipe_binding(
-            reduce_manager, loop_code_input, uses_input, ctx
+        eager_reduce_operands = (
+            type(self).__dict__.get("_eager_reduce_operands", ())
+            if auto_bind_values
+            else ()
+        )
+        share_same_object_operands = (
+            bool(type(self).__dict__.get("_SHARE_SAME_OBJECT_OPERANDS", False))
+            and "prepare_first_lines" not in self.__dict__
+            and "reduce_lines" not in self.__dict__
         )
 
         # each reducer argument is its own label scope (user arguments
         # compiled by option callables, e.g. ArraySorted key, open their
         # own); anything else compiled here reads as outer
-        where_code, where_is_projection, where_bindable = self._compile_where(
-            reduce_manager, expr_input, ctx
-        )
-        active_weights = [
-            max(iw, rw) for iw, rw in zip(init_sharing[1], reduce_sharing[1])
-        ]
-        value_codes, value_is_projection, value_bindable = (
-            self._compile_values(
-                reduce_manager,
-                compiled_expressions,
-                expr_input,
-                active_weights,
-                where_code,
-                ctx,
+        where_code, where_is_pure, where_uses_input, where_bindable = (
+            self._compile_where(
+                reduce_manager, loop_code_input, is_root_row, ctx
             )
         )
+        (
+            value_codes,
+            value_is_projection,
+            value_bindable,
+            value_aliases,
+            where_shared_value_index,
+        ) = self._compile_values(
+            reduce_manager,
+            compiled_expressions,
+            loop_code_input,
+            where_code,
+            where_bindable,
+            not_none_flags,
+            prepare_first_lines,
+            reduce_lines,
+            share_same_object_operands,
+            ctx,
+        )
 
+        initial_code: Optional[str] = None
+        initial_line: Optional[str] = None
         if has_public_initial:
             with reduce_manager.label_scope():
                 initial_code = cast(
                     BaseConversion, self.initial
-                ).gen_code_and_update_ctx(expr_input, ctx)
-            prepare_first_lines = (
-                "%(result)s = {}".format(initial_code.replace("%", "%%")),
-                *reduce_lines,
+                ).gen_code_and_update_ctx(loop_code_input, ctx)
+            initial_line = "%(result)s = {}".format(
+                initial_code.replace("%", "%%")
             )
 
+        pipe_scopes: Tuple[PipeScope, ...] = ()
+        if loop_code_input in reduce_manager.pipe_scope_by_var:
+            uses_pipe = (
+                (where_code is not None and where_uses_input)
+                or any(
+                    loop_code_input in value_codes[i]
+                    and (
+                        not_none_flags[i]
+                        or any(
+                            "%(value{})s".format(i) in line
+                            for line in prepare_first_lines
+                        )
+                        or any(
+                            "%(value{})s".format(i) in line
+                            for line in reduce_lines
+                        )
+                    )
+                    for i in range(len(value_codes))
+                )
+                or (
+                    initial_code is not None
+                    and loop_code_input in initial_code
+                )
+                or any("%(row)s" in line for line in prepare_first_lines)
+                or any("%(row)s" in line for line in reduce_lines)
+            )
+            if uses_pipe:
+                pipe_scopes = reduce_manager.get_pipe_chain(loop_code_input)
+
         structural_dedup_eligible = self._is_structural_dedup_eligible(
-            is_root_row, where_code, where_is_projection, value_is_projection
+            is_root_row, where_code, where_is_pure, value_is_projection
         )
         record = ReducerRecord(
             where_code=where_code,
-            where_is_projection=where_is_projection,
-            where_bindable=where_bindable,
+            where_is_pure=where_is_pure,
+            where_uses_input=where_uses_input,
+            where_shared_value_index=where_shared_value_index,
             value_codes=tuple(value_codes),
-            value_is_projection=tuple(value_is_projection),
             value_bindable=tuple(value_bindable),
-            not_none_flags=not_none_flags,
+            value_aliases=tuple(value_aliases),
+            not_none_flags=tuple(not_none_flags),
+            initial_line=initial_line,
             prepare_first_lines=prepare_first_lines,
             reduce_lines=reduce_lines,
-            row_code=expr_input,
-            init_sharing=init_sharing,
-            reduce_sharing=reduce_sharing,
+            row_code=loop_code_input,
+            auto_bind_values=auto_bind_values,
+            eager_reduce_operands=eager_reduce_operands,
             structural_dedup_eligible=structural_dedup_eligible,
             dedup_identity=id(self),
-            pipe_binding=pipe_binding,
+            pipe_scopes=pipe_scopes,
         )
         new_code_input = reduce_manager.add_reducer_code(record)
-        default_code = self._compile_default(
-            reduce_manager, fallback_default, ctx
-        )
+        if memo_key is not None:
+            reduce_manager.reducer_slot_memo[memo_key] = new_code_input
+        default_code = self._compile_default(reduce_manager, ctx)
         return self._gen_result_code(new_code_input, default_code, ctx)
 
     def get_single_agg_reduction(self):
@@ -631,25 +664,50 @@ class SumReducer(SingleExpressionReducer):
     default = NaiveConversion(0)
     internals_are_public = True
     works_with_not_none_only = (False,)
-    _block_sharing = (_EAGER_1, _EAGER_1)
     _structural_dedup = True
 
+    @staticmethod
+    def _sum_templates(
+        not_none: bool, owns_accumulator: bool = False
+    ) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+        prepare = (
+            ("%(result)s = %(value0)s",)
+            if not_none
+            else ("%(result)s = %(value0)s or 0",)
+        )
+        if owns_accumulator:
+            reduce_ = (
+                ("%(result)s += %(value0)s",)
+                if not_none
+                else ("%(result)s += %(value0)s or 0",)
+            )
+        else:
+            reduce_ = (
+                ("%(result)s = %(result)s + %(value0)s",)
+                if not_none
+                else ("%(result)s = %(result)s + (%(value0)s or 0)",)
+            )
+        return prepare, reduce_
+
     def prepare_first_lines(self, ctx):  # pylint: disable=unused-argument
-        if self.expressions[0].has_hint(BaseConversion.OutputHints.NOT_NONE):
-            return ("%(result)s = %(value0)s",)
-        return ("%(result)s = %(value0)s or 0",)
+        return self._sum_templates(
+            bool(
+                self.expressions[0].has_hint(
+                    BaseConversion.OutputHints.NOT_NONE
+                )
+            ),
+            self.owns_accumulator,
+        )[0]
 
     def reduce_lines(self, ctx):  # pylint: disable=unused-argument
-        not_none = self.expressions[0].has_hint(
-            BaseConversion.OutputHints.NOT_NONE
-        )
-        if self.owns_accumulator:
-            if not_none:
-                return ("%(result)s += %(value0)s",)
-            return ("%(result)s += %(value0)s or 0",)
-        if not_none:
-            return ("%(result)s = %(result)s + %(value0)s",)
-        return ("%(result)s = %(result)s + (%(value0)s or 0)",)
+        return self._sum_templates(
+            bool(
+                self.expressions[0].has_hint(
+                    BaseConversion.OutputHints.NOT_NONE
+                )
+            ),
+            self.owns_accumulator,
+        )[1]
 
 
 class SumOrNoneReducer(SingleExpressionReducer):
@@ -659,7 +717,6 @@ class SumOrNoneReducer(SingleExpressionReducer):
     internals_are_public = True
     works_with_not_none_only = (False,)
     prepare_first_lines = ("%(result)s = %(value0)s",)
-    _block_sharing = _sum_or_none_block_sharing
     _structural_dedup = True
 
     def reduce_lines(self, ctx):  # pylint: disable=unused-argument
@@ -699,7 +756,6 @@ class MaxReducer(_ComparisonReducer):
     """Find maximum value, skips None."""
 
     comparison_op = "<"
-    _block_sharing = (_EAGER_1, ((True,), (2,)))
     _structural_dedup = True
 
 
@@ -707,7 +763,6 @@ class MinReducer(_ComparisonReducer):
     """Find minimum value, skips None."""
 
     comparison_op = ">"
-    _block_sharing = (_EAGER_1, ((True,), (2,)))
     _structural_dedup = True
 
 
@@ -723,7 +778,6 @@ class CountReducer(OptionalExpressionReducer):
     internals_are_public = True
     prepare_first_lines = ("%(result)s = 1",)
     reduce_lines = ("%(result)s += 1",)
-    _block_sharing = _count_block_sharing
     _structural_dedup = True
 
     def works_with_not_none_only(self, ctx):  # pylint: disable=unused-argument
@@ -741,7 +795,6 @@ class CountDistinctReducer(SingleExpressionReducer):
     prepare_first_lines = ("%(result)s = {%(value0)s}",)
     reduce_lines = ("%(result)s.add(%(value0)s)",)
     post_conversion = CallFunc(len, This)
-    _block_sharing = (_EAGER_1, _EAGER_1)
     _structural_dedup = True
 
 
@@ -751,7 +804,6 @@ class FirstReducer(SingleExpressionReducer):
     works_with_not_none_only = (False,)
     prepare_first_lines = ("%(result)s = %(value0)s",)
     reduce_lines = ()
-    _block_sharing = (_EAGER_1, ((False,), (0,)))
     _structural_dedup = True
 
 
@@ -761,7 +813,6 @@ class LastReducer(SingleExpressionReducer):
     works_with_not_none_only = (False,)
     prepare_first_lines = ("%(result)s = %(value0)s",)
     reduce_lines = ("%(result)s = %(value0)s",)
-    _block_sharing = (_EAGER_1, _EAGER_1)
     _structural_dedup = True
 
 
@@ -771,7 +822,6 @@ class FirstNReducer(SingleExpressionReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False,)
-    _block_sharing = (_EAGER_1, ((False,), (1,)))
 
     def __init__(self, n: int, expr, *args, **kwargs):
         if not isinstance(n, int):
@@ -796,7 +846,6 @@ class LastNReducer(SingleExpressionReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False,)
-    _block_sharing = (_EAGER_1, _EAGER_1)
     _structural_dedup = True
 
     def __init__(self, n: int, expr, *args, **kwargs):
@@ -854,7 +903,6 @@ class MaxRowReducer(_RowComparisonReducer):
     """Return a row with a max value of an argument."""
 
     comparison_op = "<"
-    _block_sharing = _row_comparison_block_sharing
     _structural_dedup = True
 
 
@@ -862,7 +910,6 @@ class MinRowReducer(_RowComparisonReducer):
     """Return a row with a min value of an argument."""
 
     comparison_op = ">"
-    _block_sharing = _row_comparison_block_sharing
     _structural_dedup = True
 
 
@@ -874,17 +921,9 @@ class ArrayReducer(SingleExpressionReducer):
     works_with_not_none_only = (False,)
     prepare_first_lines = ("%(result)s = [%(value0)s]",)
     reduce_lines = ("%(result)s.append(%(value0)s)",)
-    _block_sharing = (_EAGER_1, _EAGER_1)
 
     def get_single_agg_reduction(self):
-        if (
-            self.default.contents
-            & (
-                BaseConversion.ContentTypes.FUNCTION_OF_INPUT
-                | BaseConversion.ContentTypes.HIDDEN_INPUT_USAGE
-            )
-            == 0
-        ):
+        if _can_use_single_agg_comp(self):
             return ListComp(self.expressions[0], self.where, This).or_(
                 self.default
             )
@@ -1046,7 +1085,6 @@ class ArraySortedReducer(SingleExpressionReducer):
     works_with_not_none_only = (False,)
     reduce_lines = ("%(result)s.append(%(value0)s)",)
     post_conversion: Any = This.call_method("get")
-    _block_sharing = _array_sorted_block_sharing
 
     def __init__(self, *args, key=None, reverse=False, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1075,7 +1113,6 @@ class ArrayDistinctReducer(SingleExpressionReducer):
     prepare_first_lines = ("%(result)s = { %(value0)s: None }",)
     reduce_lines = ("%(result)s[%(value0)s] = None",)
     post_conversion = This.as_type(list)
-    _block_sharing = (_EAGER_1, _EAGER_1)
     _structural_dedup = True
 
 
@@ -1088,7 +1125,6 @@ class VarianceReducer(SingleExpressionReducer):
     prepare_first_lines = ("%(result)s = WelfordAccumulator(%(value0)s)",)
     reduce_lines = ("%(result)s.update(%(value0)s)",)
     post_conversion = This.call_method("get_variance")
-    _block_sharing = (_EAGER_1, _EAGER_1)
     _structural_dedup = True
 
 
@@ -1101,7 +1137,6 @@ class PopulationVarianceReducer(SingleExpressionReducer):
     prepare_first_lines = ("%(result)s = WelfordAccumulator(%(value0)s)",)
     reduce_lines = ("%(result)s.update(%(value0)s)",)
     post_conversion = This.call_method("get_population_variance")
-    _block_sharing = (_EAGER_1, _EAGER_1)
     _structural_dedup = True
 
 
@@ -1130,7 +1165,7 @@ class CovarianceReducer(BaseDictReducer):
     )
     reduce_lines = ("%(result)s.update(%(value0)s, %(value1)s)",)
     post_conversion = This.call_method("get_covariance")
-    _block_sharing = (_EAGER_2, _EAGER_2)
+    _SHARE_SAME_OBJECT_OPERANDS = True
     _structural_dedup = True
 
 
@@ -1145,7 +1180,7 @@ class CorrelationReducer(BaseDictReducer):
     )
     reduce_lines = ("%(result)s.update(%(value0)s, %(value1)s)",)
     post_conversion = This.call_method("get_correlation")
-    _block_sharing = (_EAGER_2, _EAGER_2)
+    _SHARE_SAME_OBJECT_OPERANDS = True
     _structural_dedup = True
 
 
@@ -1160,8 +1195,9 @@ class DictReducer(BaseDictReducer):
     internals_are_public = False
     works_with_not_none_only = (False, False)
     prepare_first_lines = ("%(result)s = { %(value0)s: %(value1)s }",)
-    reduce_lines = ("%(result)s[%(value0)s] = %(value1)s",)
-    _block_sharing = (_EAGER_2, _EAGER_2)
+
+    def reduce_lines(self, ctx):  # pylint: disable=unused-argument
+        return _dict_assign_reduce_lines(self)
 
 
 lock_default_dict_conversion = InlineExpr(
@@ -1185,7 +1221,6 @@ class DictArrayReducer(BaseDictReducer):
     )
     reduce_lines = ("%(result)s[%(value0)s].append(%(value1)s)",)
     post_conversion = lock_default_dict_conversion
-    _block_sharing = (_EAGER_2, _EAGER_2)
 
 
 class DictArrayDistinctReducer(BaseDictReducer):
@@ -1206,7 +1241,6 @@ class DictArrayDistinctReducer(BaseDictReducer):
     post_conversion = InlineExpr(
         "{{k_: list(v_) for k_, v_ in {}.items()}}"
     ).pass_args(This)
-    _block_sharing = (_EAGER_2, _EAGER_2)
     _structural_dedup = True
 
 
@@ -1222,11 +1256,9 @@ class DictSumReducer(BaseDictReducer):
     internals_are_public = False
     works_with_not_none_only = (False, False)
     prepare_first_lines = (
-        "%(result)s = defaultdict(int)",
-        "%(result)s[%(value0)s] = %(value1)s or 0",
+        "%(result)s = defaultdict(int, { %(value0)s: %(value1)s or 0 })",
     )
     post_conversion = lock_default_dict_conversion
-    _block_sharing = (_EAGER_2, ((True, True), (2, 1)))
 
     def reduce_lines(self, ctx):  # pylint: disable=unused-argument
         if self.expressions[1].has_hint(BaseConversion.OutputHints.NOT_NONE):
@@ -1251,11 +1283,10 @@ class DictSumOrNoneReducer(BaseDictReducer):
     internals_are_public = False
     works_with_not_none_only = (False, False)
     prepare_first_lines = (
-        "%(result)s = defaultdict(int)",
-        "%(result)s[%(value0)s] = %(value1)s",
+        "%(result)s = defaultdict(int, { %(value0)s: %(value1)s })",
     )
     post_conversion = lock_default_dict_conversion
-    _block_sharing = _dict_sum_or_none_block_sharing
+    _eager_reduce_operands = (0,)
 
     def reduce_lines(self, ctx):  # pylint: disable=unused-argument
         if self.expressions[1].has_hint(BaseConversion.OutputHints.NOT_NONE):
@@ -1299,7 +1330,6 @@ class DictMaxReducer(_DictComparisonReducer):
     """
 
     comparison_op = ">"
-    _block_sharing = (_EAGER_2, ((True, True), (2, 2)))
 
 
 class DictMinReducer(_DictComparisonReducer):
@@ -1310,7 +1340,6 @@ class DictMinReducer(_DictComparisonReducer):
     """
 
     comparison_op = "<"
-    _block_sharing = (_EAGER_2, ((True, True), (2, 2)))
 
 
 class DictCountReducer(BaseDictReducer):
@@ -1331,7 +1360,6 @@ class DictCountReducer(BaseDictReducer):
         "else:",
         "    %(result)s[%(value0)s] += 1",
     )
-    _block_sharing = _dict_count_block_sharing
 
     def check_expressions(self):
         BaseReducer.check_expressions(self)
@@ -1377,7 +1405,6 @@ class DictCountDistinctReducer(BaseDictReducer):
     post_conversion = InlineExpr(
         "{{ k_: len(v_) for k_, v_ in {}.items() }}"
     ).pass_args(This)
-    _block_sharing = (_EAGER_2, ((True, True), (2, 1)))
     _structural_dedup = True
 
     def works_with_not_none_only(self, ctx):  # pylint: disable=unused-argument
@@ -1401,7 +1428,6 @@ class DictFirstReducer(BaseDictReducer):
         "if %(value0)s not in %(result)s:",
         "    %(result)s[%(value0)s] = %(value1)s",
     )
-    _block_sharing = (_EAGER_2, ((True, False), (2, 1)))
 
 
 class DictLastReducer(BaseDictReducer):
@@ -1415,17 +1441,17 @@ class DictLastReducer(BaseDictReducer):
     internals_are_public = False
     works_with_not_none_only = (False, False)
     prepare_first_lines = ("%(result)s = { %(value0)s: %(value1)s }",)
-    reduce_lines = ("%(result)s[%(value0)s] = %(value1)s",)
-    _block_sharing = (_EAGER_2, _EAGER_2)
+
+    def reduce_lines(self, ctx):  # pylint: disable=unused-argument
+        return _dict_assign_reduce_lines(self)
 
     def get_single_agg_reduction(self):
-        if (
-            self.default.contents
-            & (
-                BaseConversion.ContentTypes.FUNCTION_OF_INPUT
-                | BaseConversion.ContentTypes.HIDDEN_INPUT_USAGE
+        if _can_use_single_agg_comp(self) and (
+            PY_VERSION >= (3, 8)
+            or (
+                is_pure_projection(self.expressions[0])
+                and is_pure_projection(self.expressions[1])
             )
-            == 0
         ):
             return DictComp(
                 self.expressions[0], self.expressions[1], self.where, This
@@ -1442,7 +1468,6 @@ class DictFirstNReducer(BaseDictReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
-    _block_sharing = (_EAGER_2, ((True, False), (2, 1)))
 
     def __init__(self, n: int, key_expr, value_expr, *args, **kwargs):
         if not isinstance(n, int):
@@ -1474,7 +1499,6 @@ class DictLastNReducer(BaseDictReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
-    _block_sharing = (_EAGER_2, _EAGER_2)
     _structural_dedup = True
 
     def __init__(self, n: int, key_expr, value_expr, *args, **kwargs):
@@ -1518,7 +1542,7 @@ class WeightedAverageReducer(BaseDictReducer):
         "%(result)s[0] = %(result)s[0] + %(value0)s * %(value1)s",
         "%(result)s[1] = %(result)s[1] + %(value1)s",
     )
-    _block_sharing = (((True, True), (1, 2)), ((True, True), (1, 2)))
+    _SHARE_SAME_OBJECT_OPERANDS = True
 
     def _gen_result_code(self, new_code_input, default_code, ctx) -> str:
         return If(
@@ -1531,8 +1555,30 @@ class WeightedAverageReducer(BaseDictReducer):
         ).gen_code_and_update_ctx(new_code_input, ctx)
 
 
+class _AverageDefault(BaseConversion):
+    """Wrap reducer-containing Average defaults so BaseReducer allows them."""
+
+    self_content_type = (
+        BaseConversion.self_content_type
+        & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
+    )
+
+    def __init__(self, conversion: BaseConversion):
+        super().__init__()
+        self.conversion = self.ensure_conversion(conversion)
+        self.contents &= ~self.ContentTypes.REDUCER
+
+    def gen_code_and_update_ctx(self, code_input, ctx) -> str:
+        return self.conversion.gen_code_and_update_ctx(code_input, ctx)
+
+
 class _AverageReducer(SingleExpressionReducer):
-    """Unweighted mean rendered once into Sum + Count scalar slots."""
+    """Unweighted mean.
+
+    Splits into Sum + Count slots when structurally dedup-eligible so sibling
+    Sum/Count/Average reducers share accumulators; otherwise uses one
+    ``[sum, count]`` slot.
+    """
 
     default = NaiveConversion(None)
     internals_are_public = False
@@ -1541,129 +1587,160 @@ class _AverageReducer(SingleExpressionReducer):
     def __init__(self, value, default=None, where=None):
         super().__init__(value, default=default, where=where)
 
-    def _gen_with_default(
-        self,
-        code_input,
-        fallback_default: Optional[BaseConversion],
-        ctx,
-    ) -> str:
+    def gen_code_and_update_ctx(self, code_input, ctx) -> str:
         reduce_manager = self._get_reduce_manager(ctx)
         loop_code_input = reduce_manager.resolve_loop_input(code_input)
         is_root_row = loop_code_input == reduce_manager.var_row
         value = self.expressions[0]
 
-        uses_input = (
-            not isinstance(self.where, _None)
-            and _conversion_uses_input(self.where)
-        ) or _conversion_uses_input(value)
-        pipe_binding, expr_input = self._resolve_pipe_binding(
-            reduce_manager, loop_code_input, uses_input, ctx
-        )
-        where_code, where_is_projection, where_bindable = self._compile_where(
-            reduce_manager, expr_input, ctx
-        )
-        value_codes, value_is_projection, value_bindable = (
-            self._compile_values(
-                reduce_manager, (value,), expr_input, (1,), where_code, ctx
+        memo_key: Optional[Tuple[Any, ...]] = None
+        if not self._has_loop_labels((value,)):
+            memo_key = (
+                id(self),
+                loop_code_input,
+                reduce_manager._pipe_scope_ctx_key(ctx),
+            )
+            cached = reduce_manager.reducer_slot_memo.get(memo_key)
+            if cached is not None:
+                default_code = self._compile_default(reduce_manager, ctx)
+                if cached[0] == "split":
+                    _, sum_slot, count_slot = cached
+                    return If(
+                        EscapedString(count_slot).is_not(
+                            EscapedString("_none")
+                        ),
+                        EscapedString(f"{sum_slot} / {count_slot}"),
+                        EscapedString(default_code),
+                    ).gen_code_and_update_ctx(code_input, ctx)
+                _, slot = cached
+                return If(
+                    EscapedString(slot).is_not(EscapedString("_none")),
+                    EscapedString(f"{slot}[0] / {slot}[1]"),
+                    EscapedString(default_code),
+                ).gen_code_and_update_ctx(code_input, ctx)
+
+        where_code, where_is_pure, where_uses_input, where_bindable = (
+            self._compile_where(
+                reduce_manager, loop_code_input, is_root_row, ctx
             )
         )
-        value_code = value_codes[0]
         value_not_none = bool(
             value.has_hint(BaseConversion.OutputHints.NOT_NONE)
         )
+        not_none_flags = [not value_not_none]
+        (
+            value_codes,
+            value_is_projection,
+            value_bindable,
+            value_aliases,
+            where_shared_value_index,
+        ) = self._compile_values(
+            reduce_manager,
+            (value,),
+            loop_code_input,
+            where_code,
+            where_bindable,
+            not_none_flags,
+            (),
+            (),
+            False,
+            ctx,
+        )
+        pipe_scopes: Tuple[PipeScope, ...] = ()
+        if loop_code_input in reduce_manager.pipe_scope_by_var and (
+            (where_code is not None and where_uses_input)
+            or (loop_code_input in value_codes[0])
+        ):
+            pipe_scopes = reduce_manager.get_pipe_chain(loop_code_input)
         structural_eligible = self._is_structural_dedup_eligible(
-            is_root_row, where_code, where_is_projection, value_is_projection
+            is_root_row, where_code, where_is_pure, value_is_projection
         )
-        paired_keys = None if structural_eligible else ((object(), 0),)
-        paired_where_token = (
-            object()
-            if where_code is not None
-            and not (is_root_row and where_is_projection)
-            else None
-        )
+        if structural_eligible:
+            sum_prepare, sum_reduce = SumReducer._sum_templates(value_not_none)
+            sum_record = ReducerRecord(
+                where_code=where_code,
+                where_is_pure=where_is_pure,
+                where_uses_input=where_uses_input,
+                where_shared_value_index=where_shared_value_index,
+                value_codes=tuple(value_codes),
+                value_bindable=tuple(value_bindable),
+                value_aliases=tuple(value_aliases),
+                not_none_flags=(False,),
+                initial_line=None,
+                prepare_first_lines=sum_prepare,
+                reduce_lines=sum_reduce,
+                row_code=loop_code_input,
+                auto_bind_values=True,
+                eager_reduce_operands=(),
+                structural_dedup_eligible=True,
+                dedup_identity=(id(self), "sum"),
+                pipe_scopes=pipe_scopes,
+            )
+            count_record = ReducerRecord(
+                where_code=where_code,
+                where_is_pure=where_is_pure,
+                where_uses_input=where_uses_input,
+                where_shared_value_index=where_shared_value_index,
+                value_codes=tuple(value_codes),
+                value_bindable=tuple(value_bindable),
+                value_aliases=tuple(value_aliases),
+                not_none_flags=tuple(not_none_flags),
+                initial_line=None,
+                prepare_first_lines=("%(result)s = 1",),
+                reduce_lines=("%(result)s += 1",),
+                row_code=loop_code_input,
+                auto_bind_values=True,
+                eager_reduce_operands=(),
+                structural_dedup_eligible=True,
+                dedup_identity=(id(self), "count"),
+                pipe_scopes=pipe_scopes,
+            )
+            sum_slot = reduce_manager.add_reducer_code(sum_record)
+            count_slot = reduce_manager.add_reducer_code(count_record)
+            if memo_key is not None:
+                reduce_manager.reducer_slot_memo[memo_key] = (
+                    "split",
+                    sum_slot,
+                    count_slot,
+                )
+            default_code = self._compile_default(reduce_manager, ctx)
+            return If(
+                EscapedString(count_slot).is_not(EscapedString("_none")),
+                EscapedString(f"{sum_slot} / {count_slot}"),
+                EscapedString(default_code),
+            ).gen_code_and_update_ctx(code_input, ctx)
 
-        sum_prepare = (
-            ("%(result)s = %(value0)s",)
-            if value_not_none
-            else ("%(result)s = %(value0)s or 0",)
-        )
-        sum_reduce = (
-            ("%(result)s = %(result)s + %(value0)s",)
-            if value_not_none
-            else ("%(result)s = %(result)s + (%(value0)s or 0)",)
-        )
-        sum_record = ReducerRecord(
+        avg_record = ReducerRecord(
             where_code=where_code,
-            where_is_projection=where_is_projection,
-            where_bindable=where_bindable,
-            value_codes=(value_code,),
-            value_is_projection=tuple(value_is_projection),
+            where_is_pure=where_is_pure,
+            where_uses_input=where_uses_input,
+            where_shared_value_index=where_shared_value_index,
+            value_codes=tuple(value_codes),
             value_bindable=tuple(value_bindable),
-            not_none_flags=(False,),
-            prepare_first_lines=sum_prepare,
-            reduce_lines=sum_reduce,
-            row_code=expr_input,
-            init_sharing=_EAGER_1,
-            reduce_sharing=_EAGER_1,
-            structural_dedup_eligible=structural_eligible,
-            dedup_identity=(id(self), "sum"),
-            paired_value_keys=paired_keys,
-            paired_where_token=paired_where_token,
-            pipe_binding=pipe_binding,
+            value_aliases=tuple(value_aliases),
+            not_none_flags=tuple(not_none_flags),
+            initial_line=None,
+            prepare_first_lines=("%(result)s = [%(value0)s, 1]",),
+            reduce_lines=(
+                "%(result)s[0] = %(result)s[0] + %(value0)s",
+                "%(result)s[1] += 1",
+            ),
+            row_code=loop_code_input,
+            auto_bind_values=True,
+            eager_reduce_operands=(),
+            structural_dedup_eligible=False,
+            dedup_identity=id(self),
+            pipe_scopes=pipe_scopes,
         )
-        count_record = ReducerRecord(
-            where_code=where_code,
-            where_is_projection=where_is_projection,
-            where_bindable=where_bindable,
-            value_codes=(value_code,),
-            value_is_projection=tuple(value_is_projection),
-            value_bindable=tuple(value_bindable),
-            not_none_flags=(not value_not_none,),
-            prepare_first_lines=("%(result)s = 1",),
-            reduce_lines=("%(result)s += 1",),
-            row_code=expr_input,
-            init_sharing=((False,), (0,)),
-            reduce_sharing=((False,), (0,)),
-            structural_dedup_eligible=structural_eligible,
-            dedup_identity=(id(self), "count"),
-            paired_value_keys=paired_keys,
-            paired_where_token=paired_where_token,
-            pipe_binding=pipe_binding,
-        )
-        sum_slot = reduce_manager.add_reducer_code(sum_record)
-        count_slot = reduce_manager.add_reducer_code(count_record)
-        default_code = self._compile_default(
-            reduce_manager, fallback_default, ctx
-        )
-
+        slot = reduce_manager.add_reducer_code(avg_record)
+        if memo_key is not None:
+            reduce_manager.reducer_slot_memo[memo_key] = ("single", slot)
+        default_code = self._compile_default(reduce_manager, ctx)
         return If(
-            EscapedString(count_slot).is_not(EscapedString("_none")),
-            EscapedString(f"{sum_slot} / {count_slot}"),
+            EscapedString(slot).is_not(EscapedString("_none")),
+            EscapedString(f"{slot}[0] / {slot}[1]"),
             EscapedString(default_code),
         ).gen_code_and_update_ctx(code_input, ctx)
-
-
-class _WithReducerDefault(BaseConversion):
-    """Wrap Average/WeightedAverage when default contains reducers."""
-
-    self_content_type = (
-        BaseConversion.self_content_type
-        & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
-    ) | BaseConversion.ContentTypes.NONE_USAGE
-
-    def __init__(
-        self,
-        reducer: Union[WeightedAverageReducer, _AverageReducer],
-        fallback_default: BaseConversion,
-    ):
-        super().__init__()
-        self.reducer = self.ensure_conversion(reducer)
-        self.fallback_default = self.ensure_conversion(fallback_default)
-
-    def gen_code_and_update_ctx(self, code_input, ctx) -> str:
-        return cast(
-            Union[WeightedAverageReducer, _AverageReducer], self.reducer
-        )._gen_with_default(code_input, self.fallback_default, ctx)
 
 
 class AverageReducerDispatcher(ReducerDispatcher):
@@ -1673,21 +1750,13 @@ class AverageReducerDispatcher(ReducerDispatcher):
         self, value, weight=1, default=None, where=None
     ) -> "BaseConversion":
         default_conv = ensure_conversion(default)
-        has_reducer_default = bool(
-            default_conv.contents & BaseConversion.ContentTypes.REDUCER
-        )
-        reducer_default = None if has_reducer_default else default
+        if default_conv.contents & BaseConversion.ContentTypes.REDUCER:
+            default = _AverageDefault(default_conv)
         if isinstance(weight, (int, float, Decimal)) and weight:
-            reducer: Union[WeightedAverageReducer, _AverageReducer] = (
-                _AverageReducer(value, default=reducer_default, where=where)
-            )
-        else:
-            reducer = WeightedAverageReducer(
-                value, weight, default=reducer_default, where=where
-            )
-        if has_reducer_default:
-            return _WithReducerDefault(reducer, default_conv)
-        return reducer
+            return _AverageReducer(value, default=default, where=where)
+        return WeightedAverageReducer(
+            value, weight, default=default, where=where
+        )
 
 
 class _FrequencyReducer(SingleExpressionReducer):
@@ -1711,7 +1780,6 @@ class TopReducer(_FrequencyReducer):
     The resulting list is sorted in descending order of value frequency.
     """
 
-    _block_sharing = (_EAGER_1, ((True,), (2,)))
     _structural_dedup = True
 
     def __init__(self, k: int, key_conv, *args, **kwargs):
@@ -1734,7 +1802,6 @@ class TopReducer(_FrequencyReducer):
 
 
 class ModeReducer(_FrequencyReducer):
-    _block_sharing = (_EAGER_1, ((True,), (2,)))
     _structural_dedup = True
 
     def __init__(self, conv, *args, **kwargs):
@@ -1765,7 +1832,6 @@ class PercentileReducer(ArraySortedReducer):
 
     interpolation_to_method: ClassVar[Dict[str, Callable]] = {}
     works_with_not_none_only = (True,)
-    _block_sharing = _array_sorted_block_sharing
     _structural_dedup = True
 
     def __init__(
@@ -1976,7 +2042,6 @@ class Reduce(BaseReducer):
     """Reduce operation, which is based on a callable / expression."""
 
     internals_are_public = True
-    _block_sharing = _reduce_block_sharing
 
     def __init__(
         self,

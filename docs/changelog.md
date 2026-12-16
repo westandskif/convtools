@@ -2,30 +2,53 @@
 
 **Changed**
 
-- replaced AST subexpression CSE in `c.aggregate` and `c.group_by` with
-  opt-in pure row-projection sharing (literal non-slice `c.item`, literal
-  `c.attr`, and chained paths rooted at the loop row, including constant /
-  `c.input_arg` defaults), pure-projection guard merging, and intra-reducer
-  local binding (including render-once `Average` and unconditional per-row
-  binding of non-trivial piped stages before a reducer); arbitrary computed
-  expressions (including non-projection `where=` filters) are no longer shared
-  across distinct sibling reducers (use explicit
-  `c.iter(...).pipe(c.aggregate(...))` pre-projection to share them), custom
-  `c.reduce(c.inline_expr(...), ...)` templates substitute conservatively like
-  macros, and cross-instance accumulator deduplication is now opt-in on safe
-  built-ins over pure projections (values and `where=`) with no explicit
-  `initial=` (reusing the same reducer instance still always deduplicates);
-  aggregation compile times are substantially faster
+- replaced AST subexpression CSE, guard-tree reordering, and cross-reducer
+  static temporary hoisting in `c.aggregate` and `c.group_by` with strict
+  user-declaration execution order, intra-reducer local binding, unified lazy
+  per-row piped-producer binding, adjacent pure-`where=` guard coalescing
+  (without reordering), and opt-in structural accumulator deduplication on safe
+  built-ins over pure row projections and pure `where=` predicates (reusing the
+  same reducer instance under the same rendered recipe still always
+  deduplicates):
+  - reducers now run strictly in user-written order (dropping the prior
+    "unguarded reducers run before `where=`-guarded ones" ordering); init-only
+    `First` guards its uninitialized slot outermost so its `where=`, piped
+    producer, and value stop running after initialization
+  - single-reducer pipes bind locally inside the reducer's active branch
+    (inside `if slot is _none:` for `First` and after input-independent
+    `where=`); multi-reducer pipes (`expr.pipe({...})`) lazily memoize one
+    value per row across consumers so the producer runs at most once per row
+    and only when reached (callers who need independent traversals of an
+    iterator producer across multiple consumers should materialize it or
+    construct separate pipes)
+  - identical conversion-object operands (`expr_1 is expr_0`) share one
+    evaluation within built-in numeric two-operand reducers
+    (`Average(v, weight=v)`, `Covariance(v, v)`, `Correlation(v, v)`) and
+    guard-only `DictCount(v, v)` while keeping `Dict*` active operands and
+    custom `c.reduce` operands independent; `expression is self.where` remains
+    shared; custom `c.reduce(c.inline_expr(...), ...)` templates substitute
+    conservatively like macros
+  - distinct sibling reducers no longer implicitly share row temporaries; use
+    explicit `c.iter(...).pipe(c.aggregate(...))` or multi-reducer
+    `expr.pipe({...})` to share expensive computed expressions (including
+    computed `Percentile` inputs)
+  - `c.aggregate` now skips `ast.parse` when no row variable or non-ASCII
+    identifier appears in the result expression, substantially improving
+    aggregation compile times
 
 **Bugfix**
 
 - fixed silent exhaustion of single-use iterators and aliasing of mutable
   containers across sibling reducers and separately constructed accumulators in
   `c.aggregate` / `c.group_by`, fixed piped producers consumed multiple times
-  within a single reducer (e.g. `c.list_comp(c.this).pipe(c.ReduceFuncs.MaxRow(c.item(0)))`,
-  `c.list_comp(c.this).pipe(c.ReduceFuncs.Last(c.item(0), where=c.this))`,
-  chained intermediate pipes, and `Mode`/`TopK`/`Average`), and prevented
-  collisions between optimizer temporary names (`_tmp<N>_`) and user inline
+  or evaluated unnecessarily (e.g. grouped piped `First`, disabled
+  input-independent `where=`, `MaxRow`, `Last`, multi-reducer pipes, chained
+  intermediate pipes, `Mode`/`TopK`/`Average`, and outer-row `default=` on
+  piped `Average`), preserved key-first evaluation order in `Dict`, `DictLast`,
+  `DictSum`, and `DictSumOrNone` (note: value `None`-filtering guards in
+  `DictMax`, `DictMin`, and `DictCountDistinct` still evaluate the value guard
+  first) as well as bare `Array`/`DictLast` aggregates with `where=`, and
+  prevented collisions between generated temporary/pipe names and user
   expressions
 - generators and lambdas returned by `group_by` now retain their group's
   key and reducer values when evaluated after iteration advances
