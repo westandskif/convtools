@@ -3,11 +3,14 @@
 Safety:
 - Reducers emit top-to-bottom in user-written order; no guard-tree reordering or
   cross-reducer static temporary hoisting is performed.
-- Adjacent identical pure-``where=`` guards (non-init-only records) coalesce
-  strictly without reordering; structural accumulator deduplication is opt-in
-  for safe built-ins on pure row projections and pure ``where=`` predicates.
-- Temporaries bind only locally inside a single reducer's active branch;
-  non-trivial piped stages bind lazily per row via ``PipeScope``.
+- Adjacent identical pure-``where=`` guards (non-init-only records) and adjacent
+  pure row projections coalesce strictly without reordering; structural
+  accumulator deduplication is opt-in for safe built-ins on pure row
+  projections and pure ``where=`` predicates (plus piped ``Percentile`` on an
+  identical ``PipeScope``).
+- Temporaries bind locally inside a single reducer's active branch or across
+  adjacent pure-projection siblings; non-trivial piped stages resolve at their
+  actual demand sites via ``PipeScope``.
 """
 
 from decimal import Decimal
@@ -157,17 +160,11 @@ def is_trivial_sharing_expr(conv: BaseConversion, code: Optional[str]) -> bool:
 class PipeScope(object):
     """One non-trivial piped stage inside an aggregation loop."""
 
-    __slots__ = ("var", "expr_code", "chain")
+    __slots__ = ("var", "expr_code")
 
-    def __init__(
-        self,
-        var: str,
-        expr_code: str,
-        parent_chain: Tuple["PipeScope", ...] = (),
-    ):
+    def __init__(self, var: str, expr_code: str):
         self.var = var
         self.expr_code = expr_code
-        self.chain: Tuple[PipeScope, ...] = parent_chain + (self,)
 
 
 class ReducerRecord(object):
@@ -177,11 +174,11 @@ class ReducerRecord(object):
         "slot",
         "where_code",
         "where_is_pure",
-        "where_uses_input",
         "where_shared_value_index",
         "value_codes",
         "value_bindable",
         "value_aliases",
+        "value0_is_pure_proj",
         "not_none_flags",
         "initial_line",
         "prepare_first_lines",
@@ -191,18 +188,17 @@ class ReducerRecord(object):
         "eager_reduce_operands",
         "structural_dedup_eligible",
         "dedup_identity",
-        "pipe_scopes",
     )
 
     def __init__(
         self,
         where_code: Optional[str],
         where_is_pure: bool,
-        where_uses_input: bool,
         where_shared_value_index: Optional[int],
         value_codes: Tuple[str, ...],
         value_bindable: Tuple[bool, ...],
         value_aliases: Tuple[int, ...],
+        value0_is_pure_proj: bool,
         not_none_flags: Tuple[bool, ...],
         initial_line: Optional[str],
         prepare_first_lines: Tuple[str, ...],
@@ -212,16 +208,15 @@ class ReducerRecord(object):
         eager_reduce_operands: Tuple[int, ...],
         structural_dedup_eligible: bool,
         dedup_identity: Any,
-        pipe_scopes: Tuple[PipeScope, ...] = (),
     ):
         self.slot: Optional[str] = None
         self.where_code = where_code
         self.where_is_pure = where_is_pure
-        self.where_uses_input = where_uses_input
         self.where_shared_value_index = where_shared_value_index
         self.value_codes = value_codes
         self.value_bindable = value_bindable
         self.value_aliases = value_aliases
+        self.value0_is_pure_proj = value0_is_pure_proj
         self.not_none_flags = not_none_flags
         self.initial_line = initial_line
         self.prepare_first_lines = prepare_first_lines
@@ -231,12 +226,10 @@ class ReducerRecord(object):
         self.eager_reduce_operands = eager_reduce_operands
         self.structural_dedup_eligible = structural_dedup_eligible
         self.dedup_identity = dedup_identity
-        self.pipe_scopes = pipe_scopes
 
     def dedup_key(self):
         return (
             self.where_code,
-            self.where_uses_input,
             self.value_codes,
             self.value_aliases,
             self.not_none_flags,
@@ -246,5 +239,4 @@ class ReducerRecord(object):
             self.row_code,
             self.auto_bind_values,
             self.eager_reduce_operands,
-            self.pipe_scopes,
         )

@@ -2,6 +2,7 @@ import ast
 import functools
 import json
 import sys
+from datetime import timedelta
 from decimal import Decimal
 from fractions import Fraction
 
@@ -106,16 +107,35 @@ def test_pure_projection_and_where_allowlist():
     assert not is_pure_where(c.inline_expr("{0} + {1}").pass_args(c.this, 1))
 
 
-def test_no_cross_reducer_temp_hoisting_use_explicit_iter_pipe():
+def test_adjacent_pure_projection_sharing_and_explicit_iter_pipe():
     R = c.ReduceFuncs
-    # Distinct sibling reducers evaluate pure projections independently (no
-    # cross-reducer static hoisting).
+    # Adjacent built-in reducers on the same pure projection read row["x"]
+    # once per row, strictly in declaration order.
     data = [_CountingDict({"x": i}) for i in range(4)]
-    spec = c.aggregate({"s": R.Sum(c.item("x")), "m": R.Max(c.item("x"))})
-    assert spec.execute(data) == {"s": 6, "m": 3}
-    assert all(row.n == 2 for row in data)
+    spec = c.aggregate(
+        {
+            "s": R.Sum(c.item("x")),
+            "avg": R.Average(c.item("x")),
+            "min": R.Min(c.item("x")),
+            "m": R.Max(c.item("x")),
+        }
+    )
+    assert spec.execute(data) == {"s": 6, "avg": 1.5, "min": 0, "m": 3}
+    assert all(row.n == 1 for row in data)
 
-    # Arbitrary calls are likewise independent; explicit iter().pipe() shares.
+    # Interleaving a different projection preserves order without hoisting
+    # across the intervening reducer.
+    interleaved = [_CountingDict({"x": i, "y": i * 2}) for i in range(3)]
+    assert c.aggregate(
+        {
+            "s": R.Sum(c.item("x")),
+            "y": R.Sum(c.item("y")),
+            "m": R.Max(c.item("x")),
+        }
+    ).execute(interleaved) == {"s": 3, "y": 6, "m": 2}
+    assert all(row.n == 3 for row in interleaved)
+
+    # Arbitrary calls stay independent; explicit iter().pipe() shares.
     calls = []
 
     def f(x):
@@ -141,8 +161,9 @@ def test_no_cross_reducer_temp_hoisting_use_explicit_iter_pipe():
 def test_pure_where_coalescing_and_structural_dedup(monkeypatch):
     R = c.ReduceFuncs
 
-    # 1. 4 paid metrics grouped by merchant: 1 top-level `if` in loop + 3 slots
-    # (Sum + Count reused by Average, plus Max).
+    # 1. 4 paid metrics grouped by merchant: 1 top-level `if` in loop,
+    # Count shared with Average (4 slots: Sum, Count, Avg-sum, Max), and
+    # cents read once per paid row (0 times for non-paid rows).
     paid = c.item("status") == "paid"
     gb_spec = c.group_by(c.item("merchant")).aggregate(
         {
@@ -154,21 +175,23 @@ def test_pure_where_coalescing_and_structural_dedup(monkeypatch):
         }
     )
     gb_conv = gb_spec.gen_converter()
-    assert _count_agg_slots(gb_conv, "group_by") == 3
+    assert _count_agg_slots(gb_conv, "group_by") == 4
     gb_fn = _get_func_ast(gb_conv, "group_by")
     loop = next(n for n in gb_fn.body if isinstance(n, ast.For))
     top_ifs = [n for n in loop.body if isinstance(n, ast.If)]
     assert len(top_ifs) == 1
 
     rows = [
-        {"merchant": "a", "status": "paid", "cents": 100},
-        {"merchant": "a", "status": "refund", "cents": 999},
-        {"merchant": "a", "status": "paid", "cents": 300},
-        {"merchant": "a", "status": "paid", "cents": None},
+        _CountingDict({"merchant": "a", "status": "paid", "cents": 100}),
+        _CountingDict({"merchant": "a", "status": "refund", "cents": 999}),
+        _CountingDict({"merchant": "a", "status": "paid", "cents": 300}),
+        _CountingDict({"merchant": "a", "status": "paid", "cents": None}),
     ]
     assert gb_conv(rows) == [
         {"merchant": "a", "sum": 400, "count": 2, "avg": 200.0, "max": 300}
     ]
+    # merchant + status + 1 shared cents lookup for paid rows; merchant + status for refund
+    assert [row.n for row in rows] == [3, 2, 3, 3]
 
     # 2. 5 filtered Percentiles share 1 accumulator slot and sort 1 list.
     sort_calls = 0
@@ -484,22 +507,14 @@ def test_unified_lazy_pipe_scope():
     ) == {"first": 5, "sum": 15}
     assert loads_calls == 2
 
-    # 4. In c.aggregate Loop 2, a pipe shared only with First drops its _none
-    # sentinel (only 1 consumer remains in Loop 2).
-    fn = _get_func_ast(spec_multi_lazy.gen_converter(), "aggregate")
-    loops = [n for n in fn.body if isinstance(n, ast.For)]
-    assert len(loops) == 2
-
-    def _has_none_sentinel_assign(loop_node):
-        return any(
-            isinstance(stmt, ast.Assign)
-            and isinstance(stmt.value, ast.Name)
-            and stmt.value.id == "_none"
-            for stmt in loop_node.body
-        )
-
-    assert _has_none_sentinel_assign(loops[0])
-    assert not _has_none_sentinel_assign(loops[1])
+    # 4. In c.aggregate Loop 2, a pipe shared only with First only has 1
+    # remaining consumer (Sum), so it continues running once per row with
+    # zero extra producer calls when enabled=True or enabled=False.
+    loads_calls = 0
+    assert spec_multi_lazy.execute(
+        ['{"x": 5}', '{"x": 10}', '{"x": 15}'], enabled=True
+    ) == {"first": 5, "sum": 30}
+    assert loads_calls == 3
 
     # 5. Reused piped reducer (including comprehension-based pipes) deduplicates
     # even after arithmetic/item/comparison, while distinct ColumnScope mappings
@@ -1056,27 +1071,35 @@ def test_single_reducer_intra_binding_and_mode_kwarg():
     )
     assert calls == [1, 2, 3, 2]
 
-    # Pure projection Average + Sum + Count share 2 slots.
-    conv = c.aggregate(
+    # Pure projection Average shares Count slot (not nullable Sum) and reads
+    # row["x"] once per row when standalone or adjacent.
+    avg_count_conv = c.aggregate(
         {
             "avg": R.Average(c.item("x")),
-            "s": R.Sum(c.item("x")),
             "n": R.Count(c.item("x")),
         }
     ).gen_converter()
-    assert _count_agg_slots(conv, "aggregate") == 2
-    assert conv([{"x": 1}, {"x": None}, {"x": 3}]) == {
+    assert _count_agg_slots(avg_count_conv, "aggregate") == 2
+    assert avg_count_conv([{"x": 1}, {"x": None}, {"x": 3}]) == {
         "avg": 2.0,
-        "s": 4,
         "n": 2,
     }
 
-    # Unweighted Average(f(x)) uses 1 slot and evaluates f once per row.
+    avg_standalone_rows = [
+        _CountingDict({"x": 1}),
+        _CountingDict({"x": None}),
+        _CountingDict({"x": 3}),
+    ]
+    assert (
+        c.aggregate(R.Average(c.item("x"))).execute(avg_standalone_rows) == 2.0
+    )
+    assert [row.n for row in avg_standalone_rows] == [1, 1, 1]
+
+    # Unweighted Average(f(x)) evaluates f once per row.
     calls.clear()
     avg_fn_conv = c.aggregate(
         R.Average(c.call_func(f, c.item("x")))
     ).gen_converter()
-    assert _count_agg_slots(avg_fn_conv, "aggregate") == 1
     assert avg_fn_conv([{"x": 1}, {"x": None}, {"x": 3}]) == 2.0
     assert calls == [1, None, 3]
 
@@ -1402,15 +1425,15 @@ def test_selective_accumulator_deduplication():
     # 2. Safe built-ins deduplicate on pure projections + pure where.
     for spec, data, expected, expected_slots in [
         (
-            c.aggregate((R.Sum(c.item("x")), R.Average(c.item("x")))),
+            c.aggregate((R.Count(c.item("x")), R.Average(c.item("x")))),
             [{"x": 2}, {"x": 4}],
-            (6, 3.0),
+            (2, 3.0),
             2,
         ),
         (
             c.aggregate(
                 (
-                    R.Sum(c.item("x"), where=c.item("ok")),
+                    R.Count(c.item("x"), where=c.item("ok")),
                     R.Average(c.item("x"), where=c.item("ok")),
                 )
             ),
@@ -1419,6 +1442,28 @@ def test_selective_accumulator_deduplication():
                 {"x": 9, "ok": False},
                 {"x": 4, "ok": True},
             ],
+            (2, 3.0),
+            2,
+        ),
+        (
+            c.aggregate(
+                (
+                    R.Average(c.item("x")),
+                    R.Average(c.item("x")),
+                )
+            ),
+            [{"x": 2}, {"x": 4}],
+            (3.0, 3.0),
+            2,
+        ),
+        (
+            c.aggregate(
+                (
+                    R.Sum(c.item("x").add_hint(not_none)),
+                    R.Average(c.item("x").add_hint(not_none)),
+                )
+            ),
+            [{"x": 2}, {"x": 4}],
             (6, 3.0),
             2,
         ),
@@ -1767,30 +1812,19 @@ def test_piped_average_default_scope_and_label_isolation():
             bad_spec.gen_converter()
 
 
-def test_aggregate_ast_parse_fast_path(monkeypatch):
+def test_aggregate_row_leak_and_unicode_validation():
     R = c.ReduceFuncs
-    parse_calls = 0
-    orig_parse = ast.parse
 
-    def counting_parse(*args, **kwargs):
-        nonlocal parse_calls
-        parse_calls += 1
-        return orig_parse(*args, **kwargs)
-
-    monkeypatch.setattr(ast, "parse", counting_parse)
-
-    # Ordinary ASCII c.aggregate skips ast.parse completely.
+    # Ordinary ASCII c.aggregate compiles and runs cleanly.
     conv = c.aggregate(
         {f"s{i}": R.Sum(c.item(i)) for i in range(8)}
     ).gen_converter()
-    assert parse_calls == 0
     assert conv([[1] * 8, [2] * 8]) == {f"s{i}": 3 for i in range(8)}
 
-    # String literal "row_" falls back to ast.parse and succeeds.
+    # String literal "row_" is valid and not misclassified as a row leak.
     conv_lit = c.aggregate(
         {"k": c.naive("row_"), "s": R.Sum(c.this)}
     ).gen_converter()
-    assert parse_calls > 0
     assert conv_lit([1, 2]) == {"k": "row_", "s": 3}
 
     # Leaked row_ (ASCII) and NFKC Unicode identifier ｒow_ are both rejected.
@@ -2064,3 +2098,371 @@ def test_tmp_and_pipe_name_collision_safety():
         "pipe_max": [2, 3],
         "arg": 42,
     }
+
+
+def test_demand_site_pipe_laziness_and_memoization():
+    R = c.ReduceFuncs
+
+    # 1. Conditional reducer bodies never evaluate piped producers on skipped
+    # rows (both aggregate and group_by).
+    rows = [{"g": 1, "x": 1}, {"g": 1}]
+    for reducer, expected in [
+        (R.FirstN(1, c.this), [1]),
+        (R.DictFirst("a", c.this), {"a": 1}),
+        (R.DictFirstN(1, "a", c.this), {"a": [1]}),
+        (R.Sum(1, initial=c.this), 3),
+    ]:
+        spec = c.item("x").pipe(reducer)
+        assert c.aggregate(spec).execute(rows) == expected
+        assert c.group_by(c.item("g")).aggregate(spec).execute(rows) == [
+            expected
+        ]
+
+    # Disabled conditional value / short-circuit where= skips producer.
+    assert (
+        c.aggregate(
+            c.item("x").pipe(R.Sum(c.if_(c.input_arg("flag"), c.this, 0)))
+        ).execute(rows, flag=False)
+        == 0
+    )
+    assert (
+        c.aggregate(
+            c.call_func(json.loads, c.this).pipe(
+                R.Count(where=c.and_(c.input_arg("enabled"), c.item("ok")))
+            )
+        ).execute(["bad"], enabled=False)
+        == 0
+    )
+
+    # Full FirstN(1) does not drain iterators needed by subsequent reducers.
+    assert c.aggregate(
+        (
+            c.call_func(sum, c.this).pipe(R.FirstN(1, c.this)),
+            R.Array(c.call_func(list, c.this)),
+        )
+    ).execute([iter([1, 2]), iter([3, 4])]) == ([3], [[], [3, 4]])
+
+    # 2. Multi-reference, comprehension, macro InlineExpr, and chained pipes
+    # evaluate at most once per row and only when demanded.
+    calls = []
+
+    def track(x):
+        calls.append(x)
+        return x
+
+    p = c.call_func(track, c.this)
+
+    calls.clear()
+    assert c.aggregate(p.pipe(R.FirstN(1, c.item("a") + c.item("b")))).execute(
+        [{"a": 1, "b": 2}, {"a": 3, "b": 4}]
+    ) == [3]
+    assert len(calls) == 1
+
+    calls.clear()
+    assert c.aggregate(p.pipe(R.MaxRow(c.item("a")))).execute(
+        [{"a": 1}, {"a": 2}]
+    ) == {"a": 2}
+    assert len(calls) == 2
+
+    calls.clear()
+    assert c.aggregate(
+        p.pipe(
+            R.Array(
+                c.inline_expr("sum({0} for _ in range(3))").pass_args(c.this)
+            )
+        )
+    ).execute([1, 2]) == [3, 6]
+    assert len(calls) == 2
+
+    calls.clear()
+    assert (
+        c.aggregate(
+            p.pipe(
+                c.reduce(c.inline_expr("{0} + {1} + {1}"), c.this, initial=0)
+            )
+        ).execute([1, 2])
+        == 6
+    )
+    assert len(calls) == 2
+
+    calls.clear()
+    assert c.aggregate(p.pipe(R.Count())).execute([1, 2, 3]) == 3
+    assert calls == []
+
+    # Multi-consumer pipe with comprehension iterable works on all Python >=3.6.
+    calls.clear()
+    assert c.aggregate(
+        c.call_func(track, c.this).pipe(
+            (R.Max(c.this.len()), R.Array(c.list_comp(c.this + 1)))
+        )
+    ).execute([[1, 2], [3]]) == (2, [[2, 3], [4]])
+    assert len(calls) == 2
+
+    # Explicit capture inside raw Python lambda works in aggregate and group_by.
+    fns = (
+        c.group_by(c.this)
+        .aggregate(
+            c.call_func(lambda x: x, c.this).pipe(
+                R.First(c.inline_expr("lambda x={0}: x + x").pass_args(c.this))
+            )
+        )
+        .execute([1, 2, 3])
+    )
+    assert [fn() for fn in fns] == [2, 4, 6]
+
+    # Chained pipes: conditional consumer on outer + unconditional consumers on inner.
+    outer_calls = []
+    inner_calls = []
+    res = c.aggregate(
+        c.call_func(lambda r: outer_calls.append(r) or r, c.this).pipe(
+            {
+                "first": R.FirstN(1, c.item("a")),
+                "inner": c.call_func(
+                    lambda r: inner_calls.append(r) or r["b"], c.this
+                ).pipe({"sum": R.Sum(c.this), "max": R.Max(c.this)}),
+            }
+        )
+    ).execute([{"a": 1, "b": 10}, {"a": 2, "b": 20}, {"a": 3, "b": 5}])
+    assert res == {"first": [1], "inner": {"sum": 35, "max": 20}}
+    assert len(outer_calls) == 3 and len(inner_calls) == 3
+
+
+def test_average_typed_zeros_timedelta_and_reused_instance():
+    R = c.ReduceFuncs
+
+    for expr in (c.item("x"), c.call_func(lambda v: v, c.item("x"))):
+        agg = c.aggregate(R.Average(expr)).gen_converter()
+        gb = c.group_by(c.item("g")).aggregate(R.Average(expr)).gen_converter()
+
+        dec0 = agg([{"x": Decimal("0")}])
+        assert dec0 == Decimal("0") and isinstance(dec0, Decimal)
+        assert gb([{"g": 1, "x": Decimal("0")}]) == [Decimal("0")]
+
+        frac0 = agg([{"x": Fraction(0)}])
+        assert frac0 == Fraction(0) and isinstance(frac0, Fraction)
+
+        assert agg([{"x": None}, {"x": timedelta(seconds=10)}]) == timedelta(
+            seconds=10
+        )
+        assert agg(
+            [{"x": timedelta(0)}, {"x": timedelta(seconds=10)}]
+        ) == timedelta(seconds=5)
+        assert agg([{"x": False}, {"x": 2}]) == 1.0
+        assert agg([{"x": 0}, {"x": 2}]) == 1.0
+
+    # Reusing the same pure-projection Average instance hits split slot memo.
+    avg = R.Average(c.item("x"))
+    conv = c.aggregate((avg, avg)).gen_converter()
+    assert _count_agg_slots(conv, "aggregate") == 2
+    assert conv([{"x": 2}, {"x": None}, {"x": 4}]) == (3.0, 3.0)
+
+
+def test_piped_percentile_structural_dedup(monkeypatch):
+    R = c.ReduceFuncs
+    sort_calls = 0
+    orig_get = ListSortedOnceWrapper.get
+
+    def counting_get(self):
+        nonlocal sort_calls
+        if not self.sorted:
+            sort_calls += 1
+        return orig_get(self)
+
+    monkeypatch.setattr(ListSortedOnceWrapper, "get", counting_get)
+
+    val = c.item("x") + 1
+    rows = [{"x": i} for i in range(5)]
+
+    # 1. Multiple Percentiles on one shared pipe sort once.
+    sort_calls = 0
+    conv = c.aggregate(
+        val.pipe(tuple(R.Percentile(p, c.this) for p in (10, 25, 50, 75, 90)))
+    ).gen_converter()
+    assert _count_agg_slots(conv, "aggregate") == 1
+    assert conv(rows) == (1.4, 2.0, 3.0, 4.0, 4.6)
+    assert sort_calls == 1
+
+    # 2. Same pipe + pure where= deduplicates without hoisting predicate before pipe.
+    sort_calls = 0
+    res = c.aggregate(
+        val.pipe(
+            (
+                R.Percentile(0, c.this, where=c.this > 1),
+                R.Sum(c.this, where=c.this > 1),
+                R.Percentile(100, c.this, where=c.this > 1),
+            )
+        )
+    ).execute([{"x": 0}, {"x": 1}, {"x": 3}])
+    assert res == (2, 6, 4)
+    assert sort_calls == 1
+
+    # 3. Distinct predicates or distinct pipes stay independent.
+    sort_calls = 0
+    assert c.aggregate(
+        val.pipe(
+            (
+                R.Percentile(50, c.this, where=c.this > 1),
+                R.Percentile(50, c.this, where=c.this > 2),
+            )
+        )
+    ).execute(rows) == (3.5, 4.0)
+    assert sort_calls == 2
+
+    sort_calls = 0
+    assert c.aggregate(
+        (
+            (c.item("x") + 1).pipe(R.Percentile(50, c.this)),
+            (c.item("x") + 1).pipe(R.Percentile(90, c.this)),
+        )
+    ).execute(rows) == (3.0, 4.6)
+    assert sort_calls == 2
+
+
+def test_diff_review_regressions():
+    R = c.ReduceFuncs
+    not_none = BaseConversion.OutputHints.NOT_NONE
+
+    # 1. Unconditional pipe binding must not hoist ahead of iterator-consuming
+    # membership test or arbitrary preceding expressions.
+    it = c.input_arg("it")
+    assert c.aggregate(
+        c.call_func(next, it).pipe(
+            R.Array((c.naive("start").in_(it), c.this, c.this))
+        )
+    ).execute([0], it=iter(["start", 42])) == [(True, 42, 42)]
+
+    # 2. Adjacent FirstN and FirstN + Count(NOT_NONE) preserve FirstN laziness.
+    rows_fn = [{"g": 1, "x": 1}, {"g": 1, "x": 2}, {"g": 1}]
+    fn_pair = (R.FirstN(1, c.item("x")), R.FirstN(2, c.item("x")))
+    assert c.aggregate(fn_pair).execute(rows_fn) == ([1], [1, 2])
+    assert c.group_by(c.item("g")).aggregate(fn_pair).execute(rows_fn) == [
+        ([1], [1, 2])
+    ]
+    assert c.aggregate(
+        (
+            R.FirstN(1, c.item("x")),
+            R.Count(c.item("x").add_hint(not_none)),
+        )
+    ).execute([{"x": 1}, {}]) == ([1], 2)
+
+    # 3. Piped expressions inside f-strings compile on Python <3.12 (both
+    # unconditional and conditional/getter paths), and .attr / kwarg= tokens
+    # matching allocated pipe vars are preserved.
+    assert c.aggregate(
+        c.item("x").pipe(
+            R.Array(c.inline_expr("f'{{{0}}}'").pass_args(c.this))
+        )
+    ).execute([{"x": 1}, {"x": 2}]) == ["1", "2"]
+    assert c.aggregate(
+        c.item("x").pipe(
+            R.FirstN(1, c.inline_expr("f'{{{0}}}'").pass_args(c.this))
+        )
+    ).execute([{"x": 1}, {}]) == ["1"]
+
+    class _AttrObj:
+        def __init__(self, v):
+            self._pipe0_ = v
+
+    assert c.aggregate(
+        c.call_func(_AttrObj, c.this).pipe(
+            R.Array(
+                c.call_func(
+                    lambda **kw: kw["_pipe0_"],
+                    _pipe0_=c.attr("_pipe0_"),
+                )
+            )
+        )
+    ).execute([10, 20]) == [10, 20]
+
+    # 4. Leading unrelated Count() does not split adjacent projection sharing.
+    counting = [_CountingDict({"x": i}) for i in range(4)]
+    assert c.aggregate(
+        (
+            R.Count(),
+            R.Sum(c.item("x")),
+            R.Average(c.item("x")),
+            R.Max(c.item("x")),
+        )
+    ).execute(counting) == (4, 6, 1.5, 3)
+    assert all(row.n == 1 for row in counting)
+
+    # 5. Deep 500-level lookup alongside a piped sibling and 100 independent
+    # pipes compile and run cleanly without RecursionError or quadratic parse.
+    nested_row = 7
+    for _ in range(500):
+        nested_row = [nested_row]
+    deep_conv = c.aggregate(
+        {
+            "deep": R.Sum(c.item(*([0] * 500))),
+            "piped": c.call_func(lambda x: 1, c.this).pipe(R.Sum(c.this)),
+        }
+    ).gen_converter()
+    assert deep_conv([nested_row]) == {"deep": 7, "piped": 1}
+
+    many_pipes = c.aggregate(
+        {
+            f"k{i}": c.call_func(lambda r, n=i: r["x"] + n, c.this).pipe(
+                R.Sum(c.this)
+            )
+            for i in range(100)
+        }
+    ).gen_converter()
+    assert many_pipes([{"x": 1}, {"x": 2}]) == {
+        f"k{i}": 3 + 2 * i for i in range(100)
+    }
+
+    # 6. Custom accumulator attribute read precedes piped producer demand.
+    class _Cursor:
+        def __init__(self, items):
+            self._items = items
+            self.position = 0
+            self.log = []
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            val = self._items[self.position]
+            self.position += 1
+            return val
+
+        def record(self, pos, a, b):
+            self.log.append((pos, a, b))
+            return self
+
+    cursor = c.input_arg("cursor")
+    cur_obj = _Cursor(["a", "b"])
+    res_cur = c.aggregate(
+        c.call_func(next, cursor).pipe(
+            c.reduce(
+                c.inline_expr("{0}.record({0}.position, {1}, {1})"),
+                c.this,
+                initial=cursor,
+            )
+        )
+    ).execute([0, 1], cursor=cur_obj)
+    assert res_cur.log == [(0, "a", "a"), (1, "b", "b")]
+
+    # 7. FirstN subclass inherits conditional-operand exclusion.
+    class _Take(R.FirstN):
+        pass
+
+    assert c.aggregate((_Take(1, c.item("x")), _Take(2, c.item("x")))).execute(
+        rows_fn
+    ) == ([1], [1, 2])
+
+    # 8. Legacy f-string quoted key matching _pipe0_ and Python 3.8+ f-string
+    # debug fields (f'{x=}') preserve keys and evaluate producers properly.
+    assert c.aggregate(
+        c.item("payload").pipe(
+            R.Array(c.inline_expr('f"{{{0}}}"').pass_args(c.item("_pipe0_")))
+        )
+    ).execute([{"payload": {"_pipe0_": 42}}]) == ["42"]
+
+    if sys.version_info >= (3, 8):
+        debug_fstr = c.aggregate(
+            c.item("x").pipe(
+                R.FirstN(1, c.inline_expr("f'{{{0}=}}'").pass_args(c.this))
+            )
+        ).execute([{"x": 7}, {}])
+        assert len(debug_fstr) == 1 and debug_fstr[0].endswith("=7")

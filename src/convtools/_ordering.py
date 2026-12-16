@@ -297,7 +297,12 @@ class SortConversion(BaseConversion):
             must be conversions (a plain callable raises TypeError; wrap it
             as c.call_func(f, c.this)). To use a callable known only at
             runtime, wrap it: key=c.input_arg("f").call(c.this).
-          reverse (bool): to be passed to sorted
+          reverse (bool or BaseConversion): to be passed to sorted. When a
+            conversion reads the sort input, ``collections.abc.Iterator``
+            inputs are materialized once automatically; other iterables are
+            passed through as-is and must be replayable if ``reverse``
+            iterates over them (wrap one-shot non-``Iterator`` iterables in
+            ``iter(...)`` or ``list(...)``).
         # --8<-- [end:sort_args_docs]
 
         >>> c.this.sort(key=lambda x: x["a"])

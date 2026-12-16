@@ -1110,8 +1110,9 @@ def test_aggregate_reducers_reuse():
             ),
         }
     ).gen_converter(debug=False)
-    # Average(c.item("b")) reuses Sum(c.item("b")) and Count(c.item("b")),
-    # so 9 result entries use 8 accumulator slots rather than 10.
+    # Average(c.item("b")) reuses Count(c.item("b")) while keeping its own
+    # typed non-None sum slot (separate from nullable Sum(c.item("b"))), so
+    # 9 result entries use 9 accumulator slots rather than 10.
     import ast as _ast
 
     tree = _ast.parse(get_code_str(converter))
@@ -1122,7 +1123,7 @@ def test_aggregate_reducers_reuse():
         and isinstance(stmt.value, _ast.Name)
         and stmt.value.id == "_none"
     ]
-    assert init_targets == [8]
+    assert init_targets == [9]
 
     data = [
         {"a": 1, "b": 2, "c": 3},

@@ -37,13 +37,11 @@ from ._base import (
     This,
     ThisConversion,
     Tuple_,
-    _conversion_uses_input,
     _None,
     _none,
     ensure_conversion,
 )
 from ._reducer_sharing import (
-    PipeScope,
     ReducerRecord,
     is_pure_projection,
     is_pure_where,
@@ -265,15 +263,11 @@ class BaseReducer(BaseConversion):
             return None, False, False, False
         with reduce_manager.label_scope():
             where_code = self.where.gen_code_and_update_ctx(expr_input, ctx)
-        where_uses_input = (
-            expr_input in where_code
-            if expr_input in reduce_manager.pipe_scope_by_var
-            else _conversion_uses_input(self.where)
-        )
+        where_pure = is_pure_where(self.where)
         return (
             where_code,
-            is_root_row and is_pure_where(self.where),
-            where_uses_input,
+            is_root_row and where_pure,
+            where_pure,
             not is_trivial_sharing_expr(self.where, where_code),
         )
 
@@ -378,18 +372,28 @@ class BaseReducer(BaseConversion):
     def _is_structural_dedup_eligible(
         self,
         is_root_row: bool,
+        is_pipe_input: bool,
         where_code: Optional[str],
         where_is_pure: bool,
+        where_is_structurally_pure: bool,
         value_is_projection: Sequence[bool],
     ) -> bool:
+        if (
+            not bool(type(self).__dict__.get("_structural_dedup", False))
+            or "prepare_first_lines" in self.__dict__
+            or "reduce_lines" in self.__dict__
+            or not isinstance(self.initial, _None)
+            or not all(value_is_projection)
+        ):
+            return False
+        if is_root_row:
+            return where_code is None or where_is_pure
         return (
-            bool(type(self).__dict__.get("_structural_dedup", False))
-            and "prepare_first_lines" not in self.__dict__
-            and "reduce_lines" not in self.__dict__
-            and isinstance(self.initial, _None)
-            and is_root_row
-            and (where_code is None or where_is_pure)
-            and all(value_is_projection)
+            is_pipe_input
+            and bool(
+                type(self).__dict__.get("_allow_pipe_structural_dedup", False)
+            )
+            and (where_code is None or where_is_structurally_pure)
         )
 
     def _compile_default(
@@ -503,10 +507,13 @@ class BaseReducer(BaseConversion):
         # each reducer argument is its own label scope (user arguments
         # compiled by option callables, e.g. ArraySorted key, open their
         # own); anything else compiled here reads as outer
-        where_code, where_is_pure, where_uses_input, where_bindable = (
-            self._compile_where(
-                reduce_manager, loop_code_input, is_root_row, ctx
-            )
+        (
+            where_code,
+            where_is_pure,
+            where_is_structurally_pure,
+            where_bindable,
+        ) = self._compile_where(
+            reduce_manager, loop_code_input, is_root_row, ctx
         )
         (
             value_codes,
@@ -527,7 +534,6 @@ class BaseReducer(BaseConversion):
             ctx,
         )
 
-        initial_code: Optional[str] = None
         initial_line: Optional[str] = None
         if has_public_initial:
             with reduce_manager.label_scope():
@@ -538,46 +544,34 @@ class BaseReducer(BaseConversion):
                 initial_code.replace("%", "%%")
             )
 
-        pipe_scopes: Tuple[PipeScope, ...] = ()
-        if loop_code_input in reduce_manager.pipe_scope_by_var:
-            uses_pipe = (
-                (where_code is not None and where_uses_input)
-                or any(
-                    loop_code_input in value_codes[i]
-                    and (
-                        not_none_flags[i]
-                        or any(
-                            "%(value{})s".format(i) in line
-                            for line in prepare_first_lines
-                        )
-                        or any(
-                            "%(value{})s".format(i) in line
-                            for line in reduce_lines
-                        )
-                    )
-                    for i in range(len(value_codes))
-                )
-                or (
-                    initial_code is not None
-                    and loop_code_input in initial_code
-                )
-                or any("%(row)s" in line for line in prepare_first_lines)
-                or any("%(row)s" in line for line in reduce_lines)
-            )
-            if uses_pipe:
-                pipe_scopes = reduce_manager.get_pipe_chain(loop_code_input)
-
+        is_pipe_input = loop_code_input in reduce_manager.pipe_scope_by_var
         structural_dedup_eligible = self._is_structural_dedup_eligible(
-            is_root_row, where_code, where_is_pure, value_is_projection
+            is_root_row,
+            is_pipe_input,
+            where_code,
+            where_is_pure,
+            where_is_structurally_pure,
+            value_is_projection,
+        )
+        value0_is_pure_proj = (
+            is_root_row
+            and bool(value_codes)
+            and value_is_projection[0]
+            and value_bindable[0]
+            and not bool(getattr(self, "_conditional_value0", False))
+            and (
+                not_none_flags[0]
+                or any("%(value0)s" in line for line in reduce_lines)
+            )
         )
         record = ReducerRecord(
             where_code=where_code,
             where_is_pure=where_is_pure,
-            where_uses_input=where_uses_input,
             where_shared_value_index=where_shared_value_index,
             value_codes=tuple(value_codes),
             value_bindable=tuple(value_bindable),
             value_aliases=tuple(value_aliases),
+            value0_is_pure_proj=value0_is_pure_proj,
             not_none_flags=tuple(not_none_flags),
             initial_line=initial_line,
             prepare_first_lines=prepare_first_lines,
@@ -587,7 +581,6 @@ class BaseReducer(BaseConversion):
             eager_reduce_operands=eager_reduce_operands,
             structural_dedup_eligible=structural_dedup_eligible,
             dedup_identity=id(self),
-            pipe_scopes=pipe_scopes,
         )
         new_code_input = reduce_manager.add_reducer_code(record)
         if memo_key is not None:
@@ -822,6 +815,7 @@ class FirstNReducer(SingleExpressionReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False,)
+    _conditional_value0 = True
 
     def __init__(self, n: int, expr, *args, **kwargs):
         if not isinstance(n, int):
@@ -975,7 +969,13 @@ _FLOAT_MIN = sys.float_info.min
 
 
 class WelfordAccumulator:
-    """Online accumulator for mean and variance using shifted Welford."""
+    """Online accumulator for mean and variance using shifted Welford.
+
+    Shifts observations by the first value to avoid catastrophic cancellation
+    on large offsets. Mixing exact ``int`` values beyond ``2**53`` with
+    ``float`` in the same series can lose precision when the integer origin is
+    rounded on float subtraction.
+    """
 
     __slots__ = ["count", "origin", "mean", "m2"]
 
@@ -1000,7 +1000,13 @@ class WelfordAccumulator:
 
 
 class WelfordCovarianceAccumulator:
-    """Online accumulator for covariance/correlation using shifted Welford."""
+    """Online accumulator for covariance/correlation using shifted Welford.
+
+    Shifts observations by the first ``(x, y)`` pair to avoid catastrophic
+    cancellation on large offsets. Mixing exact ``int`` values beyond ``2**53``
+    with ``float`` in the same series can lose precision when an integer origin
+    is rounded on float subtraction.
+    """
 
     __slots__ = [
         "count",
@@ -1575,9 +1581,10 @@ class _AverageDefault(BaseConversion):
 class _AverageReducer(SingleExpressionReducer):
     """Unweighted mean.
 
-    Splits into Sum + Count slots when structurally dedup-eligible so sibling
-    Sum/Count/Average reducers share accumulators; otherwise uses one
-    ``[sum, count]`` slot.
+    Uses two scalar slots (not-None sum + count) when structurally
+    dedup-eligible so sibling Count/Average reducers share accumulators and
+    avoid list indexing; otherwise uses one ``[sum, count]`` slot. Both paths
+    skip ``None`` before accumulating and preserve typed zeros.
     """
 
     default = NaiveConversion(None)
@@ -1619,10 +1626,13 @@ class _AverageReducer(SingleExpressionReducer):
                     EscapedString(default_code),
                 ).gen_code_and_update_ctx(code_input, ctx)
 
-        where_code, where_is_pure, where_uses_input, where_bindable = (
-            self._compile_where(
-                reduce_manager, loop_code_input, is_root_row, ctx
-            )
+        (
+            where_code,
+            where_is_pure,
+            where_is_structurally_pure,
+            where_bindable,
+        ) = self._compile_where(
+            reduce_manager, loop_code_input, is_root_row, ctx
         )
         value_not_none = bool(
             value.has_hint(BaseConversion.OutputHints.NOT_NONE)
@@ -1646,26 +1656,29 @@ class _AverageReducer(SingleExpressionReducer):
             False,
             ctx,
         )
-        pipe_scopes: Tuple[PipeScope, ...] = ()
-        if loop_code_input in reduce_manager.pipe_scope_by_var and (
-            (where_code is not None and where_uses_input)
-            or (loop_code_input in value_codes[0])
-        ):
-            pipe_scopes = reduce_manager.get_pipe_chain(loop_code_input)
+        is_pipe_input = loop_code_input in reduce_manager.pipe_scope_by_var
         structural_eligible = self._is_structural_dedup_eligible(
-            is_root_row, where_code, where_is_pure, value_is_projection
+            is_root_row,
+            is_pipe_input,
+            where_code,
+            where_is_pure,
+            where_is_structurally_pure,
+            value_is_projection,
+        )
+        value0_is_pure_proj = (
+            is_root_row and value_is_projection[0] and value_bindable[0]
         )
         if structural_eligible:
-            sum_prepare, sum_reduce = SumReducer._sum_templates(value_not_none)
+            sum_prepare, sum_reduce = SumReducer._sum_templates(True)
             sum_record = ReducerRecord(
                 where_code=where_code,
                 where_is_pure=where_is_pure,
-                where_uses_input=where_uses_input,
                 where_shared_value_index=where_shared_value_index,
                 value_codes=tuple(value_codes),
                 value_bindable=tuple(value_bindable),
                 value_aliases=tuple(value_aliases),
-                not_none_flags=(False,),
+                value0_is_pure_proj=value0_is_pure_proj,
+                not_none_flags=tuple(not_none_flags),
                 initial_line=None,
                 prepare_first_lines=sum_prepare,
                 reduce_lines=sum_reduce,
@@ -1674,16 +1687,15 @@ class _AverageReducer(SingleExpressionReducer):
                 eager_reduce_operands=(),
                 structural_dedup_eligible=True,
                 dedup_identity=(id(self), "sum"),
-                pipe_scopes=pipe_scopes,
             )
             count_record = ReducerRecord(
                 where_code=where_code,
                 where_is_pure=where_is_pure,
-                where_uses_input=where_uses_input,
                 where_shared_value_index=where_shared_value_index,
                 value_codes=tuple(value_codes),
                 value_bindable=tuple(value_bindable),
                 value_aliases=tuple(value_aliases),
+                value0_is_pure_proj=value0_is_pure_proj,
                 not_none_flags=tuple(not_none_flags),
                 initial_line=None,
                 prepare_first_lines=("%(result)s = 1",),
@@ -1693,7 +1705,6 @@ class _AverageReducer(SingleExpressionReducer):
                 eager_reduce_operands=(),
                 structural_dedup_eligible=True,
                 dedup_identity=(id(self), "count"),
-                pipe_scopes=pipe_scopes,
             )
             sum_slot = reduce_manager.add_reducer_code(sum_record)
             count_slot = reduce_manager.add_reducer_code(count_record)
@@ -1713,11 +1724,11 @@ class _AverageReducer(SingleExpressionReducer):
         avg_record = ReducerRecord(
             where_code=where_code,
             where_is_pure=where_is_pure,
-            where_uses_input=where_uses_input,
             where_shared_value_index=where_shared_value_index,
             value_codes=tuple(value_codes),
             value_bindable=tuple(value_bindable),
             value_aliases=tuple(value_aliases),
+            value0_is_pure_proj=value0_is_pure_proj,
             not_none_flags=tuple(not_none_flags),
             initial_line=None,
             prepare_first_lines=("%(result)s = [%(value0)s, 1]",),
@@ -1730,7 +1741,6 @@ class _AverageReducer(SingleExpressionReducer):
             eager_reduce_operands=(),
             structural_dedup_eligible=False,
             dedup_identity=id(self),
-            pipe_scopes=pipe_scopes,
         )
         slot = reduce_manager.add_reducer_code(avg_record)
         if memo_key is not None:
@@ -1833,6 +1843,7 @@ class PercentileReducer(ArraySortedReducer):
     interpolation_to_method: ClassVar[Dict[str, Callable]] = {}
     works_with_not_none_only = (True,)
     _structural_dedup = True
+    _allow_pipe_structural_dedup = True
 
     def __init__(
         self, percentile: float, conv, *args, interpolation="linear", **kwargs

@@ -4,23 +4,32 @@
 
 - replaced AST subexpression CSE, guard-tree reordering, and cross-reducer
   static temporary hoisting in `c.aggregate` and `c.group_by` with strict
-  user-declaration execution order, intra-reducer local binding, unified lazy
-  per-row piped-producer binding, adjacent pure-`where=` guard coalescing
-  (without reordering), and opt-in structural accumulator deduplication on safe
-  built-ins over pure row projections and pure `where=` predicates (reusing the
-  same reducer instance under the same rendered recipe still always
+  user-declaration execution order, intra-reducer local binding, adjacent
+  pure-projection binding with matching `is not None` sub-run coalescing,
+  demand-site per-row piped-producer evaluation, adjacent pure-`where=` guard
+  coalescing (without reordering), and opt-in structural accumulator
+  deduplication on safe built-ins over pure row projections and pure `where=`
+  predicates (plus `Percentile` reducers sharing one piped producer; reusing
+  the same reducer instance under the same rendered recipe still always
   deduplicates):
   - reducers now run strictly in user-written order (dropping the prior
     "unguarded reducers run before `where=`-guarded ones" ordering); init-only
     `First` guards its uninitialized slot outermost so its `where=`, piped
     producer, and value stop running after initialization
-  - single-reducer pipes bind locally inside the reducer's active branch
-    (inside `if slot is _none:` for `First` and after input-independent
-    `where=`); multi-reducer pipes (`expr.pipe({...})`) lazily memoize one
-    value per row across consumers so the producer runs at most once per row
-    and only when reached (callers who need independent traversals of an
-    iterator producer across multiple consumers should materialize it or
-    construct separate pipes)
+  - piped producers resolve at their actual demand sites (direct inlining when
+    single dynamic evaluation is proven, unconditional local binding at first
+    unconditional use, or a hoisted per-loop memoizing getter for conditional /
+    multi-reference pipes), preserving short-circuit `where=`, `FirstN`,
+    `DictFirst`, `initial=`, and `if_` laziness while running the producer at
+    most once per row during synchronous reducer execution (escaping raw Python
+    closures inside reducer operands should capture explicitly; callers who
+    need independent traversals of an iterator producer across multiple
+    consumers should materialize it or construct separate pipes)
+  - unweighted `Average` now skips `None` before accumulating and preserves
+    typed zeros (`Decimal`, `Fraction`, `timedelta`) consistently across pure
+    projections and computed expressions (evaluating standalone
+    `Average(c.item(...))` once per row and sharing `Count` slots with sibling
+    `Count`/`Average` reducers rather than nullable `Sum`)
   - identical conversion-object operands (`expr_1 is expr_0`) share one
     evaluation within built-in numeric two-operand reducers
     (`Average(v, weight=v)`, `Covariance(v, v)`, `Correlation(v, v)`) and
@@ -28,10 +37,10 @@
     custom `c.reduce` operands independent; `expression is self.where` remains
     shared; custom `c.reduce(c.inline_expr(...), ...)` templates substitute
     conservatively like macros
-  - distinct sibling reducers no longer implicitly share row temporaries; use
-    explicit `c.iter(...).pipe(c.aggregate(...))` or multi-reducer
-    `expr.pipe({...})` to share expensive computed expressions (including
-    computed `Percentile` inputs)
+  - distinct sibling reducers no longer implicitly share arbitrary computed
+    expressions; use explicit `c.iter(...).pipe(c.aggregate(...))` or
+    multi-reducer `expr.pipe({...})` to share expensive computed expressions
+    (including computed `Percentile` inputs and sorted accumulators)
   - `c.aggregate` now skips `ast.parse` when no row variable or non-ASCII
     identifier appears in the result expression, substantially improving
     aggregation compile times
