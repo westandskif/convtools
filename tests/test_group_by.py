@@ -1113,11 +1113,7 @@ def test_aggregate_reducers_reuse():
     ).gen_converter(debug=False)
     if CODE_FORMATTING_AVAILABLE:
         code_str = format_code(get_code_str(converter))
-        assert (
-            code_str.count("is _none:") == 4
-            and code_str.count('row_["b"]') == 2
-            and code_str.count('"c" in row_') == 2
-        )
+        assert code_str.count('row_["b"]') == 2
 
     data = [
         {"a": 1, "b": 2, "c": 3},

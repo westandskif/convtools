@@ -219,10 +219,11 @@ input or fewer than two reduced values; `PopulationVariance` and
   literal `c.attr(...)`, and chained item/attr paths rooted at the loop row,
   including constant or `c.input_arg` defaults) across `where` guards, reducer
   values, and `group_by` keys via per-row temporaries within compatible guard
-  scopes. Identical `where=` guards also merge into a single `if` block.
-  Arbitrary computed expressions (function calls, dynamic `c.input_arg`
-  indexes, comprehensions, pipes, `c.inline_expr`, etc.) are **not** shared
-  across distinct sibling reducers, preventing silent iterator exhaustion and
+  scopes. Identical pure-projection `where=` guards also merge into a single
+  `if` block. Arbitrary computed expressions (function calls, dynamic
+  `c.input_arg` indexes, comprehensions, pipes, `c.inline_expr`, etc.) —
+  including non-projection `where=` filters — are **not** shared across
+  distinct sibling reducers, preventing silent iterator exhaustion and
   unintended mutable-container aliasing. To reuse an expensive calculation
   across sibling reducers, pre-project each row first:
 
@@ -244,10 +245,12 @@ input or fewer than two reduced values; `PopulationVariance` and
   ```
 
   Within a **single** reducer, repeated eager uses of an expression (such as
-  `Max(f(x))`, `DictSum(f(x), g(x))`, `Average(f(x))`, `Count(v, where=v)`, or
-  non-trivial piped producers consumed in multiple operand/guard positions such
-  as `c.list_comp(c.this).pipe(c.ReduceFuncs.MaxRow(c.item(0)))`) are still
-  bound once per eligible row while preserving losing-row and guard laziness.
+  `Max(f(x))`, `DictSum(f(x), g(x))`, `Average(f(x))`, or `Count(v, where=v)`)
+  bind once locally within the reducer's guard scope. Non-trivial piped stages
+  into a reducer (such as
+  `c.list_comp(c.this).pipe(c.ReduceFuncs.MaxRow(c.item(0)))`) bind
+  unconditionally once per row before the reducer, matching `pipe(...)`
+  outside `c.aggregate`.
   Pure row projections assume ordinary `__getitem__`/attribute access with
   stable reference semantics; `initial=` expressions are never shared across
   reducers. Custom `c.reduce(c.inline_expr(...), ...)` templates substitute
@@ -258,7 +261,8 @@ input or fewer than two reduced values; `PopulationVariance` and
 * **Accumulator deduplication:** Reusing the **same reducer instance** under
   the same rendered recipe always shares one accumulator slot. Across
   separately constructed reducers, structural deduplication applies only to
-  safe built-ins on pure row projections with no explicit `initial=` (e.g.
+  safe built-ins on pure row projections (for both values and any `where=`
+  guard) with no explicit `initial=` (e.g.
   `Sum`/`SumOrNone`, `Average`, `Count`, `Min`/`Max`, `First`/`Last`,
   `MaxRow`/`MinRow`, `Mode`/`TopK`, `Percentile`, `Variance`/`Covariance`/
   `Correlation`, `ArrayDistinct`, `LastN`, and post-converting `Dict*`

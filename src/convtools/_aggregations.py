@@ -1,18 +1,22 @@
 """Define aggregations with various reduce functions."""
 
 import ast
+import re
 from collections import defaultdict
 from contextlib import contextmanager
 from itertools import chain
-from typing import Any, FrozenSet, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, Optional, Tuple, Union
 
 from ._base import (
     BaseConversion,
     ConversionException,
     ConverterOptionsCtx,
+    EscapedString,
     GeneratorItem,
+    InlineExpr,
     LazyEscapedString,
     ListComp,
+    NaiveConversion,
     Namespace,
     NamespaceCtx,
     This,
@@ -242,13 +246,37 @@ def _free_names(tree):
     return frozenset(collector.free_names)
 
 
-def _apply_pipe_renames(
-    text: str, pipe_renames: Tuple[Tuple[str, str], ...]
-) -> str:
-    for placeholder, tmp_name in pipe_renames:
-        if placeholder in text:
-            text = text.replace(placeholder, tmp_name)
-    return text
+_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+
+
+def _collect_inline_identifiers(root) -> FrozenSet[str]:
+    """Collect identifiers from InlineExpr/EscapedString nodes under root."""
+    names = set()
+    seen = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        obj_id = id(node)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if isinstance(node, InlineExpr):
+            names.update(_IDENT_RE.findall(node.code_str))
+        elif isinstance(node, EscapedString):
+            names.update(_IDENT_RE.findall(node.s))
+        if isinstance(node, BaseConversion):
+            if isinstance(node, (NaiveConversion, Grouper)):
+                continue
+            stack.extend(node.__dict__.values())
+        elif isinstance(node, GeneratorItem):
+            stack.append(node.item)
+            stack.extend(node.custom_for_params)
+        elif isinstance(node, (tuple, list, set)):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            stack.extend(node.keys())
+            stack.extend(node.values())
+    return frozenset(names)
 
 
 class ReduceManager:
@@ -258,6 +286,7 @@ class ReduceManager:
         "var_row",
         "var_agg_data",
         "aggregate_mode",
+        "reducer_root",
         "records",
         "dedup",
         "label_writes",
@@ -266,13 +295,17 @@ class ReduceManager:
         "scope_label_reads",
         "accepts_reducers",
         "input_remap_binding",
-        "pipe_placeholders",
+        "pipe_vars",
+        "forbidden_pipe_names",
     ]
 
-    def __init__(self, var_row, var_agg_data, aggregate_mode):
+    def __init__(
+        self, var_row, var_agg_data, aggregate_mode, reducer_root=None
+    ):
         self.var_row = var_row
         self.var_agg_data = var_agg_data
         self.aggregate_mode = aggregate_mode
+        self.reducer_root = reducer_root
         self.records = []
         self.dedup = {}
         self.label_writes = set()
@@ -281,7 +314,8 @@ class ReduceManager:
         self.scope_label_reads = None
         self.accepts_reducers = False
         self.input_remap_binding: Optional[Tuple[str, str]] = None
-        self.pipe_placeholders = {}
+        self.pipe_vars: Dict[Tuple[Any, str], str] = {}
+        self.forbidden_pipe_names: Optional[FrozenSet[str]] = None
 
     @contextmanager
     def input_remap(self, var_name: str, outer_code: str):
@@ -292,17 +326,27 @@ class ReduceManager:
         finally:
             self.input_remap_binding = prev
 
-    def get_pipe_placeholder(self, owner_key, loop_code_input: str) -> str:
+    def get_pipe_var(
+        self, owner_key, loop_code_input: str, conv: BaseConversion, ctx
+    ) -> str:
         key = (owner_key, loop_code_input)
-        placeholder = self.pipe_placeholders.get(key)
-        if placeholder is None:
-            idx = len(self.pipe_placeholders)
-            placeholder = "__cv_pipe_{}__".format(idx)
-            while placeholder in loop_code_input:
-                idx += 1
-                placeholder = "__cv_pipe_{}__".format(idx)
-            self.pipe_placeholders[key] = placeholder
-        return placeholder
+        pipe_var = self.pipe_vars.get(key)
+        if pipe_var is None:
+            if self.forbidden_pipe_names is None:
+                self.forbidden_pipe_names = (
+                    _collect_inline_identifiers(self.reducer_root)
+                    if self.reducer_root is not None
+                    else frozenset()
+                )
+            forbidden = self.forbidden_pipe_names.union(
+                _IDENT_RE.findall(loop_code_input)
+            )
+            while True:
+                pipe_var = conv.gen_random_name("_pipe_row", ctx)
+                if pipe_var not in forbidden:
+                    break
+            self.pipe_vars[key] = pipe_var
+        return pipe_var
 
     def resolve_loop_input(self, code_input: str) -> str:
         if (
@@ -326,15 +370,18 @@ class ReduceManager:
     def label_scope(self):
         """Track labels of one reducer argument (where/value/initial/default).
 
-        Labels written inside are visible only within this scope.
+        Labels written inside are visible only within this scope. Nestable so
+        reducer-containing defaults enforce isolation in both directions.
         """
-        assert self.scope_label_reads is None
+        prev_reads = self.scope_label_reads
+        prev_writes = self.scope_label_writes
         reads = self.scope_label_reads = set()
         writes = self.scope_label_writes = set()
         try:
             yield
         finally:
-            self.scope_label_reads = self.scope_label_writes = None
+            self.scope_label_reads = prev_reads
+            self.scope_label_writes = prev_writes
         self.label_writes |= writes
         self.label_external_reads |= reads - writes
 
@@ -405,35 +452,19 @@ class ReduceManager:
             if matched_key is not None:
                 record.where_key = matched_key
             else:
-                record.where_key = ("where", record.where_code)
+                record.where_key = ("where", record.paired_where_token or slot)
                 record.where_bindable = False
 
-        pipe_placement = None
-        bind_guard = None
-        if record.pipe_binding is not None:
-            pipe_placement, bind_token, placeholder, bind_expr = (
-                record.pipe_binding
-            )
-            if bind_token is None:
-                bind_token = object()
-            bind_guard = ("bind", bind_token, placeholder, bind_expr)
-
         guard_chain = []
-        if pipe_placement == "before_where":
-            guard_chain.append(bind_guard)
+        if record.pipe_binding is not None:
+            guard_chain.append(("bind", *record.pipe_binding))
         if record.where_code is not None:
             guard_chain.append(("if", record.where_key, record.where_code))
-        if pipe_placement == "after_where":
-            guard_chain.append(bind_guard)
-        for idx, (val_key, code, flag) in enumerate(
-            zip(record.value_keys, record.value_codes, record.not_none_flags)
+        for val_key, code, flag in zip(
+            record.value_keys, record.value_codes, record.not_none_flags
         ):
-            if pipe_placement == ("before_not_none", idx):
-                guard_chain.append(bind_guard)
             if flag:
                 guard_chain.append(("not_none", val_key, code))
-        if pipe_placement == "before_body":
-            guard_chain.append(bind_guard)
 
         record.guard_chain = tuple(guard_chain)
         self.records.append(record)
@@ -458,12 +489,12 @@ class ReduceManager:
             kwargs["value{}".format(i)] = active_bindings.get(key, code)
         return kwargs
 
-    def _emit_lines(self, code, lines, record, active_bindings, pipe_renames):
+    def _emit_lines(self, code, lines, record, active_bindings):
         if not lines:
             return
         kwargs = self._record_kwargs(record, active_bindings)
         for line in lines:
-            code.add_line(_apply_pipe_renames(line % kwargs, pipe_renames), 0)
+            code.add_line(line % kwargs, 0)
 
     def _emit_scope(
         self,
@@ -472,17 +503,11 @@ class ReduceManager:
         plan,
         with_init,
         active_bindings,
-        pipe_renames=(),
         after_temps=None,
     ):
         local_temps = plan.temps.get(id(node), ())
         for tmp_name, key, tmp_code in local_temps:
-            code.add_line(
-                "{} = {}".format(
-                    tmp_name, _apply_pipe_renames(tmp_code, pipe_renames)
-                ),
-                0,
-            )
+            code.add_line("{} = {}".format(tmp_name, tmp_code), 0)
             active_bindings[key] = tmp_name
         if after_temps is not None:
             after_temps()
@@ -495,7 +520,6 @@ class ReduceManager:
                     record.prepare_first_lines,
                     record,
                     active_bindings,
-                    pipe_renames,
                 )
             if self.aggregate_mode:
                 code.add_line("checksum_ += 1", 0)
@@ -508,7 +532,6 @@ class ReduceManager:
                         record.reduce_lines,
                         record,
                         active_bindings,
-                        pipe_renames,
                     )
             code.incr_indent_level(-1)
         elif not with_init and node.reducers:
@@ -518,26 +541,12 @@ class ReduceManager:
                     record.reduce_lines,
                     record,
                     active_bindings,
-                    pipe_renames,
                 )
 
         def _emit_bind_child(guard, child):
-            _, _, placeholder, bind_expr = guard
-            tmp_name = plan.bind_names.get(id(child), placeholder)
-            code.add_line(
-                "{} = {}".format(
-                    tmp_name, _apply_pipe_renames(bind_expr, pipe_renames)
-                ),
-                0,
-            )
-            next_renames = (
-                pipe_renames + ((placeholder, tmp_name),)
-                if tmp_name != placeholder
-                else pipe_renames
-            )
-            self._emit_scope(
-                code, child, plan, with_init, active_bindings, next_renames
-            )
+            _, _, pipe_var, bind_expr = guard
+            code.add_line("{} = {}".format(pipe_var, bind_expr), 0)
+            self._emit_scope(code, child, plan, with_init, active_bindings)
 
         for guard, child in node.children.items():
             if guard[0] == "bind" and child.reducers:
@@ -548,9 +557,7 @@ class ReduceManager:
                     _emit_bind_child(guard, child)
                 continue
             kind, guard_key, guard_expr = guard
-            rendered = _apply_pipe_renames(
-                active_bindings.get(guard_key, guard_expr), pipe_renames
-            )
+            rendered = active_bindings.get(guard_key, guard_expr)
             if kind == "not_none":
                 guard_line = (
                     "if {} is not None:".format(rendered)
@@ -560,9 +567,7 @@ class ReduceManager:
             else:
                 guard_line = "if {}:".format(rendered)
             code.add_line(guard_line, 1)
-            self._emit_scope(
-                code, child, plan, with_init, active_bindings, pipe_renames
-            )
+            self._emit_scope(code, child, plan, with_init, active_bindings)
             code.incr_indent_level(-1)
         for _, key, _ in local_temps:
             del active_bindings[key]
@@ -851,7 +856,7 @@ class Grouper(BaseConversion):
         function_ctx.add_arg("data_", This())
 
         reduce_manager = ReduceManager(
-            var_row, var_agg_data, self.aggregate_mode
+            var_row, var_agg_data, self.aggregate_mode, self.reducer
         )
         with function_ctx:
             if "current_reduce_manager" not in ctx:

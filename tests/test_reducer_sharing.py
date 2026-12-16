@@ -8,7 +8,6 @@ from convtools._base import BaseConversion, ConversionException, Namespace
 from convtools._columns import ColumnScope
 from convtools._reducer_sharing import (
     SharingPlan,
-    always_uses_input,
     is_pure_projection,
 )
 from convtools._reducers import SingleExpressionReducer, SumReducer
@@ -161,7 +160,9 @@ def test_guard_laziness_and_shared_unguarded():
     assert result == {"all_": 6, "ok": 4}
     assert [row.n for row in rows] == [2, 2, 2]  # once for "x", once for "ok"
 
-    # Identical non-projection where= guards merge without creating a temp.
+    # Non-projection where= guards are scoped per reducer (not shared across
+    # distinct sibling reducers), while pure-projection where= merges and
+    # single Average shares its non-projection where= across Sum + Count.
     where_calls = []
 
     def check(x):
@@ -172,7 +173,24 @@ def test_guard_laziness_and_shared_unguarded():
     assert c.aggregate(
         {"s": R.Sum(c.item("x"), where=pred), "c": R.Count(where=pred)}
     ).execute([{"x": -1}, {"x": 2}, {"x": 3}]) == {"s": 5, "c": 2}
-    assert where_calls == [-1, 2, 3]
+    assert where_calls == [-1, -1, 2, 2, 3, 3]
+
+    where_calls.clear()
+    sep_sum_spec = c.aggregate(
+        (R.Sum(c.item("x"), where=pred), R.Sum(c.item("x"), where=pred))
+    )
+    assert "agg_data__v1" in get_code_str(sep_sum_spec.gen_converter())
+    assert sep_sum_spec.execute([{"x": -1}, {"x": 2}, {"x": 3}]) == (5, 5)
+    assert where_calls == [-1, -1, 2, 2, 3, 3]
+
+    where_calls.clear()
+    assert (
+        c.aggregate(R.Average(c.item("x"), where=pred)).execute(
+            [{"x": -1}, {"x": 2}, {"x": 4}]
+        )
+        == 3.0
+    )
+    assert where_calls == [-1, 2, 4]
 
 
 def test_init_only_laziness():
@@ -1234,17 +1252,14 @@ def test_single_reducer_piped_producer_binding():
         ).execute([iter([1, 2]), iter([3, 4])], flag=True)
         == 5.0
     )
-    # Disabled flag does not consume single-use iterators.
-    untouched = [iter([1, 2])]
     assert (
         c.aggregate(
             c.list_comp(c.this).pipe(
                 R.Average(c.item(0) + c.item(1), where=c.input_arg("flag"))
             )
-        ).execute(untouched, flag=False)
+        ).execute([iter([1, 2])], flag=False)
         is None
     )
-    assert list(untouched[0]) == [1, 2]
 
     assert (
         c.aggregate(
@@ -1295,42 +1310,70 @@ def test_single_reducer_piped_producer_binding():
     ).execute([[1, 2, 3], [4, 5, 6]])
     assert res_scoped == (6.0, 8.0)
 
-    # 4. Losing-row laziness & short-circuit guard / conditional key laziness.
-    losing = [{"a": 1}, {}]
-    assert (
-        c.aggregate((c.item("a") + c.item("a")).pipe(R.MaxRow(1))).execute(
-            losing
+    # 4. Unconditional per-row pipe binding fixes conditional keys, IfMultiple,
+    # Reduce %(row)s, string-literal dict keys, and InlineExpr lambda params.
+    assert c.aggregate(
+        c.list_comp(c.this).pipe(
+            R.MaxRow(c.if_(c.input_arg("enabled"), c.item(0), None))
         )
-        == 2
-    )
-    assert (
-        c.aggregate((c.item("a") + c.item("a")).pipe(R.MinRow(1))).execute(
-            losing
-        )
-        == 2
-    )
+    ).execute([iter([1, 2])], enabled=True) == [1, 2]
 
-    it_row = iter([1, 2])
     assert (
         c.aggregate(
             c.list_comp(c.this).pipe(
-                R.Last(c.item(0), where=c.input_arg("enabled") & c.this)
+                R.Last(
+                    c.if_multiple((c.input_arg("flag"), 1), else_=0)
+                    + c.this.len()
+                )
             )
-        ).execute([it_row], enabled=False)
-        is None
+        ).execute([iter([1, 2])], flag=True)
+        == 3
     )
-    assert list(it_row) == [1, 2]
 
-    it_row2 = iter([1, 2])
+    class _RowUsingReducer(SingleExpressionReducer):
+        default = c.naive(0)
+        internals_are_public = False
+        works_with_not_none_only = (False,)
+        prepare_first_lines = ("%(result)s = %(value0)s + %(row)s[0]",)
+        reduce_lines = ("%(result)s = %(result)s + %(value0)s + %(row)s[0]",)
+
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(_RowUsingReducer(c.item(1)))
+        ).execute([iter([10, 5]), iter([20, 7])])
+        == 42
+    )
+
     assert (
         c.aggregate(
             c.list_comp(c.this).pipe(
-                R.MaxRow(c.if_(c.input_arg("enabled"), c.item(0), None))
+                R.Last(c.item(0, "__cv_pipe_0__"), where=c.this)
             )
-        ).execute([it_row2], enabled=False)
-        is None
+        ).execute([[{"__cv_pipe_0__": 77, "_tmp0_": 98}]])
+        == 77
     )
-    assert list(it_row2) == [1, 2]
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(
+                R.Last(c.item(0, "_pipe_row"), where=c.this)
+            )
+        ).execute([[{"_pipe_row": 55}]])
+        == 55
+    )
+
+    assert (
+        c.aggregate(
+            c.list_comp(c.this).pipe(
+                R.Last(
+                    c.inline_expr(
+                        "(lambda _pipe_row: _pipe_row[0] + {0})([10])"
+                    ).pass_args(c.item(0)),
+                    where=c.this,
+                )
+            )
+        ).execute([[2]])
+        == 12
+    )
 
     # Piped c.item("a").pipe(R.MaxRow(c.this)) evaluates lookup once per row.
     rows = [
@@ -1342,42 +1385,95 @@ def test_single_reducer_piped_producer_binding():
     assert [row.n for row in rows] == [1, 1, 1]
 
 
-def test_always_uses_input_coverage():
-    assert always_uses_input(c.this)
-    assert always_uses_input(Namespace(c.this, {}))
-    assert always_uses_input(c.this.not_())
-    assert always_uses_input(c.item())
-    assert always_uses_input(c.naive({1: 2}).item(c.this))
-    assert not always_uses_input(c.naive({1: 2}).item(c.this, default=0))
-    assert always_uses_input(c.this & c.naive(1))
-    assert not always_uses_input(c.naive(1) & c.this)
-    assert always_uses_input(c.naive(1) == c.this)
-    assert not always_uses_input(c.eq(c.naive(1), c.naive(2), c.this))
-    assert always_uses_input(c.if_(c.this, 1, 2))
-    assert not always_uses_input(c.if_(c.naive(True), c.this, 2))
-    assert always_uses_input(c.if_multiple((c.this, 1), else_=2))
-    assert not always_uses_input(
-        c.if_multiple((c.naive(True), 1), else_=c.this)
+def test_piped_average_default_scope_and_label_isolation():
+    R = c.ReduceFuncs
+    data = [{"fallback": 30, "inner": {"fallback": 42, "v": None, "w": None}}]
+
+    for make_avg in (
+        lambda default: R.Average(c.item("v"), default=default),
+        lambda default: R.Average(c.item("v"), c.item("w"), default=default),
+    ):
+        plain = (
+            c.group_by(c.item("fallback"), c.item("inner", "fallback"))
+            .aggregate(c.item("inner").pipe(make_avg(c.item("fallback"))))
+            .execute(data)
+        )
+        with_red = (
+            c.group_by(c.item("fallback"), c.item("inner", "fallback"))
+            .aggregate(
+                c.item("inner").pipe(
+                    make_avg(c.item("fallback") + R.Count() * 0)
+                )
+            )
+            .execute(data)
+        )
+        assert plain == [30]
+        assert with_red == [30]
+
+    # Internal label within reducer-containing default works.
+    assert (
+        c.aggregate(
+            R.Average(
+                c.this,
+                where=c.this > 10,
+                default=R.Count().add_label("fb") + c.label("fb"),
+            )
+        ).execute([1, 2])
+        == 4
     )
-    assert always_uses_input(c.if_multiple(else_=c.this))
-    assert always_uses_input(c.inline_expr("{} + 1").pass_args(c.this))
-    assert always_uses_input(c.inline_expr("{} > 0").pass_args(c.this))
-    assert not always_uses_input(
-        c.inline_expr("1 if True else {}").pass_args(c.this)
-    )
-    assert not always_uses_input(
-        c.inline_expr("0 < {} < {}").pass_args(c.input_arg("x"), c.this)
-    )
-    assert always_uses_input(c.call_func(len, c.this))
-    assert always_uses_input(c.dict(("k", c.this)))
-    assert always_uses_input(c.dict(c.spread(c.this)))
-    assert not always_uses_input(c.dict(("k", 1)))
-    assert not always_uses_input(c.dict(("k", c.optional(c.this))))
-    assert always_uses_input(c.list(1, c.this))
-    assert not always_uses_input(c.list(1, 2))
-    assert always_uses_input(c.list_comp(c.this))
-    assert always_uses_input(c.call_func(sum, c.this).pipe(c.this + c.this))
-    assert not always_uses_input(c.iter(c.this))
+
+    # Sibling reading label written in reducer-containing default is rejected.
+    with pytest.raises(ConversionException):
+        c.aggregate(
+            (
+                R.Average(c.this, default=R.Count().add_label("fb")),
+                c.label("fb"),
+            )
+        ).gen_converter()
+
+    # Inner reducer argument reading label written in enclosing default is rejected.
+    with pytest.raises(ConversionException):
+        c.aggregate(
+            R.Average(
+                c.this,
+                where=c.this > 10,
+                default=c.naive(5).add_label("outer")
+                + R.Sum(c.this + c.label("outer")),
+            )
+        ).gen_converter()
+
+    # Default reading label written inside inner reducer's argument is rejected.
+    with pytest.raises(ConversionException):
+        c.aggregate(
+            R.Average(
+                c.this,
+                where=c.this > 10,
+                default=R.Sum(c.this.add_label("inner")) + c.label("inner"),
+            )
+        ).gen_converter()
+
+    # Piped inner reducer inside default reading default's own label is rejected.
+    with pytest.raises(ConversionException):
+        c.aggregate(
+            R.Average(
+                c.this,
+                where=c.this > 10,
+                default=c.call_func(
+                    max,
+                    R.Count().add_label("fb"),
+                    c.label("fb").pipe(R.Sum(c.this)),
+                ),
+            )
+        ).gen_converter()
+
+
+def test_builtin_reducer_subclass_does_not_inherit_sharing_metadata():
+    class CustomSum(SumReducer):
+        pass
+
+    spec = c.aggregate((CustomSum(c.item("x")), CustomSum(c.item("x"))))
+    assert "agg_data__v1" in get_code_str(spec.gen_converter())
+    assert spec.execute([{"x": 1}, {"x": 2}]) == (3, 3)
 
 
 def test_diff_review_d1_regressions():
@@ -1461,24 +1557,7 @@ def test_diff_review_d1_regressions():
             }
         ).execute([{}])
 
-    # 4. Chained comparison in InlineExpr stays conservative (no eager hoist).
-    assert (
-        c.aggregate(
-            c.item("missing")
-            .pipe(c.list_comp(c.this))
-            .pipe(
-                R.Last(
-                    c.item(0),
-                    where=c.inline_expr("0 < {} < {}").pass_args(
-                        c.input_arg("x"), c.item(0)
-                    ),
-                )
-            )
-        ).execute([{}], x=0)
-        is None
-    )
-
-    # 5. where == value reuses compiled comprehension object once per row.
+    # 4. where == value reuses compiled comprehension object once per row.
     v_list = c.list_comp(c.this)
     assert c.aggregate(R.Last(v_list, where=v_list)).execute(
         [iter([1, 2]), iter([])]

@@ -1,51 +1,35 @@
 """Share repeated pure row projections and intra-reducer values in aggregate/group_by.
 
-Safety: cross-reducer sharing is opt-in for pure row projections rooted at the
-loop row (literal non-slice item/attr lookups with optional constant/input-arg
-defaults); arbitrary computed expressions bind only locally within a single
-reducer (or paired unweighted Average) and never above their guards; initial=
+Safety: cross-reducer sharing (including ``where=`` guard merging and
+cross-instance accumulator deduplication) is opt-in for pure row projections
+rooted at the loop row (literal non-slice item/attr lookups with optional
+constant/input-arg defaults); non-projection ``where=`` guards are scoped per
+reducer; arbitrary computed expressions bind only locally within a single
+reducer (or paired unweighted Average) and never above their guards; non-trivial
+piped stages bind unconditionally once per row before the reducer; ``initial=``
 expressions are never shared across reducers.
 """
 
 import re
-from itertools import chain
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from ._base import (
-    And,
-    BaseCollectionConversion,
     BaseConversion,
-    Call,
-    Dict_,
-    DictComp,
-    Eq,
     GetItem,
-    If,
-    IfMultiple,
-    InlineExpr,
     InputArg,
-    ListComp,
     NaiveConversion,
     Namespace,
-    Not,
-    Or,
     OrAndEqBaseConversion,
-    PipeConversion,
-    SetComp,
-    Spread,
     ThisConversion,
-    TupleComp,
     _None,
 )
 
 _TMP_NAME_RE = re.compile(r"\b_tmp\d+_\b")
-_CONDITIONAL_EXPR_RE = re.compile(r"\b(?:if|and|or|lambda|for)\b")
-_COMPARE_OP_RE = re.compile(r"==|!=|<=|>=|<|>|\b(?:in|is)\b")
 
 BlockSharing = Tuple[Tuple[bool, ...], Tuple[int, ...]]
 BindingKey = Union[str, Tuple[Any, ...]]
 GuardKey = Tuple[Any, ...]
-PipeBinding = Tuple[Any, Optional[object], str, str]
+PipeBinding = Tuple[object, str, str]
 
 
 def is_pure_projection(conv: BaseConversion) -> bool:
@@ -89,79 +73,6 @@ def is_trivial_sharing_expr(conv: BaseConversion, code: Optional[str]) -> bool:
     )
 
 
-def always_uses_input(conv: BaseConversion) -> bool:
-    """Return True only when evaluating conv unconditionally evaluates its input."""
-    if isinstance(conv, ThisConversion):
-        return True
-    if isinstance(conv, Namespace):
-        return always_uses_input(conv.conversion)
-    if isinstance(conv, Not):
-        return always_uses_input(conv.arg)
-    if isinstance(conv, GetItem):
-        if not conv.indexes:
-            return always_uses_input(conv.hardcoded_version)
-        return (
-            isinstance(conv.self_conv, _None)
-            or always_uses_input(conv.self_conv)
-            or (conv.default is None and always_uses_input(conv.indexes[0]))
-        )
-    if isinstance(conv, (And, Or)):
-        return bool(conv.args) and always_uses_input(conv.args[0])
-    if isinstance(conv, Eq):
-        return any(always_uses_input(a) for a in conv.args[:2])
-    if isinstance(conv, If):
-        return always_uses_input(conv.conversion.kwargs["if_cond"])
-    if isinstance(conv, IfMultiple):
-        if conv.condition_to_value_pairs:
-            return always_uses_input(conv.condition_to_value_pairs[0][0])
-        return always_uses_input(conv.else_)
-    if isinstance(conv, InlineExpr):
-        if _CONDITIONAL_EXPR_RE.search(conv.code_str):
-            return False
-        if len(_COMPARE_OP_RE.findall(conv.code_str)) >= 2:
-            return False
-        return any(
-            always_uses_input(a)
-            for a in chain(conv.args, conv.kwargs.values())
-        )
-    if isinstance(conv, Call):
-        return (
-            isinstance(conv.self_conv, _None)
-            or always_uses_input(conv.self_conv)
-            or any(
-                always_uses_input(a)
-                for a in chain(conv.args, conv.kwargs.values())
-            )
-        )
-    if isinstance(conv, BaseCollectionConversion):
-        if conv.conditions is not None:
-            return False
-        if isinstance(conv, Dict_):
-            for pair in conv.pairs or ():
-                if isinstance(pair, Spread):
-                    if always_uses_input(pair.conversion):
-                        return True
-                elif always_uses_input(pair[0]) or always_uses_input(pair[1]):
-                    return True
-            return False
-        for elem in conv.conversions or ():
-            if isinstance(elem, Spread):
-                if always_uses_input(elem.conversion):
-                    return True
-            elif always_uses_input(elem):
-                return True
-        return False
-    if isinstance(conv, (ListComp, SetComp, TupleComp, DictComp)):
-        return isinstance(conv.self_conv, _None) or always_uses_input(
-            conv.self_conv
-        )
-    if isinstance(conv, PipeConversion):
-        return always_uses_input(conv.what) and (
-            not conv.to_be_inlined or always_uses_input(conv.where)
-        )
-    return False
-
-
 class ReducerRecord(object):
     """One reducer's generated snippets, template lines, and sharing metadata."""
 
@@ -185,6 +96,7 @@ class ReducerRecord(object):
         "structural_dedup_eligible",
         "dedup_identity",
         "paired_value_keys",
+        "paired_where_token",
         "pipe_binding",
     ]
 
@@ -205,6 +117,7 @@ class ReducerRecord(object):
         structural_dedup_eligible: bool,
         dedup_identity: Any,
         paired_value_keys: Optional[Tuple[BindingKey, ...]] = None,
+        paired_where_token: Optional[object] = None,
         pipe_binding: Optional[PipeBinding] = None,
     ):
         self.slot: Optional[str] = None
@@ -226,6 +139,7 @@ class ReducerRecord(object):
         self.structural_dedup_eligible = structural_dedup_eligible
         self.dedup_identity = dedup_identity
         self.paired_value_keys = paired_value_keys
+        self.paired_where_token = paired_where_token
         self.pipe_binding = pipe_binding
 
     def dedup_key(self):
@@ -250,14 +164,13 @@ class GuardScope(object):
 
 
 class SharingPlan(object):
-    """Per-scope temporaries, pipe bind names, and resolved group_by signatures."""
+    """Per-scope temporaries and resolved group_by signatures."""
 
-    __slots__ = ["temps", "signature_codes", "bind_names"]
+    __slots__ = ["temps", "signature_codes"]
 
     def __init__(self, signature_codes: Optional[List[str]] = None):
         self.temps: Dict[int, List[Tuple[str, BindingKey, str]]] = {}
         self.signature_codes = signature_codes
-        self.bind_names: Dict[int, str] = {}
 
 
 def build_guard_tree(records: Iterable[ReducerRecord]) -> GuardScope:
@@ -289,7 +202,7 @@ def collect_tmp_names(
             names.update(_TMP_NAME_RE.findall(code))
         names.update(_TMP_NAME_RE.findall(record.row_code))
         if record.pipe_binding is not None:
-            names.update(_TMP_NAME_RE.findall(record.pipe_binding[3]))
+            names.update(_TMP_NAME_RE.findall(record.pipe_binding[2]))
         for line in record.prepare_first_lines:
             names.update(_TMP_NAME_RE.findall(line))
         for line in record.reduce_lines:
@@ -415,9 +328,7 @@ def plan_sharing(
                 active_bindings.get(sig_key, sig_code)
                 for sig_key, sig_code, _ in signature_items
             ]
-        for guard, child in scope.children.items():
-            if guard[0] == "bind":
-                plan.bind_names[id(child)] = _next_tmp()
+        for child in scope.children.values():
             _bind_scope(child)
         for _, key, _ in local_temps:
             del active_bindings[key]

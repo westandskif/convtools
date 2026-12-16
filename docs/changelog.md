@@ -5,15 +5,17 @@
 - replaced AST subexpression CSE in `c.aggregate` and `c.group_by` with
   opt-in pure row-projection sharing (literal non-slice `c.item`, literal
   `c.attr`, and chained paths rooted at the loop row, including constant /
-  `c.input_arg` defaults), guard merging, and intra-reducer local binding
-  (including render-once `Average` and single-reducer piped-producer binding);
-  arbitrary computed expressions are no longer shared across distinct sibling
-  reducers (use explicit `c.iter(...).pipe(c.aggregate(...))` pre-projection to
-  share them), custom `c.reduce(c.inline_expr(...), ...)` templates substitute
-  conservatively like macros, and cross-instance accumulator deduplication is
-  now opt-in on safe built-ins over pure projections with no explicit `initial=`
-  (reusing the same reducer instance still always deduplicates); aggregation
-  compile times are substantially faster
+  `c.input_arg` defaults), pure-projection guard merging, and intra-reducer
+  local binding (including render-once `Average` and unconditional per-row
+  binding of non-trivial piped stages before a reducer); arbitrary computed
+  expressions (including non-projection `where=` filters) are no longer shared
+  across distinct sibling reducers (use explicit
+  `c.iter(...).pipe(c.aggregate(...))` pre-projection to share them), custom
+  `c.reduce(c.inline_expr(...), ...)` templates substitute conservatively like
+  macros, and cross-instance accumulator deduplication is now opt-in on safe
+  built-ins over pure projections (values and `where=`) with no explicit
+  `initial=` (reusing the same reducer instance still always deduplicates);
+  aggregation compile times are substantially faster
 
 **Bugfix**
 

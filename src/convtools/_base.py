@@ -17,7 +17,6 @@ from random import Random
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     Dict,
     Generic,
     Iterator,
@@ -2254,9 +2253,7 @@ class If(BaseConversion):
             if_false.total_weight,
         )
 
-        self.conversion: InlineExpr = type_cast(
-            InlineExpr, self.ensure_conversion(conversion)
-        )
+        self.conversion = self.ensure_conversion(conversion)
 
     def gen_code_and_update_ctx(self, code_input, ctx):
         return self.conversion.gen_code_and_update_ctx(code_input, ctx)
@@ -3869,7 +3866,11 @@ class PipeConversion(BaseConversion):
     def gen_code_and_update_ctx(self, code_input, ctx):
         if self.to_be_inlined:
             managers = ctx.get("current_reduce_manager")
-            if managers and self.where.contents & self.ContentTypes.REDUCER:
+            if (
+                managers
+                and managers[-1].accepts_reducers
+                and self.where.contents & self.ContentTypes.REDUCER
+            ):
                 reduce_manager = managers[-1]
                 stage = self.what
                 tail = self.where
@@ -3890,9 +3891,10 @@ class PipeConversion(BaseConversion):
                         tail = tail.where
                 loop_input = reduce_manager.resolve_loop_input(code_input)
                 if loop_input != code_input:
-                    loop_what_code = stage.gen_code_and_update_ctx(
-                        loop_input, ctx
-                    )
+                    with reduce_manager.label_scope():
+                        loop_what_code = stage.gen_code_and_update_ctx(
+                            loop_input, ctx
+                        )
                     if tail.self_content_type & self.ContentTypes.REDUCER:
                         with reduce_manager.input_remap(
                             loop_what_code, loop_what_code
@@ -3900,10 +3902,14 @@ class PipeConversion(BaseConversion):
                             return tail.gen_code_and_update_ctx(
                                 loop_what_code, ctx
                             )
-                    what_code = stage.gen_code_and_update_ctx(code_input, ctx)
+                    with reduce_manager.label_scope():
+                        what_code = stage.gen_code_and_update_ctx(
+                            code_input, ctx
+                        )
                     with reduce_manager.input_remap(what_code, loop_what_code):
                         return tail.gen_code_and_update_ctx(what_code, ctx)
-                what_code = stage.gen_code_and_update_ctx(code_input, ctx)
+                with reduce_manager.label_scope():
+                    what_code = stage.gen_code_and_update_ctx(code_input, ctx)
                 return tail.gen_code_and_update_ctx(what_code, ctx)
             what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
             where_code = self.where.gen_code_and_update_ctx(what_code, ctx)
