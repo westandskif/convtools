@@ -1169,9 +1169,7 @@ def test_aggregate_reducers_reuse():
     ]
     result = converter(data)
     assert result == [[0, -1, 0], [0, 7, 0], [0, 0, 77], 77]
-    # Non-projection calls are not shared across distinct sibling reducers,
-    # while Max still binds locally so track(77) runs once per sibling.
-    assert calls == [77, 77]
+    assert calls == [77, 77, 77, 77]
 
     converter = c.aggregate(
         [
@@ -1890,3 +1888,39 @@ def test_median_and_percentile_with_decimal():
     result = f(data_even)
     assert isinstance(result, Decimal)
     assert result == Decimal("2.5")
+
+
+@pytest.mark.parametrize(
+    "value", [c.this, c.this.as_type(int), c.call_func(lambda x: x, c.this)]
+)
+def test_grouped_and_ungrouped_reducers_agree(value):
+    R = c.ReduceFuncs
+    key = c.this % 2
+    spec = (
+        R.Sum(value),
+        R.SumOrNone(value),
+        R.Max(value),
+        R.MaxRow(value),
+        R.Min(value),
+        R.MinRow(value),
+        R.DictSum(key, value),
+        R.DictSumOrNone(key, value),
+        R.DictMax(key, value),
+        R.DictMin(key, value),
+        R.DictCountDistinct(key, value),
+    )
+    expected = (
+        15,
+        15,
+        5,
+        5,
+        0,
+        0,
+        {0: 6, 1: 9},
+        {0: 6, 1: 9},
+        {0: 4, 1: 5},
+        {0: 0, 1: 1},
+        {0: 3, 1: 3},
+    )
+    assert c.aggregate(spec).execute(range(6)) == expected
+    assert c.group_by(1).aggregate(spec).execute(range(6)) == [expected]

@@ -9,7 +9,6 @@ from collections import deque
 from contextlib import ExitStack
 from copy import copy
 from datetime import date, datetime
-from decimal import Decimal
 from io import StringIO
 from itertools import chain
 from keyword import iskeyword
@@ -208,7 +207,6 @@ class BaseConversion(Generic[CT]):
     self_content_type = ContentTypes.FUNCTION_OF_INPUT
 
     class OutputHints:
-        NOT_NONE = 1
         ORDERING_DESC = 2
         ORDERING_NONE_LAST = 4
         ORDERING_NONE_FIRST = 8
@@ -376,6 +374,9 @@ class BaseConversion(Generic[CT]):
             if (isinstance(dep, InputArg) or is_lazy)
             and dep.name not in args_to_skip
         }
+        for _, row_name in ctx.get("__column_ref_scopes", ()):
+            if row_name:
+                args[row_name, True] = LazyEscapedString(row_name)
         if for_top_level_converter:
             non_resolved_lazy = [
                 dep_name for dep_name, is_lazy in args if is_lazy
@@ -510,14 +511,13 @@ class BaseConversion(Generic[CT]):
             "__exceptions_to_dump_sources",
             "__builtins__",
             "current_reduce_manager",
-            "grouper_function_by_id",
             "__column_ref_scopes",
             "defaultdict",
             "__deque__",
             "operator_itemgetter",
             "operator_attrgetter",
             "operator_index",
-            "ListSortedOnceWrapper",
+            "operator_is",
             "WelfordAccumulator",
             "WelfordCovarianceAccumulator",
             "ReversedOrdering",
@@ -1006,81 +1006,49 @@ class BaseConversion(Generic[CT]):
         return -self
 
     def __neg__(self) -> "InlineExpr":
-        return (
-            InlineExpr("-{0}")
-            .pass_args(self)
-            .add_hint(self.OutputHints.NOT_NONE)
-        )
+        return InlineExpr("-{0}").pass_args(self)
 
     def add(self, b) -> "InlineExpr":
         return self + b
 
     def __add__(self, b) -> "InlineExpr":
-        return (
-            InlineExpr("{0} + {1}")
-            .pass_args(self, b)
-            .add_hint(self.OutputHints.NOT_NONE)
-        )
+        return InlineExpr("{0} + {1}").pass_args(self, b)
 
     def mul(self, b) -> "InlineExpr":
         return self * b
 
     def __mul__(self, b) -> "InlineExpr":
-        return (
-            InlineExpr("{0} * {1}")
-            .pass_args(self, b)
-            .add_hint(self.OutputHints.NOT_NONE)
-        )
+        return InlineExpr("{0} * {1}").pass_args(self, b)
 
     def pow(self, b) -> "InlineExpr":
         return self**b
 
     def __pow__(self, b) -> "InlineExpr":
-        return (
-            InlineExpr("{0} ** {1}")
-            .pass_args(self, b)
-            .add_hint(self.OutputHints.NOT_NONE)
-        )
+        return InlineExpr("{0} ** {1}").pass_args(self, b)
 
     def sub(self, b) -> "InlineExpr":
         return self - b
 
     def __sub__(self, b) -> "InlineExpr":
-        return (
-            InlineExpr("{0} - {1}")
-            .pass_args(self, b)
-            .add_hint(self.OutputHints.NOT_NONE)
-        )
+        return InlineExpr("{0} - {1}").pass_args(self, b)
 
     def div(self, b) -> "InlineExpr":
         return self / b
 
     def __truediv__(self, b) -> "InlineExpr":
-        return (
-            InlineExpr("{0} / {1}")
-            .pass_args(self, b)
-            .add_hint(self.OutputHints.NOT_NONE)
-        )
+        return InlineExpr("{0} / {1}").pass_args(self, b)
 
     def mod(self, b) -> "InlineExpr":
         return self % b
 
     def __mod__(self, b) -> "InlineExpr":
-        return (
-            InlineExpr("{0} % {1}")
-            .pass_args(self, b)
-            .add_hint(self.OutputHints.NOT_NONE)
-        )
+        return InlineExpr("{0} % {1}").pass_args(self, b)
 
     def floor_div(self, b) -> "InlineExpr":
         return self // b
 
     def __floordiv__(self, b) -> "InlineExpr":
-        return (
-            InlineExpr("{0} // {1}")
-            .pass_args(self, b)
-            .add_hint(self.OutputHints.NOT_NONE)
-        )
+        return InlineExpr("{0} // {1}").pass_args(self, b)
 
     def len(self) -> "BaseConversion":
         """Shortcut for CallFunc(len, self)."""
@@ -1606,9 +1574,6 @@ def var_name_from_string(s):
     return s
 
 
-NOT_NONE_FUNCS = {len, int, float, Decimal}
-
-
 class NaiveConversion(BaseConversion):
     """Make outer variable available to code, to be generated.
 
@@ -1664,9 +1629,6 @@ class NaiveConversion(BaseConversion):
                     f"({value!r})" if value_type is int else repr(value)
                 )
 
-        if value is not None:
-            self.add_hint(self.OutputHints.NOT_NONE)
-
     def gen_code_and_update_ctx(self, code_input, ctx):
         if self.code_str:
             return self.code_str
@@ -1683,18 +1645,6 @@ class NaiveConversion(BaseConversion):
         value_name = self.gen_name(self.name_prefix, ctx, self.value)
         ctx["__naive_values__"][value_name] = self.value
         return f'__naive_values__["{value_name}"]'
-
-    def call(self, *args, **kwargs) -> "Call":
-        conv = super().call(*args, **kwargs)
-        try:
-            # sum(x, None) returns None; min / max can return None too
-            if self.value in NOT_NONE_FUNCS or (
-                self.value is sum and len(args) == 1 and not kwargs
-            ):
-                conv.add_hint(BaseConversion.OutputHints.NOT_NONE)
-        except TypeError:
-            pass
-        return conv
 
     @staticmethod
     def get_value(conversion) -> bool:
@@ -1743,43 +1693,6 @@ class ThisConversion(BaseConversion):
     def add_hint(self, hint: int):  # pylint: disable=useless-parent-delegation
         """Return a copy with the hint added to avoid mutating the singleton."""
         return super(ThisConversion, self.clone()).add_hint(hint)
-
-    def pipe(
-        self,
-        next_conversion,
-        *args,
-        label_input=None,
-        label_output=None,
-        **kwargs,
-    ) -> "BaseConversion":
-        """Pass the result of one conversion as an input to another.
-
-        If `next_conversion` is callable, it gets called with the previous result
-        passed as the first param.
-
-        Supports labeling both pipe input and output data (allows to apply
-        conversions before labeling).
-        """
-        next_conversion = ensure_conversion(next_conversion)
-        if (
-            label_input is None
-            and label_output is None
-            and not args
-            and not kwargs
-            and not (
-                isinstance(next_conversion, NaiveConversion)
-                and callable(next_conversion.value)
-            )
-        ):
-            return next_conversion
-
-        return super().pipe(
-            next_conversion,
-            *args,
-            label_input=label_input,
-            label_output=label_output,
-            **kwargs,
-        )
 
 
 This = ThisConversion()  # pylint: disable=invalid-name
@@ -2474,9 +2387,8 @@ class GetItem(BaseMethodConversion):
         elif self.default is not None and (
             not self.indexes_are_simple or not self.default_is_simple
         ):
-            # helper add_arg("data_", This()) for non-simple indexes/default;
-            # mark so a pipe does not also tuple-wrap the left side. When
-            # self_ is distinct from data_, that This() is an extra input use.
+            # When self_ is distinct from data_, the helper's data_ argument
+            # is an extra input use.
             self.contents |= self.ContentTypes.HIDDEN_INPUT_USAGE
             if self.self_conv is not self._none:
                 self.number_of_input_uses += 1
@@ -3602,16 +3514,9 @@ class PipeConversion(BaseConversion):
             )
             self.contents |= 4  # self.ContentTypes.NEW_LABEL
 
-    def __hash__(self):
-        return id(self)
-
     def has_hint(self, hint: int) -> int:
-        ordering_mask = self.OutputHints.ORDERING_MASK
-        if (self.output_hints & ordering_mask) and (hint & ordering_mask):
+        if self.output_hints:
             return self.output_hints & hint
-        own = self.output_hints & hint
-        if own:
-            return own
         if self.where is This:
             return self.what.has_hint(hint)
         return self.where.has_hint(hint)
@@ -3641,20 +3546,16 @@ class PipeConversion(BaseConversion):
             and managers[-1].accepts_reducers
             and self.where.contents & self.ContentTypes.REDUCER
         ):
-            reduce_manager = managers[-1]
-            loop_input = reduce_manager.resolve_loop_input(code_input)
-            loop_what_code = reduce_manager.register_pipe_getter(
-                self, self.what, loop_input, ctx
-            )
-            if self.where.self_content_type & self.ContentTypes.REDUCER:
-                with reduce_manager.input_remap(
-                    loop_what_code, loop_what_code
-                ):
-                    return self.where.gen_code_and_update_ctx(
-                        loop_what_code, ctx
-                    )
-            what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
-            with reduce_manager.input_remap(what_code, loop_what_code):
+            manager = managers[-1]
+            loop_input = manager.resolve_loop_input(code_input)
+            with manager.label_scope():
+                what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
+                loop_what = (
+                    what_code
+                    if loop_input == code_input
+                    else self.what.gen_code_and_update_ctx(loop_input, ctx)
+                )
+            with manager.input_remap(what_code, loop_what):
                 return self.where.gen_code_and_update_ctx(what_code, ctx)
 
         suffix = self.gen_random_suffix(ctx, "pipe")
@@ -3662,46 +3563,35 @@ class PipeConversion(BaseConversion):
         var_result = "result_"
         var_input = "input_"
 
-        function_ctx = self.input_args_container.as_function_ctx(
-            ctx, optimize_naive=True
-        )
+        function_ctx = self.input_args_container.as_function_ctx(ctx)
 
         what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
         with function_ctx:
             where_code = self.where.gen_code_and_update_ctx(var_input, ctx)
             function_ctx.add_arg(var_input, EscapedString(what_code))
             code = Code()
-            code.add_line("def placeholder", 1)
-
-            if self.label_input:
-                for label_name, label_c in self.label_input.items():
-                    managers = ctx.get("current_reduce_manager")
-                    if managers:
-                        managers[-1].note_label_write(label_name)
-                    code.add_line(
-                        f"{LabelConversion.labels_code_name}[{repr(label_name)}] = "
-                        f"{label_c.gen_code_and_update_ctx(var_input, ctx)}",
-                        0,
-                    )
-            if self.label_output:
-                code.add_line(f"{var_result} = {where_code}", 0)
-                for label_name, label_c in self.label_output.items():
-                    managers = ctx.get("current_reduce_manager")
-                    if managers:
-                        managers[-1].note_label_write(label_name)
-                    code.add_line(
-                        f"{LabelConversion.labels_code_name}[{repr(label_name)}] = "
-                        f"{label_c.gen_code_and_update_ctx(var_result, ctx)}",
-                        0,
-                    )
-                code.add_line(f"return {var_result}", 0)
-            else:
-                code.add_line(f"return {where_code}", 0)
-
-            code.lines_info[0] = (
-                0,
+            code.add_line(
                 f"def {converter_name}({function_ctx.get_def_all_args_code()}):",
+                1,
             )
+            for labels, source in (
+                (self.label_input, var_input),
+                (self.label_output, var_result),
+            ):
+                if not labels:
+                    continue
+                if source == var_result:
+                    code.add_line(f"{var_result} = {where_code}", 0)
+                    where_code = var_result
+                for label_name, label_c in labels.items():
+                    if managers:
+                        managers[-1].note_label_write(label_name)
+                    code.add_line(
+                        f"{LabelConversion.labels_code_name}[{label_name!r}] = "
+                        f"{label_c.gen_code_and_update_ctx(source, ctx)}",
+                        0,
+                    )
+            code.add_line(f"return {where_code}", -1)
 
             conversion = function_ctx.gen_conversion(
                 converter_name, code.to_string(0)

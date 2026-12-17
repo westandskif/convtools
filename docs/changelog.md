@@ -2,44 +2,29 @@
 
 **Changed**
 
-- removed pipe and `group_by` / `aggregate` optimizations for a clean baseline:
-  - removed `_heuristics.py`, weight-based pipe inlining, and `PipeConversion`
-    operator/method pushdown; ordinary non-identity pipes now always evaluate
-    their producer once via a helper function boundary
-  - removed AST subexpression CSE, guard-tree reordering, cross-reducer
-    temporary hoisting, guard/projection coalescing, same-instance and
-    structural accumulator deduplication, single-reducer comprehension
-    shortcuts (`Array` / `DictLast`), `c.aggregate`'s steady-state second loop,
-    `Grouper` post-aggregation method pushdown, and `c.aggregate`'s `ast.parse`
-    skip fast-path
-  - reducers now run strictly in user-written order in a single loop (with
-    early exit when all reducers are init-only `First`), init-only `First`
-    checks its uninitialized-slot guard outermost, and every reducer occurrence
-    accumulates into its own slot independently
-  - within a single built-in reducer, repeated eager uses of an operand bind
-    locally via explicit branch declarations so each argument evaluates once
-    per row; custom `c.reduce(c.inline_expr(...), ...)` templates substitute
-    conservatively like macros
-  - piping a row expression into reducers evaluates the producer lazily at most
-    once per row via a uniform per-pipe getter; to share an expensive row
-    calculation across sibling reducers, pre-project explicitly with
-    `c.iter(...).pipe(c.aggregate(...))`
-  - unweighted `Average` now uses a single `[sum, count]` accumulator that
-    skips `None` before accumulating and preserves typed zeros (`Decimal`,
-    `Fraction`, `timedelta`) consistently
+- Removed pipe inlining, identity shortcuts, and operator and method pushdown.
+  Ordinary pipes call a helper, including pipes starting with `c.this`.
+- `aggregate` and `group_by` now scan the full input in declaration order.
+  Each reducer occurrence gets its own accumulator. `First` continues checking
+  `where` after finding a match. Limit unbounded inputs before aggregating.
+- Reducers evaluate operands and piped inputs wherever they occur. A single
+  reducer can repeat a call or consume an iterator more than once. To compute
+  a value once per row, use `c.iter(...).pipe(c.aggregate(...))`.
+- Removed `NOT_NONE` hints. For example, `Count(value)` now evaluates
+  `value` even when it calls `len`.
+- Nested aggregations compile independently. Reusing one as both a grouping
+  key and an output expression can raise `ConversionException`.
+- `Sum` and `SumOrNone` use `+` even with a factory initializer. Repeated list
+  concatenation with `initial=list` now takes quadratic time.
+- `Average` applies each weight, including constants and the default of one.
+  Values must support multiplication by that weight. Sorted reducers sort
+  their own values when producing the result.
 
 **Bugfix**
 
-- fixed silent exhaustion of single-use iterators and aliasing of mutable
-  containers across reducers and piped reducer producers (including piped
-  `MaxRow`, chained pipes into reducers, independent pipes feeding the same
-  reducer instance, and Python <3.12 f-strings), preserved key-first evaluation
-  order in `Dict`, `DictLast`, `DictSum`, and `DictSumOrNone`, evaluated
-  `Average` / `WeightedAverage` `default=` against the outer row with label
-  isolation, scoped `Grouper` function memoization by active column/namespace
-  bindings, propagated `_none` / `_labels` content flags through
-  `BaseConversion.as_function_ctx`, and prevented collisions between generated
-  temporary names and user expressions
+- Nested pipes in `Table.update_all` can read the row through `c.col`.
+- `Average` evaluates `default=` in the outer aggregation scope. Generated
+  helpers receive the label dictionary and missing-value sentinel when needed.
 - generators and lambdas returned by `group_by` now retain their group's
   key and reducer values when evaluated after iteration advances
 - `c.aggregate` with a single `Array` or `DictLast` reducer now raises

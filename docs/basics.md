@@ -319,11 +319,13 @@ attributes of unknown pieces of code. Avoid using if possible.
 
 - **Code injection**: Never pass untrusted user input to inline expressions -
   they are executed as Python code.
-- **Macro-like substitution in `c.reduce`**: when passed as the reducer body to
-  `c.reduce(c.inline_expr(...), ...)`, placeholders substitute conservatively
-  like a macro without eagerly hoisting value operands. Use
-  `c.iter(...).pipe(c.aggregate(...))` to share an expensive row calculation
-  across sibling reducers.
+- **Repeated evaluation**. Each placeholder in `c.reduce(c.inline_expr(...), ...)`
+  inserts the corresponding expression. Reusing a placeholder may repeat a
+  function call. Built-in reducers can also repeat operands. Use
+  `c.iter(...).pipe(c.aggregate(...))` to compute a value once per row.
+- **F-strings**. Before Python 3.12, an inline f-string and a substituted
+  expression must use compatible quotes. For example, use double quotes
+  around the f-string when the expression contains `row_['x']`.
 - **Harder to debug**: Errors in inline expressions produce less helpful
   tracebacks.
 ///

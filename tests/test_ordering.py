@@ -177,6 +177,13 @@ def test_asc_desc_do_not_mutate():
     assert sk.try_get_key_or_index(k) is not None
 
 
+def test_ordering_options_are_keyword_only():
+    with pytest.raises(TypeError):
+        c.this.asc(True)  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        c.this.desc(True)  # type: ignore[misc]
+
+
 def test_pipe_ordering_hints():
     assert c.this.sort(key=c.this.pipe(int).desc()).execute(
         ["1", "3", "2"]
@@ -1086,7 +1093,7 @@ def test_sort_lexical_scopes_and_grouper_keys():
                 == expected
             )
 
-    prev_key = c.this.sort(reverse=c.this.len() > c.PREV.len()).as_type(tuple)
+    prev_key = c.sort(reverse=c.this.len() > c.PREV.len()).as_type(tuple)
     grouped = c.group_by(prev_key).aggregate((prev_key, c.ReduceFuncs.Count()))
     assert c.iter(c.cumulative(c.naive([0, 0]), grouped)).as_type(
         list

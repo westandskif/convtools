@@ -73,8 +73,8 @@ The public reducer inventory is generated from `c.ReduceFuncs`:
 | `PopulationStdDev` | Calculates population standard deviation, skipping `None`. |
 | `PopulationVariance` | Calculates population variance, skipping `None`. |
 | `StdDev` | Calculates sample standard deviation, skipping `None`. |
-| `Sum` | Sums values, treating `None` (and other falsy values) as `0`; default is `0`. Summing lists/tuples uses `result = result + value` (never mutates the first row's object) and is O(n^2); pass `initial=list` for linear in-place list accumulation (`Sum` still treats empty lists as `0`, which then raises). |
-| `SumOrNone` | Sums values; any `None` makes the result `None`. Summing lists/tuples uses `result = result + value` (never mutates the first row's object) and is O(n^2); pass `initial=list` for linear in-place list accumulation. |
+| `Sum` | Sums values, treating falsy values as zero. The default is zero. |
+| `SumOrNone` | Sums values. Any `None` makes the result `None`. |
 | `TopK` | `TopK(k, value)`: returns a list of the `k` most frequent non-`None` values, sorted by descending frequency. |
 | `Variance` | Calculates sample variance, skipping `None`. |
 
@@ -188,18 +188,14 @@ Notes:
    `n` (positive int), second is the value conversion.
  * note 6: `DictFirstN(n, key, value)` / `DictLastN(n, key, value)` — first
    positional arg is `n` (positive int); key and value are row conversions.
- * note 7: Both forms skip `None` values; the weighted
-   form also skips rows with a `None` weight. A zero total
-   weight returns `default`.
- * note 8: `Sum` / `DictSum` do not skip `None`; they treat `None` (and other
-   falsy values) as `0`. `DictSum` / `DictSumOrNone` are numeric reducers
-   (values must support `+` with the `int` 0 seed of a new key); to collect
-   lists per key use `DictArray`. Summing lists or tuples accumulates by
-   `result = result + value` (never mutates the first row's object) and is
-   O(n^2); pass `initial=list` for linear in-place list accumulation, e.g.
-   `c.ReduceFuncs.Sum(c.item("tags"), initial=list)` (`Sum` still treats
-   empty lists as `0`, which then raises). `DictSum` does not support
-   `initial=`. To sum `timedelta`s (or other types where a zero value is falsy)
+ * note 7: `Average(value, weight)` sums `value * weight` and divides by
+   the sum of the weights. The default weight is `1`. A row with a `None`
+   value or weight is skipped. A zero total weight returns `default`.
+ * note 8: `Sum` and `DictSum` treat every falsy value as `0`. This includes
+   empty lists. `Sum` and `SumOrNone` use `+` even with `initial=list`, so
+   repeated list concatenation takes quadratic time. For lists per key, use
+   `DictArray`. Both `DictSum` and `DictSumOrNone` require values that support
+   addition with the integer zero for new keys. To sum `timedelta` values,
    use `c.reduce(lambda a, b: a + b, c.item("d"), initial=timedelta())`.
 
 Special parameters:
@@ -218,29 +214,17 @@ can lose precision when an integer origin is rounded on float subtraction.
 
 ## Advanced: execution order, operand evaluation, and label scoping
 
-* **Strict user-declaration execution order:** Within each input row, reducers
-  execute strictly in the order you declare them — a `where=`-guarded reducer
-  written first runs before an unguarded reducer written second, and
-  interleaved guards never reorder. Init-only `First` checks its
-  uninitialized-slot guard outermost so its `where=` and value expressions stop
-  running after initialization.
-* **Operand evaluation and explicit sharing:**
-  - Within a **single** built-in reducer, repeated eager uses of an operand
-    (such as `Max(f(x))`, `DictSum(f(x), g(x))`, or `Average(f(x))`) bind
-    locally inside that reducer's active branch so each argument is evaluated
-    once per row. Distinct arguments of a reducer (`where=`, value, weight,
-    key) evaluate independently, and custom `c.reduce(c.inline_expr(...), ...)`
-    templates substitute arguments conservatively like macros.
-  - Every reducer occurrence in an aggregation accumulates into its own slot
-    independently (no cross-reducer sharing or automatic deduplication).
-    Piping a row expression into reducers evaluates that pipe's producer lazily
-    at most once per row via a per-pipe getter. To share an expensive row
-    calculation across sibling reducers — or across multiple arguments of one
-    reducer — pre-project each row explicitly with
-    `c.iter(...).pipe(c.aggregate(...))`:
+* **Input consumption**. Both `aggregate` and `group_by` read the full input.
+  `First` keeps the first matching value and still checks `where=` on later
+  rows. Limit an infinite stream before passing it to either operation.
+* **Evaluation order**. Reducers run in declaration order for each row.
+  Each occurrence accumulates independently. A reducer can evaluate an
+  expression more than once, including the input piped into it. For example,
+  `Max(f(x))` can call `f` to check for `None`, compare values, and store
+  a new maximum. Repeated calls to `next` can consume different values.
+  Compute a value once before reduction when that matters.
 
   ```python
-  # Pre-project once per row, then aggregate over the parsed dicts:
   c.iter(c.call_func(json.loads, c.this)).pipe(
       c.aggregate({
           "sum_a": c.ReduceFuncs.Sum(c.item("a")),
@@ -248,6 +232,12 @@ can lose precision when an integer origin is rounded on float subtraction.
       })
   )
   ```
+
+* **Computed group keys**. A key in the output must match the generated
+  expression used for grouping. Nested aggregations and pipes that capture
+  outer variables can generate distinct helper names, even when you reuse
+  the same conversion. Compute such a key in `c.iter` first and use
+  `c.item("key")` in both the grouping and the output.
 * **Label scoping inside reducers:** A label written inside a reducer argument
   (`where`, a value expression, `initial`, or `default`; via `add_label`,
   `label_input`, `label_output`, or `c.cumulative` / `c.cumulative_reset`) is

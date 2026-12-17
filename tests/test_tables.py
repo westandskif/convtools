@@ -13,8 +13,6 @@ from convtools._columns import (
 )
 from convtools.contrib.tables import CloseFileIterator, Table
 
-from .utils import get_code_str
-
 
 def test_table_base_init():
     list(
@@ -2314,23 +2312,11 @@ def test_update_all_col_reads_row():
     )
     assert result == [{"a": "xyzw", "b": "zwzw"}]
 
-    table = Table.from_rows(
-        [("a", "b"), ("xy", "zw")], header=True
-    ).update_all(c.this + c.col("b"))
-    assert "def pipe" in get_code_str(table.meta_columns.columns[0].conversion)
-
-    nested = Table.from_rows(
-        [("a", "b"), ("xy", "zw")], header=True
-    ).update_all(c.col("a").pipe(c.this + c.col("b")))
-    nested_code = get_code_str(nested.meta_columns.columns[0].conversion)
-    assert nested_code.count("def ") >= 2
-    assert "def pipe" in nested_code
-    with pytest.raises(NameError):
-        list(
-            Table.from_rows([("a", "b"), ("xy", "zw")], header=True)
-            .update_all(c.col("a").pipe(c.this + c.col("b")))
-            .into_iter_rows(tuple)
-        )
+    assert list(
+        Table.from_rows([("a", "b"), ("xy", "zw")], header=True)
+        .update_all(c.col("a").pipe(c.this + c.col("b")))
+        .into_iter_rows(tuple)
+    ) == [("xyzw", "xyzw")]
 
     result = list(
         Table.from_rows([("a", "b"), ("xy", "zw")], header=True)

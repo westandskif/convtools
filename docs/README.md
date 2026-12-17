@@ -38,12 +38,12 @@ no timestamp (`ts`) has no latest order.
 
 ```python
 for row_ in data_:
-    agg_data_ = signature_to_agg_data_[row_["merchant"]]
+    agg_data_ = signature_to_agg_data_[row_["merchant"],]
     if row_["status"] == "paid":
-        if agg_data_.v0 is _none:
-            agg_data_.v0 = row_["cents"] or 0
+        if agg_data_[0] is _none:
+            agg_data_[0] = row_["cents"] or 0
         else:
-            agg_data_.v0 = agg_data_.v0 + (row_["cents"] or 0)
+            agg_data_[0] = agg_data_[0] + (row_["cents"] or 0)
 ```
 
 The loop reads only the merchant, status, and cents.

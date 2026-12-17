@@ -47,7 +47,7 @@ from ._expect import ExpectException
 from ._joins import JoinConversion, _JoinConditions
 from ._mutations import Mutations
 from ._ordering import SortConversion, SortingKeyConversion
-from ._reducers import BaseReducer, Reduce, ReduceFuncs, ReducerDispatcher
+from ._reducers import BaseReducer, Reduce, ReduceFuncs
 from ._try import Try
 from ._window import WindowFuncs
 
@@ -184,10 +184,8 @@ class Conversion:
         return DictComp(key, value, where, _none)
 
     def reduce(self, to_call_with_2_args, *args, **kwargs):
-        if (
-            isinstance(to_call_with_2_args, type)
-            and issubclass(to_call_with_2_args, BaseReducer)
-            or isinstance(to_call_with_2_args, ReducerDispatcher)
+        if isinstance(to_call_with_2_args, type) and issubclass(
+            to_call_with_2_args, BaseReducer
         ):
             return to_call_with_2_args(*args, **kwargs)
         return Reduce(to_call_with_2_args, *args, **kwargs)

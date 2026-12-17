@@ -49,10 +49,6 @@ from .._reducers import ReduceFuncs
 
 _none = BaseConversion._none
 _UPDATE_ALL = "__update_all"
-# Bound to the row for c.col inside update_all. A pipe nested inside the
-# user's conversion that wraps its own function does not receive this row
-# (dependencies are fixed at that pipe's construction); same limitation as
-# update. That case must fail, never silently read the cell.
 _UPDATE_ALL_ROW = "__update_all_row"
 
 

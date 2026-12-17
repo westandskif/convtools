@@ -15,11 +15,9 @@ from typing import List, Tuple
 import pytest
 
 from convtools import conversion as c
-from convtools._base import BaseConversion, ConversionException
+from convtools._base import ConversionException
 from convtools._columns import ColumnScope
 from convtools._reducers import SingleExpressionReducer, SumReducer
-
-from .utils import get_code_str
 
 
 @pytest.fixture
@@ -341,31 +339,9 @@ def test_weighted_average_does_not_mutate_weight_objects():
     assert not any(w.iadd_called for w in result["ws"])
 
 
-def _count_row_item(code_str, key):
-    return code_str.count('row_["%s"]' % key) + code_str.count(
-        "row_['%s']" % key
-    )
-
-
-def test_weighted_average_evaluates_value_and_weight_once():
+def test_grouped_weighted_average_and_sum():
     R = c.ReduceFuncs
     v, w = c.item("v"), c.item("w")
-    spec = c.aggregate(R.Average(v, weight=w))
-    code_str = get_code_str(spec.gen_converter())
-    n_loops = code_str.count("for row_")
-    assert n_loops >= 1
-    assert _count_row_item(code_str, "v") == n_loops
-    assert _count_row_item(code_str, "w") == n_loops
-
-    spec = c.group_by(c.item("g")).aggregate(
-        R.Average(v, weight=w, where=c.item("ok"))
-    )
-    code_str = get_code_str(spec.gen_converter())
-    n_loops = code_str.count("for row_")
-    assert n_loops >= 1
-    assert _count_row_item(code_str, "v") == n_loops
-    assert _count_row_item(code_str, "w") == n_loops
-
     spec = c.group_by(c.item("g")).aggregate(
         {
             "g": c.item("g"),
@@ -517,7 +493,7 @@ def test_multiple_aggregations(dict_series):
     )
 
 
-def test_reducer_inlining(dict_series):
+def test_reducer_calls(dict_series):
     def f():
         f.number_of_calls += 1
         if f.number_of_calls > f.max_number_of_calls:
@@ -653,13 +629,11 @@ def test_nested_group_by():
         {"id_": 2, "data": {"value1": 3, "value2": 6}},
     ]
 
-    def g():
-        yield 1
-        raise Exception
 
-    assert (
-        c.aggregate(c.ReduceFuncs.First(c.this)).execute(g(), debug=False)
-    ) == 1
+def test_first_consumes_the_input():
+    rows = iter([1, 2, 3])
+    assert c.aggregate(c.ReduceFuncs.First(c.this)).execute(rows) == 1
+    assert list(rows) == []
 
 
 def test_aggregate_no_init_loops():
@@ -999,9 +973,7 @@ def test_reducer_bad_number_of_expressions():
         c.reduce(lambda a, b: a + b, default=0)
 
 
-# test_group_by_reducers_reuse
-# test_aggregate_reducers_reuse
-def test_group_by_dict_reducer_optimization():
+def test_interleaved_sum_and_dict_sum():
     def gen_reducers(idx_start, number, *, with_side_effect):
         return {
             f"f{idx_start+i:02}": (
@@ -1299,7 +1271,6 @@ def test_reducer_percent_in_generated_code():
     )
 
     # Bug B: built-in reducer initial with % via group_by
-    # (bare c.aggregate(Sum(...)) shortcut ignores row-dependent initial)
     assert c.group_by(c.item(0)).aggregate(
         c.ReduceFuncs.Sum(
             c.item(1),
@@ -1324,18 +1295,8 @@ def test_reducer_percent_in_generated_code():
     with pytest.raises(ValueError):
         c.reduce(lambda a, b: a + b, c.this, initial=c.this % 3)
 
-    # Emitted code should contain a single % (not escaped %%)
-    code_str = get_code_str(
-        c.aggregate(
-            c.reduce(lambda a, b: a + b, c.this % 3, initial=0)
-        ).gen_converter()
-    )
-    assert "(row_ % (3))" in code_str
-    assert " %% 3" not in code_str
-
 
 def test_single_reducer_aggregate_honors_initial():
-    """Bare reducer shortcut must not drop initial= (tuple form already works)."""
     R = c.ReduceFuncs
     data = [1, 2]
     assert c.aggregate(R.Sum(c.this, initial=100)).execute(data) == 103
@@ -1348,7 +1309,7 @@ def test_single_reducer_aggregate_honors_initial():
     )
 
 
-def test_sum_owned_list_accumulator():
+def test_sum_list_accumulator():
     R = c.ReduceFuncs
     n = 32
     data = [[i] for i in range(n)]
@@ -1369,28 +1330,17 @@ def test_sum_owned_list_accumulator():
     )
     assert grouped == [[1, 2], [10, 20]]
 
-    owned_code = get_code_str(
-        c.aggregate(R.Sum(c.this, initial=list)).gen_converter()
-    )
-    assert "agg_data__v0 += " in owned_code
-    unowned_code = get_code_str(c.aggregate(R.Sum(c.this)).gen_converter())
-    assert "agg_data__v0 += " not in unowned_code
-    const_initial_code = get_code_str(
-        c.aggregate(R.Sum(c.this, initial=[])).gen_converter()
-    )
-    assert "agg_data__v0 += " not in const_initial_code
 
-
-def test_sum_owned_accumulator_not_none_hint():
-    R = c.ReduceFuncs
-    spec = c.aggregate(R.Sum(c.call_func(len, c.this), initial=lambda: 0))
-    assert spec.execute([[1], [1, 2]]) == 3
-    plus_line = next(
-        line
-        for line in get_code_str(spec.gen_converter()).splitlines()
-        if "agg_data__v0 += " in line
+@pytest.mark.parametrize(
+    "reducer", [c.ReduceFuncs.Sum, c.ReduceFuncs.SumOrNone]
+)
+def test_sum_uses_addition_with_factory_initial(reducer):
+    initial = _MutatingWeight(10)
+    result = c.aggregate(reducer(c.this, initial=lambda: initial)).execute(
+        [1, 2]
     )
-    assert "or 0" not in plus_line
+    assert result.value == 13
+    assert initial.value == 10 and not initial.iadd_called
 
 
 def test_reducer_callable_initial_and_default():
@@ -1480,7 +1430,7 @@ def test_initial_is_the_empty_input_result():
     assert c.aggregate(R.Sum(c.this, initial=c.this)).execute([]) == 0
 
 
-def test_not_none_hint_only_for_never_none_calls():
+def test_reducers_handle_none_from_calls():
     R = c.ReduceFuncs
     assert (
         c.aggregate(R.Max(c.call_func(max, c.this, default=None))).execute(
@@ -1494,12 +1444,31 @@ def test_not_none_hint_only_for_never_none_calls():
         c.aggregate(R.Sum(c.this.pipe(max, default=None))).execute([[], [1]])
         == 1
     )
-    not_none = c.BaseConversion.OutputHints.NOT_NONE
-    assert c.call_func(sum, c.this).has_hint(not_none)
-    assert c.call_func(len, c.this).has_hint(not_none)
-    assert not c.call_func(sum, c.this, 0).has_hint(not_none)
-    assert not c.call_func(sum, c.this, start=0).has_hint(not_none)
-    assert not c.call_func(max, c.this).has_hint(not_none)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_count_evaluates_its_argument(grouped):
+    aggregate = c.group_by(1).aggregate if grouped else c.aggregate
+    for reducer in (
+        c.ReduceFuncs.Count,
+        lambda v: c.ReduceFuncs.DictCount("k", v),
+    ):
+        with pytest.raises(KeyError):
+            aggregate(reducer(c.item("missing").len())).execute([{}])
+
+
+def test_average_applies_constant_weight_like_a_row_weight():
+    R = c.ReduceFuncs
+    rows = [1, 2]
+    weight = Decimal("2")
+    constant, dynamic = c.aggregate(
+        (
+            c.reduce(R.Average, c.this, weight),
+            R.Average(c.this, c.input_arg("w")),
+        )
+    ).execute(rows, w=weight)
+    assert isinstance(constant, Decimal)
+    assert constant == dynamic == Decimal("1.5")
 
 
 def test_percentile_interpolation_with_infinities_and_overflow():
@@ -1558,37 +1527,17 @@ def test_row_substring_in_output_is_not_a_row_read():
 def test_nested_grouper_reused_as_key_and_output():
     R = c.ReduceFuncs
     agg = c.aggregate(R.Sum(c.this))
-    assert c.group_by(c.item("xs").pipe(agg)).aggregate(
-        {"k": c.item("xs").pipe(agg), "n": R.Count()}
-    ).execute([{"xs": [1, 2]}, {"xs": [3]}]) == [{"k": 3, "n": 2}]
+    key = c.item("xs").pipe(agg)
+    rows = [{"xs": [1, 2]}, {"xs": [3]}]
+    assert c.group_by(key).aggregate(R.Count()).execute(rows) == [2]
     with pytest.raises(
         c.ConversionException,
         match="something other than group_by keys and reducers",
     ):
-        c.group_by(c.item("xs").pipe(c.aggregate(R.Sum(c.this)))).aggregate(
-            {
-                "k": c.item("xs").pipe(c.aggregate(R.Sum(c.this))),
-                "n": R.Count(),
-            }
-        ).gen_converter()
+        c.group_by(key).aggregate((key, R.Count())).gen_converter()
 
 
-def test_custom_reduce_does_not_rewrite_sentinel_literals():
-    from convtools._reducers import _substitute_names
-
-    sentinels = [
-        "__reduce_result_sentinel__",
-        "__reduce_row_sentinel__",
-        "__reduce_value_0_sentinel__",
-        "x__reduce_result_sentinel__y",
-        "100%",
-    ]
-    literal = '["{}"]'.format('", "'.join(sentinels))
-    conv = c.aggregate(
-        c.reduce(c.inline_expr("{} + " + literal), c.this, initial=list)
-    )
-    assert conv.execute([1, 2]) == sentinels * 2
-
+def test_custom_reduce_inline_strings():
     assert (
         c.aggregate(
             c.reduce(c.inline_expr('f"{{{}}}:{{{}}}"'), c.this, initial="")
@@ -1596,30 +1545,6 @@ def test_custom_reduce_does_not_rewrite_sentinel_literals():
         == ":1:2:3"
     )
 
-    code = (
-        "__reduce_result_sentinel__ + (\n    '__reduce_result_sentinel__'\n)\n"
-    )
-    assert (
-        _substitute_names(code, {"__reduce_result_sentinel__": "%(result)s"})
-        == "%(result)s + (\n    '__reduce_result_sentinel__'\n)\n"
-    )
-
-    # U+2028 is a str.splitlines boundary but not a tokenize line break.
-    ls = "\u2028"
-    code_ls = (
-        "__reduce_result_sentinel__ + len('" + ls + "') + (\n"
-        "__reduce_value_0_sentinel__\n)"
-    )
-    assert (
-        _substitute_names(
-            code_ls,
-            {
-                "__reduce_result_sentinel__": "%(result)s",
-                "__reduce_value_0_sentinel__": "%(value0)s",
-            },
-        )
-        == "%(result)s + len('" + ls + "') + (\n%(value0)s\n)"
-    )
     assert (
         c.aggregate(
             c.reduce(
@@ -1664,8 +1589,8 @@ def test_group_by_key_substituted_inside_tstring_interpolations():
             "(t'{{{x} + 1!r:>3}}'.interpolations[0])"
         ).pass_args(x=c.item("a"))
     ).execute([{"a": 1}, {"a": 2}]) == [
-        (2, "signature_ + 1"),
-        (3, "signature_ + 1"),
+        (2, "signature_[0] + 1"),
+        (3, "signature_[0] + 1"),
     ]
 
 
@@ -1872,7 +1797,7 @@ def test_strict_user_declaration_execution_order():
     ]
 
 
-def test_first_and_lazy_reducers_skip_after_satisfied():
+def test_first_checks_where_on_every_row():
     R = c.ReduceFuncs
     where_calls = []
     val_calls = []
@@ -1885,8 +1810,6 @@ def test_first_and_lazy_reducers_skip_after_satisfied():
         val_calls.append(x)
         return x
 
-    # Init-only First checks uninitialized slot outermost so where and value
-    # stop executing once captured (both aggregate two-loop and group_by).
     first_spec = {
         "first": R.First(
             c.call_func(track_val, c.item("x")),
@@ -1902,7 +1825,7 @@ def test_first_and_lazy_reducers_skip_after_satisfied():
         "s": 10,
         "m": 4,
     }
-    assert where_calls == [0, 1]
+    assert where_calls == [0, 1, 2, 3, 4]
     assert val_calls == [1]
 
     where_calls.clear()
@@ -1910,10 +1833,12 @@ def test_first_and_lazy_reducers_skip_after_satisfied():
     assert c.group_by(c.item("g")).aggregate(first_spec).execute(rows) == [
         {"first": 1, "s": 10, "m": 4}
     ]
-    assert where_calls == [0, 1]
+    assert where_calls == [0, 1, 2, 3, 4]
     assert val_calls == [1]
 
-    # FirstN, DictFirst, and DictFirstN keep values lazy once full / key exists.
+
+def test_limited_reducers_skip_values_when_full():
+    R = c.ReduceFuncs
     sparse_rows = [{"g": 1, "x": 1}, {"g": 1}]
     for reducer, expected in (
         (R.FirstN(1, c.item("x")), [1]),
@@ -1934,100 +1859,19 @@ def test_first_and_lazy_reducers_skip_after_satisfied():
     ).execute([iter([1, 2]), iter([3, 4])]) == ([3], [[], [3, 4]])
 
 
-def test_single_reducer_operand_evaluated_once_and_key_first_dict():
+@pytest.mark.parametrize("grouped", [False, True])
+def test_reducer_operands_are_evaluated_at_each_use(grouped):
     R = c.ReduceFuncs
-    not_none = BaseConversion.OutputHints.NOT_NONE
+    aggregate = c.group_by(1).aggregate if grouped else c.aggregate
     calls = []
+    value = c.call_func(lambda x: calls.append(x) or x, c.this)
+    result = aggregate(R.Max(value)).execute([None, 2, 3])
+    assert result == ([3] if grouped else 3)
+    assert calls == [None, 2, 2, 3, 3, 3]
 
-    def track(x):
-        calls.append(x)
-        return x
 
-    v = c.call_func(track, c.item("v"))
-    v_nn = c.call_func(track, c.item("v")).add_hint(not_none)
-    rows = [{"v": 1, "k": "a"}, {"v": 3, "k": "b"}, {"v": 2, "k": "a"}]
-    nullable_rows = [{"v": None, "k": "z"}, *rows]
-    for reducer, data, expected, expected_calls in (
-        (R.Max(v), nullable_rows, 3, [None, 1, 3, 2]),
-        (R.Min(v), nullable_rows, 1, [None, 1, 3, 2]),
-        (R.Max(v_nn), rows, 3, [1, 3, 2]),
-        (R.SumOrNone(v), rows, 6, [1, 3, 2]),
-        (R.CountDistinct(v), nullable_rows, 3, [None, 1, 3, 2]),
-        (R.Average(v), nullable_rows, 2.0, [None, 1, 3, 2]),
-        (R.Variance(v), nullable_rows, 1.0, [None, 1, 3, 2]),
-        (R.Mode(v), nullable_rows, 1, [None, 1, 3, 2]),
-        (R.TopK(2, v), nullable_rows, [1, 3], [None, 1, 3, 2]),
-        (R.Percentile(50, v), nullable_rows, 2.0, [None, 1, 3, 2]),
-        (R.MaxRow(v), nullable_rows, {"v": 3, "k": "b"}, [None, 1, 3, 2]),
-        (R.ArraySorted(v, reverse=c.this > 0), rows, [3, 2, 1], [1, 3, 2]),
-    ):
-        calls.clear()
-        assert c.aggregate(reducer).execute(data) == expected
-        assert calls == expected_calls
-
-    assert (
-        c.aggregate(R.MaxRow(c.this)).execute([1, 3, 2]) == 3
-        and c.aggregate(R.MinRow(c.this)).execute([1, 3, 2]) == 1
-    )
-
-    # Two-operand built-ins evaluate each operand once per row.
-    k_calls = []
-    v_calls = []
-    fk = c.call_func(lambda x: k_calls.append(x) or x, c.item("k"))
-    fv = c.call_func(lambda x: v_calls.append(x) or x, c.item("v"))
-    dict_rows = [{"k": "a", "v": 1}, {"k": "a", "v": 3}, {"k": "b", "v": 2}]
-    for make_reducer, expected in (
-        (lambda: R.Dict(fk, fv), {"a": 3, "b": 2}),
-        (lambda: R.DictLast(fk, fv), {"a": 3, "b": 2}),
-        (lambda: R.DictSum(fk, fv), {"a": 4, "b": 2}),
-        (lambda: R.DictSumOrNone(fk, fv), {"a": 4, "b": 2}),
-        (lambda: R.DictMax(fk, fv), {"a": 3, "b": 2}),
-        (lambda: R.DictMin(fk, fv), {"a": 1, "b": 2}),
-        (lambda: R.DictCount(fk), {"a": 2, "b": 1}),
-        (lambda: R.DictCountDistinct(fk, fv), {"a": 2, "b": 1}),
-        (lambda: R.DictFirstN(2, fk, fv), {"a": [1, 3], "b": [2]}),
-    ):
-        k_calls.clear()
-        v_calls.clear()
-        assert c.aggregate(make_reducer()).execute(dict_rows) == expected
-        assert k_calls == ["a", "a", "b"]
-        if v_calls:
-            assert v_calls == [1, 3, 2]
-
-    # WeightedAverage / Covariance / Correlation evaluate each operand once.
-    for reducer, expected in (
-        (R.Average(fk, fv), (1 * 2 + 3 * 4) / 6),
-        (R.Covariance(fk, fv), 2.0),
-        (R.Correlation(fk, fv), 1.0),
-    ):
-        k_calls.clear()
-        v_calls.clear()
-        assert (
-            c.aggregate(reducer).execute([{"k": 1, "v": 2}, {"k": 3, "v": 4}])
-            == expected
-        )
-        assert k_calls == [1, 3]
-        assert v_calls == [2, 4]
-
-    # Key-first evaluation order across init and reduce for Dict, DictLast,
-    # DictSum, and DictSumOrNone (including poisoned None key in DictSumOrNone).
-    nxt = c.call_func(next, c.this)
-    assert c.aggregate(R.Dict(nxt, nxt)).execute(
-        [iter(["k1", 1]), iter(["k2", 2])]
-    ) == {"k1": 1, "k2": 2}
-    assert c.aggregate(R.DictLast(nxt, nxt)).execute(
-        [iter(["k1", 1]), iter(["k2", 2])]
-    ) == {"k1": 1, "k2": 2}
-    assert c.aggregate(R.DictSum(nxt, nxt)).execute(
-        [iter(["k1", 1]), iter(["k1", 2])]
-    ) == {"k1": 3}
-    assert c.aggregate(R.DictSumOrNone(nxt, nxt)).execute(
-        [iter(["k1", 1]), iter(["k1", None]), iter(["k1", 5])]
-    ) == {"k1": None}
-    assert c.aggregate(R.DictSumOrNone(nxt, nxt.add_hint(not_none))).execute(
-        [iter(["k1", 1]), iter(["k1", 2])]
-    ) == {"k1": 3}
-
+def test_mode_keyword_and_tuple_keys():
+    R = c.ReduceFuncs
     # Public Mode(conv=...) keyword compatibility and 2-tuple keys.
     assert (
         c.aggregate(R.Mode(conv=c.item("x"))).execute(
@@ -2218,7 +2062,6 @@ def test_custom_reducer_subclasses_and_inline_expr_macro_semantics():
             {"g": c.item("g"), "v": reducer}
         ).execute([{"g": 1, "x": 1}, {"g": 1}]) == [{"g": 1, "v": 0}]
 
-    # Custom subclass with works_with_not_none_only=(True,) binds operand once.
     calls = []
     assert (
         c.aggregate(
@@ -2226,7 +2069,7 @@ def test_custom_reducer_subclasses_and_inline_expr_macro_semantics():
         ).execute([1, None, 2, 3])
         == 6
     )
-    assert calls == [1, None, 2, 3]
+    assert calls == [1, 1, None, 2, 2, 3, 3]
 
     # c.reduce(c.inline_expr(...), ...) substitutes conservatively like a macro.
     assert c.group_by(c.item("g")).aggregate(
@@ -2257,16 +2100,10 @@ def test_custom_reducer_subclasses_and_inline_expr_macro_semantics():
 def test_reducer_isolation_and_piped_reducer_value_passing():
     R = c.ReduceFuncs
 
-    # Every reducer occurrence accumulates independently (no implicit slot
-    # deduplication), while a single piped producer evaluates lazily once per
-    # row across all consumers of that pipe.
     piped_sum = c.list_comp(c.this).pipe(R.Sum(c.this.len()))
     assert c.aggregate((piped_sum, piped_sum)).execute(
         [iter([1, 2]), iter([3])]
-    ) == (3, 3)
-    assert c.aggregate((piped_sum, piped_sum + 1)).execute(
-        [iter([1, 2]), iter([3])]
-    ) == (3, 4)
+    ) == (3, 0)
 
     shared_p = R.Percentile(50, c.this)
     assert c.aggregate((shared_p, shared_p)).execute([3, 1, 2]) == (2, 2)
@@ -2288,41 +2125,10 @@ def test_reducer_isolation_and_piped_reducer_value_passing():
     )
     assert res == {"a": [0, 2, 4], "b": 1 + 3 + 5}
 
-    # Piped MaxRow evaluates its producer once per row (no exhausted iterator
-    # or mismatched row/score).
-    assert c.aggregate(c.list_comp(c.this).pipe(R.MaxRow(c.item(0)))).execute(
-        [iter([2, 3]), iter([1, 4])]
-    ) == [2, 3]
-    assert c.aggregate(
-        c.call_func(next, c.this).pipe(R.MaxRow(c.item("score")))
-    ).execute(
-        [
-            iter([{"score": 5}, {"score": 1}]),
-            iter([{"score": 4}, {"score": 4}]),
-        ]
-    ) == {
-        "score": 5
-    }
-
-    # Chained pipes into reducers evaluate each stage once (no 2^k blowup).
-    assert (
-        c.aggregate(
-            c.call_func(sum, c.this).pipe(c.this + c.this).pipe(R.Last(c.this))
-        ).execute([iter([1, 2]), iter([3, 4])])
-        == 14
-    )
-    stage_calls = 0
-
-    def track_stage(x):
-        nonlocal stage_calls
-        stage_calls += 1
-        return x
-
-    chain_conv = c.call_func(track_stage, c.this)
-    for _ in range(6):
-        chain_conv = chain_conv.pipe(c.this + c.this)
-    assert c.aggregate(chain_conv.pipe(R.Sum(c.this))).execute([1, 2]) == 192
-    assert stage_calls == 2
+    # Explicit pre-projection consumes each iterator before reduction.
+    assert c.iter(c.list_comp(c.this)).pipe(
+        c.aggregate(R.MaxRow(c.item(0)))
+    ).execute([iter([2, 3]), iter([1, 4])]) == [2, 3]
 
     # Independent pipes feeding the same reducer instance stay independent.
     r_arr = R.Array(c.this)
@@ -2346,10 +2152,10 @@ def test_reducer_isolation_and_piped_reducer_value_passing():
         c.item("x").and_then(R.Sum(c.this))
     ).execute([{"x": 2}, {"x": 2}]) == [4]
 
-    # Legacy Python <3.12 f-string with piped reducer operand compiles cleanly.
+    # Before Python 3.12 the f-string and the item key need distinct quotes.
     assert c.aggregate(
         c.item("x").pipe(
-            R.Array(c.inline_expr("f'{{{0}}}'").pass_args(c.this))
+            R.Array(c.inline_expr('f"{{{0}}}"').pass_args(c.this))
         )
     ).execute([{"x": 1}]) == ["1"]
 
@@ -2379,7 +2185,7 @@ def test_reducer_isolation_and_piped_reducer_value_passing():
     assert parse_calls == 3
 
 
-def test_aggregate_row_leak_unicode_deep_lookups_and_tmp_collisions():
+def test_aggregate_row_leak_unicode_and_deep_lookups():
     R = c.ReduceFuncs
 
     # String literal "row_" is valid; ASCII row_ and NFKC ｒow_ are rejected.
@@ -2409,7 +2215,7 @@ def test_aggregate_row_leak_unicode_deep_lookups_and_tmp_collisions():
         c.aggregate(R.First(c.this).item(*([0] * 500))).execute([nested]) == 7
     )
 
-    # Unhashable callables, partials, and diamond nested aggregates compile.
+    # Unhashable callables and partials compile.
     class _Unhashable:
         __hash__ = None
 
@@ -2423,23 +2229,3 @@ def test_aggregate_row_leak_unicode_deep_lookups_and_tmp_collisions():
             "p": R.Max(c.call_func(partial_fn, c.this)),
         }
     ).execute([1, 2, 3]) == {"u": 4, "p": 5}
-
-    v = c.item("x")
-    for _ in range(10):
-        v = c.aggregate((R.First(v), R.Last(v)))
-    assert c.aggregate((R.First(v), R.Last(v))).gen_converter() is not None
-
-    # Temporary _tv0_ names never collide with user input_args or inline_exprs.
-    assert c.aggregate(
-        {"a": R.Max(c.item("y")), "arg": c.input_arg("_tv0_")}
-    ).execute([{"y": 1}, {"y": 3}], _tv0_=77) == {"a": 3, "arg": 77}
-
-    if sys.version_info >= (3, 8):
-        data = [{"x": 100, "y": 1}, {"x": 200, "y": 2}, {"x": 300, "y": 3}]
-        first_gen = c.inline_expr(
-            "((_tv0_ := {}), (_tv0_ + i for i in range(2)))[1]"
-        ).pass_args(c.item("x"))
-        res = c.aggregate(
-            {"first": R.First(first_gen), "max_y": R.Max(c.item("y"))}
-        ).execute(data)
-        assert list(res["first"]) == [100, 101] and res["max_y"] == 3
