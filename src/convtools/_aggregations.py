@@ -267,6 +267,15 @@ class ReduceManager:
             self._pipe_binding = prev
 
     def emit_reducer_code(self, reducer_code: Code):
+        # Design decision: materialize a consumed reducer-feeding pipe eagerly
+        # once per row at indent 0, before reducer guards (where=, None-check,
+        # First's `is _none`). Rows skipped by where= or First still evaluate
+        # the pipe (including side effects / iterator consumption). We accept
+        # this over inlining inside guards for simple, predictable once-per-row
+        # semantics across multi-use reducers (Max, Average, DictMax) and
+        # multi-reducer pipes, matching c.iter(...).pipe(c.aggregate(...)).
+        # Callers wanting guard-short-circuited evaluation pass the expression
+        # unpiped (e.g. R.First(expr)).
         assert self.reducer_code.indent_level == 0
         binding = self._pipe_binding
         if (

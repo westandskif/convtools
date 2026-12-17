@@ -2294,6 +2294,11 @@ class InlineExpr(BaseConversion):
         return InlineExpr(self.code_str, args, kwargs)
 
     def gen_code_and_update_ctx(self, code_input, ctx):
+        # Design decision: InlineExpr is intentionally unhygienic str.format
+        # splicing — we do not scan user templates to reserve names or wrap
+        # them in a helper function (which would defeat its zero-call-overhead
+        # purpose). User code that binds generated internal locals (e.g.
+        # data_, row_, _i, _pipe_val) can shadow substituted args.
         code = self.code_str.format(
             *(
                 arg.gen_code_and_update_ctx(code_input, ctx)

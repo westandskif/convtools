@@ -177,9 +177,11 @@ class BaseReducer(BaseConversion):
                 where = self.where.gen_code_and_update_ctx(row, ctx)
             code.add_line(f"if {where}:", 1)
 
-        # Substitute non-piped operands at each use, including the None check.
-        # Piped inputs are bound once per row into a loop local before this
-        # reducer runs.
+        # Design decision: non-piped operands are inlined inside where=/None/
+        # `is _none` guards — so First skips them after matching, while
+        # multi-use reducers (e.g. Max) can evaluate them more than once per
+        # row. Piped inputs take the opposite trade-off: bound eagerly once per
+        # row at indent 0 before guards (see ReduceManager.emit_reducer_code).
         for i, expression in enumerate(self.expressions):
             with manager.label_scope():
                 value = expression.gen_code_and_update_ctx(row, ctx)
