@@ -15,9 +15,13 @@ from typing import List, Tuple
 import pytest
 
 from convtools import conversion as c
-from convtools._base import ConversionException
+from convtools._base import ConversionException, DictComp, ThisConversion
 from convtools._columns import ColumnScope
-from convtools._reducers import SingleExpressionReducer, SumReducer
+from convtools._reducers import (
+    CountReducer,
+    SingleExpressionReducer,
+    SumReducer,
+)
 
 
 @pytest.fixture
@@ -2229,3 +2233,267 @@ def test_aggregate_row_leak_unicode_and_deep_lookups():
             "p": R.Max(c.call_func(partial_fn, c.this)),
         }
     ).execute([1, 2, 3]) == {"u": 4, "p": 5}
+
+
+def test_piped_reducer_once_per_row_and_demand_checked_binding():
+    R = c.ReduceFuncs
+
+    # Multi-use reducer and compound multi-reducer pipe evaluate once per row.
+    calls = []
+
+    def track(x):
+        calls.append(x)
+        return x * 10
+
+    assert c.aggregate(
+        c.call_func(track, c.this).pipe(
+            {"min": R.Min(c.this), "max": R.Max(c.this)}
+        )
+    ).execute([1, 3, 2]) == {"min": 10, "max": 30}
+    assert calls == [1, 3, 2]
+
+    # Stateful iterator consumption via pipe into multi-use Max/Average/DictMax.
+    assert (
+        c.aggregate(c.call_func(next, c.this).pipe(R.Max(c.this))).execute(
+            [iter([10, 99]), iter([20, 88])]
+        )
+        == 20
+    )
+    assert (
+        c.aggregate(c.call_func(next, c.this).pipe(R.Average(c.this))).execute(
+            [iter([10, 99]), iter([20, 88])]
+        )
+        == 15.0
+    )
+    assert c.aggregate(
+        c.call_func(next, c.this).pipe(R.DictMax(c.item(0), c.item(1)))
+    ).execute([iter([("a", 1), ("a", 99)]), iter([("a", 2), ("a", 88)])]) == {
+        "a": 2
+    }
+
+    # Chained pipes bind once per stage in declaration order.
+    stage_calls = []
+
+    def s1(x):
+        stage_calls.append(("s1", x))
+        return x + 1
+
+    def s2(x):
+        stage_calls.append(("s2", x))
+        return x * 2
+
+    assert (
+        c.aggregate(
+            c.call_func(s1, c.this).pipe(
+                c.call_func(s2, c.this).pipe(R.Max(c.this))
+            )
+        ).execute([1, 2])
+        == 6
+    )
+    assert stage_calls == [("s1", 1), ("s2", 2), ("s1", 2), ("s2", 3)]
+
+    # Inner pipe ignoring outer pipe does not materialize the outer pipe.
+    v_expect = c.input_arg("x").expect(c.this > 0)
+    assert (
+        c.aggregate(
+            c.item("missing").pipe(v_expect.pipe(R.Sum(c.this)))
+        ).execute([{}], x=4)
+        == 4
+    )
+
+    # Unconsumed pipes (Count, input_arg/expect, unused Reduce template arg,
+    # post-loop sort target) never evaluate in the loop.
+    assert c.aggregate(c.item("missing").pipe(R.Count())).execute([{}]) == 1
+    assert (
+        c.aggregate(c.item("missing").pipe(R.Sum(v_expect))).execute([{}], x=3)
+        == 3
+    )
+    assert (
+        c.aggregate(c.item("missing").pipe(R.Count(where=v_expect))).execute(
+            [{}], x=3
+        )
+        == 1
+    )
+    assert (
+        c.aggregate(
+            c.item("missing").pipe(
+                c.reduce(c.inline_expr("{0} + 1"), c.this, initial=0)
+            )
+        ).execute([{}])
+        == 1
+    )
+    make_calls = 0
+
+    def make_list():
+        nonlocal make_calls
+        make_calls += 1
+        return [1, 3, 2]
+
+    assert c.aggregate(
+        c.call_func(make_list).sort(reverse=R.Count() > 1)
+    ).execute([0, 0, 0]) == [3, 2, 1]
+    assert make_calls == 1
+
+    # Bare This / non-singleton ThisConversion() skips redundant binding,
+    # while a ThisConversion subclass keeps its overridden codegen.
+    assert c.aggregate(c.this.pipe(R.Max(c.this))).execute([1, 3, 2]) == 3
+    assert (
+        c.aggregate(ThisConversion().pipe(R.Max(c.this))).execute([1, 3, 2])
+        == 3
+    )
+    assert (
+        c.aggregate(c.item("a").pipe(c.this.pipe(R.Max(c.this)))).execute(
+            [{"a": 1}, {"a": 5}]
+        )
+        == 5
+    )
+
+    class DoubleThis(ThisConversion):
+        def gen_code_and_update_ctx(self, code_input, ctx):
+            return f"({code_input} * 2)"
+
+    assert c.aggregate(DoubleThis().pipe(R.Sum(c.this))).execute([1, 2]) == 6
+
+    # Earlier input-independent sibling inside the same pipe runs before the
+    # deferred pipe binding materializes for the first consuming reducer.
+    pipe_order = []
+
+    def track_order(tag, x):
+        pipe_order.append((tag, x))
+        return x
+
+    assert c.aggregate(
+        c.call_func(track_order, "pipe", c.this).pipe(
+            (
+                R.Count(
+                    where=c.call_func(track_order, "indep", c.input_arg("k"))
+                ),
+                R.Max(c.this),
+            )
+        )
+    ).execute([1, 2], k=1) == (2, 2)
+    assert pipe_order == [
+        ("indep", 1),
+        ("pipe", 1),
+        ("indep", 1),
+        ("pipe", 2),
+    ]
+
+    # Custom BaseReducer subclass referencing %(row)s still receives piped input.
+    class LastRowInput(CountReducer):
+        prepare_first_lines = reduce_lines = ("%(result)s = %(row)s",)
+
+    assert (
+        c.aggregate(c.item("x").pipe(LastRowInput())).execute(
+            [{"x": 1}, {"x": 3}]
+        )
+        == 3
+    )
+
+    # Consumed pipe is eager once per row (even for First / where=False).
+    with pytest.raises(KeyError):
+        c.aggregate(c.item("x").pipe(R.First(c.this))).execute([{"x": 1}, {}])
+    with pytest.raises(KeyError):
+        c.aggregate(c.item("x").pipe(R.Sum(c.this, where=False))).execute([{}])
+
+    # Declaration order preserved across group_by keys, unpiped, and piped reducers.
+    events = []
+
+    def rec(tag, x):
+        events.append((tag, x))
+        return x
+
+    res = (
+        c.group_by(c.call_func(rec, "k", c.item("k")))
+        .aggregate(
+            (
+                R.Sum(c.call_func(rec, "r1", c.item("v"))),
+                c.call_func(rec, "p", c.item("v")).pipe(R.Max(c.this)),
+            )
+        )
+        .execute([{"k": "a", "v": 1}, {"k": "a", "v": 2}])
+    )
+    assert res == [(3, 2)]
+    assert events == [
+        ("k", "a"),
+        ("r1", 1),
+        ("p", 1),
+        ("k", "a"),
+        ("r1", 2),
+        ("p", 2),
+    ]
+
+    # Empty input with bimodal pipe (loop + post-loop).
+    assert c.aggregate(c.input_arg("x").pipe((R.Sum(c.this), c.this))).execute(
+        [], x=7
+    ) == (0, 7)
+
+    # Piped Average with piped fallback default resets loop input cleanly
+    # (both when primary consumes outer pipe and when primary ignores it).
+    assert (
+        c.aggregate(
+            c.item("inner").pipe(
+                R.Average(c.this, default=c.item("fb").pipe(R.Sum(c.this)))
+            )
+        ).execute([{"inner": None, "fb": 4}, {"inner": None, "fb": 6}])
+        == 10
+    )
+    assert (
+        c.aggregate(
+            c.item("missing").pipe(
+                R.Average(
+                    c.input_arg("v"), default=c.item("fb").pipe(R.Sum(c.this))
+                )
+            )
+        ).execute([{"fb": 4}, {"fb": 6}], v=None)
+        == 10
+    )
+
+    # Lexical ColumnScope at producer is preserved across an inner ColumnScope.
+    assert (
+        c.aggregate(
+            ColumnScope(
+                c.col("x").pipe(
+                    ColumnScope(R.Max(c.this), {(None, "x"): "other"})
+                ),
+                {(None, "x"): "real_x"},
+            )
+        ).execute([{"real_x": 5, "other": 99}, {"real_x": 8, "other": 1}])
+        == 8
+    )
+
+
+def test_comprehension_body_rejects_outer_reducers():
+    R = c.ReduceFuncs
+    stuff = c.input_arg("stuff")
+
+    for bad in (
+        stuff.iter(R.Sum(c.this)),
+        stuff.iter(R.Sum(c.this)).as_type(list),
+        stuff.iter(R.Sum(c.this)).as_type(set),
+        stuff.iter(R.Sum(c.this)).as_type(tuple),
+        stuff.pipe(c.list_comp(R.Sum(c.this))),
+        stuff.pipe(c.set_comp(R.Sum(c.this))),
+        stuff.pipe(c.tuple_comp(R.Sum(c.this))),
+        stuff.pipe(c.dict_comp(c.this, R.Sum(c.this))),
+        stuff.pipe(c.dict_comp(R.Sum(c.this), c.this)),
+        DictComp(c.this, R.Sum(c.this), None, stuff),
+        DictComp(R.Sum(c.this), c.this, None, stuff),
+        DictComp(c.this, c.this, R.Count() > 0, stuff),
+        stuff.filter(R.Count() > 0).as_type(list),
+        stuff.iter(c.this, where=R.Count() > 0).as_type(list),
+        stuff.iter(c.item("x").pipe(R.Sum(c.this))).as_type(list),
+    ):
+        with pytest.raises(ConversionException):
+            c.aggregate(bad).gen_converter()
+
+    # Reducer as comprehension iterable and nested aggregations still work.
+    assert c.aggregate(R.Array(c.this).iter(c.this + 1).as_type(list)).execute(
+        [1, 2, 3]
+    ) == [2, 3, 4]
+    assert c.aggregate(
+        DictComp(c.item(0), c.item(1), None, R.Array(c.this))
+    ).execute([("a", 1), ("b", 2)]) == {"a": 1, "b": 2}
+    assert c.aggregate(
+        stuff.iter(c.aggregate(R.Sum(c.this))).as_type(list)
+    ).execute([1, 2], stuff=[[10, 20], [30]]) == [30, 30]

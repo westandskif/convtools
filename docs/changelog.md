@@ -7,9 +7,17 @@
 - `aggregate` and `group_by` now scan the full input in declaration order.
   Each reducer occurrence gets its own accumulator. `First` continues checking
   `where` after finding a match. Limit unbounded inputs before aggregating.
-- Reducers evaluate operands and piped inputs wherever they occur. A single
-  reducer can repeat a call or consume an iterator more than once. To compute
-  a value once per row, use `c.iter(...).pipe(c.aggregate(...))`.
+- Non-piped reducer operands are evaluated wherever they occur (a single
+  reducer can repeat a call or consume an iterator more than once). Piped
+  inputs consumed by reducers are bound once per row into a loop local in
+  declaration order; unconsumed pipes are not evaluated in the loop. To share
+  a calculation across separate top-level reducers or group keys, use
+  `c.iter(...).pipe(c.aggregate(...))`.
+- Bare outer reducers inside comprehension bodies (`iter`, `list_comp`,
+  `set_comp`, `tuple_comp`, `dict_comp`, `filter`) now raise
+  `ConversionException` at compile time (including input-independent reducers
+  such as `Count()` that previously compiled, as well as input-dependent ones
+  that previously failed with `NameError` at runtime).
 - Removed `NOT_NONE` hints. For example, `Count(value)` now evaluates
   `value` even when it calls `len`.
 - Nested aggregations compile independently. Reusing one as both a grouping

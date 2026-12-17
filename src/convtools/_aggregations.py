@@ -186,8 +186,43 @@ def _free_names(tree: ast.AST) -> FrozenSet[str]:
     return frozenset(free)
 
 
+def _code_reads_name(code: str, name: str, mode: str) -> bool:
+    if name not in code:
+        return False
+    try:
+        tree = ast.parse(code, mode=mode)
+    except RecursionError:
+        return True
+    return name in _free_names(tree)
+
+
+class _LoopPipeBinding:
+    """Deferred loop-local binding for a reducer-feeding pipe."""
+
+    __slots__ = ("var_name", "code", "parent", "emitted")
+
+    def __init__(
+        self,
+        var_name: str,
+        code: str,
+        parent: Optional["_LoopPipeBinding"],
+    ):
+        self.var_name = var_name
+        self.code = code
+        self.parent = parent
+        self.emitted = False
+
+
 class ReduceManager:
-    """Build group by / aggregate code."""
+    """Build group by / aggregate code.
+
+    Tracks the per-row ``loop_input`` independently from post-loop
+    ``code_input`` so post-loop constructs (group keys, ``sort(reverse=...)``,
+    ``and_then``) never leak their local variables into the aggregation loop.
+    Reducer-feeding pipes register deferred locals that materialize once at
+    indent 0 on the first consuming reducer, preserving declaration order and
+    skipping unconsumed pipes.
+    """
 
     def __init__(self, var_row, var_agg_data):
         self.var_row = var_row
@@ -199,26 +234,57 @@ class ReduceManager:
         self.scope_label_writes = None
         self.scope_label_reads = None
         self.accepts_reducers = False
-        self.input_remap_binding: Optional[Tuple[str, str]] = None
+        self._pipe_binding: Optional[_LoopPipeBinding] = None
+
+    @property
+    def loop_input(self) -> str:
+        if self._pipe_binding is not None:
+            return self._pipe_binding.var_name
+        return self.var_row
 
     @contextmanager
-    def input_remap(self, var_name=None, outer_code=None):
-        prev = self.input_remap_binding
-        self.input_remap_binding = (
-            None if var_name is None else (var_name, outer_code)
+    def pipe_loop_input(self, var_name: str, code: str):
+        prev = self._pipe_binding
+        parent = (
+            prev
+            if prev is not None
+            and _code_reads_name(code, prev.var_name, "eval")
+            else None
         )
+        self._pipe_binding = _LoopPipeBinding(var_name, code, parent)
         try:
             yield
         finally:
-            self.input_remap_binding = prev
+            self._pipe_binding = prev
 
-    def resolve_loop_input(self, code_input: str) -> str:
+    @contextmanager
+    def reset_loop_input(self):
+        prev = self._pipe_binding
+        self._pipe_binding = None
+        try:
+            yield
+        finally:
+            self._pipe_binding = prev
+
+    def emit_reducer_code(self, reducer_code: Code):
+        assert self.reducer_code.indent_level == 0
+        binding = self._pipe_binding
         if (
-            self.input_remap_binding is not None
-            and code_input == self.input_remap_binding[0]
+            binding is not None
+            and not binding.emitted
+            and _code_reads_name(
+                reducer_code.to_string(0), binding.var_name, "exec"
+            )
         ):
-            return self.input_remap_binding[1]
-        return code_input
+            pending: List[_LoopPipeBinding] = []
+            cur: Optional[_LoopPipeBinding] = binding
+            while cur is not None and not cur.emitted:
+                pending.append(cur)
+                cur = cur.parent
+            for item in reversed(pending):
+                self.reducer_code.add_line(f"{item.var_name} = {item.code}", 0)
+                item.emitted = True
+        self.reducer_code.add_code(reducer_code)
 
     def note_label_read(self, name):
         if self.scope_label_reads is None:

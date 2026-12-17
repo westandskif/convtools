@@ -218,11 +218,20 @@ can lose precision when an integer origin is rounded on float subtraction.
   `First` keeps the first matching value and still checks `where=` on later
   rows. Limit an infinite stream before passing it to either operation.
 * **Evaluation order**. Reducers run in declaration order for each row.
-  Each occurrence accumulates independently. A reducer can evaluate an
-  expression more than once, including the input piped into it. For example,
-  `Max(f(x))` can call `f` to check for `None`, compare values, and store
-  a new maximum. Repeated calls to `next` can consume different values.
-  Compute a value once before reduction when that matters.
+  Each occurrence accumulates independently.
+  - A **piped input** consumed by one or more reducers is bound once per row
+    into a loop local immediately before the first consuming reducer — so
+    `c.call_func(f, c.this).pipe(c.ReduceFuncs.Max(c.this))` and
+    `c.call_func(f, c.this).pipe((c.ReduceFuncs.Min(c.this), c.ReduceFuncs.Max(c.this)))`
+    call `f` once per row (including on rows skipped by `where=` or `First`).
+    Earlier input-independent sibling reducers run first, and pipes whose
+    output no reducer reads (such as `expr.pipe(c.ReduceFuncs.Count())`) are
+    not evaluated in the loop.
+  - A **non-piped** reducer operand can be evaluated more than once per row.
+    For example, `Max(f(x))` can call `f` to check for `None`, compare values,
+    and store a new maximum, and repeated calls to `next` can consume different
+    values. Pipe the expression into the reducer, or pre-project with
+    `c.iter(...).pipe(c.aggregate(...))`, when single evaluation matters.
 
   ```python
   c.iter(c.call_func(json.loads, c.this)).pipe(

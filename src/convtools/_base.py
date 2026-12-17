@@ -6,7 +6,7 @@ import re
 import string
 import sys
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from datetime import date, datetime
 from io import StringIO
@@ -2585,9 +2585,27 @@ def ApplyFunc(  # pylint:disable=invalid-name
     return InlineExpr("{}()").pass_args(func)
 
 
+@contextmanager
+def _disallow_reducers(ctx):
+    """Disable bare outer reducers while keeping nested aggregations working."""
+    managers = ctx.get("current_reduce_manager")
+    if not managers:
+        yield
+        return
+    manager = managers[-1]
+    prev = manager.accepts_reducers
+    manager.accepts_reducers = False
+    try:
+        yield
+    finally:
+        manager.accepts_reducers = prev
+
+
 class BaseComp(BaseMethodConversion):
     """Base non-dict comprehension."""
 
+    COMP_PREFIX: str
+    COMP_SUFFIX: str
     self_content_type = (
         BaseMethodConversion.self_content_type
         | BaseConversion.ContentTypes.LOOKUP_USAGE
@@ -2622,30 +2640,37 @@ class BaseComp(BaseMethodConversion):
             else (self.self_conv.contents & mask)
         )
 
-    def get_item_n_param_codes(self, ctx):
-        param_code = self.gen_random_name("i", ctx)
-        item_code = self.generator_item.gen_code_and_update_ctx(
-            param_code, ctx
-        )
-        return item_code, param_code
-
     def get_iterable_code(self, code_input, ctx):
         code_self, _ = self.get_self_and_input_code(code_input, ctx)
         return code_self
+
+    def gen_code_and_update_ctx(self, code_input, ctx):
+        code_iterable = self.get_iterable_code(code_input, ctx)
+        param_code = self.gen_random_name("i", ctx)
+        with _disallow_reducers(ctx):
+            item_code = self.generator_item.gen_code_and_update_ctx(
+                param_code, ctx
+            )
+            if isinstance(self.where, _None):
+                return (
+                    f"{self.COMP_PREFIX}{item_code} "
+                    f"for {param_code} in {code_iterable}{self.COMP_SUFFIX}"
+                )
+            condition_code = self.where.gen_code_and_update_ctx(
+                param_code, ctx
+            )
+        return (
+            f"{self.COMP_PREFIX}{item_code} "
+            f"for {param_code} in {code_iterable} "
+            f"if {condition_code}{self.COMP_SUFFIX}"
+        )
 
 
 class GeneratorComp(BaseComp):
     """Generates python generator comprehension code."""
 
-    def gen_code_and_update_ctx(self, code_input, ctx):
-        item_code, param_code = self.get_item_n_param_codes(ctx)
-        code_iterable = self.get_iterable_code(code_input, ctx)
-
-        if isinstance(self.where, _None):
-            return f"({item_code} for {param_code} in {code_iterable})"
-
-        condition_code = self.where.gen_code_and_update_ctx(param_code, ctx)
-        return f"({item_code} for {param_code} in {code_iterable} if {condition_code})"
+    COMP_PREFIX = "("
+    COMP_SUFFIX = ")"
 
     def to_iter(self):
         return self
@@ -2691,16 +2716,8 @@ class SetComp(BaseComp):
     """Set comprehension."""
 
     base_type_to_cast = set
-
-    def gen_code_and_update_ctx(self, code_input, ctx):
-        item_code, param_code = self.get_item_n_param_codes(ctx)
-        code_iterable = self.get_iterable_code(code_input, ctx)
-
-        if isinstance(self.where, _None):
-            return f"{{{item_code} for {param_code} in {code_iterable}}}"
-
-        condition_code = self.where.gen_code_and_update_ctx(param_code, ctx)
-        return f"{{{item_code} for {param_code} in {code_iterable} if {condition_code}}}"
+    COMP_PREFIX = "{"
+    COMP_SUFFIX = "}"
 
     def as_type(self, callable_):
         if NaiveConversion.get_value(callable_) is set:
@@ -2712,16 +2729,8 @@ class ListComp(BaseComp):
     """List comprehension."""
 
     base_type_to_cast = list
-
-    def gen_code_and_update_ctx(self, code_input, ctx):
-        item_code, param_code = self.get_item_n_param_codes(ctx)
-        code_iterable = self.get_iterable_code(code_input, ctx)
-
-        if isinstance(self.where, _None):
-            return f"[{item_code} for {param_code} in {code_iterable}]"
-
-        condition_code = self.where.gen_code_and_update_ctx(param_code, ctx)
-        return f"[{item_code} for {param_code} in {code_iterable} if {condition_code}]"
+    COMP_PREFIX = "["
+    COMP_SUFFIX = "]"
 
     def to_iter(self):
         return GeneratorComp(self.generator_item, self.where, self.self_conv)
@@ -2739,16 +2748,8 @@ class TupleComp(BaseComp):
     """Generates python tuple comprehension code."""
 
     base_type_to_cast = tuple
-
-    def gen_code_and_update_ctx(self, code_input, ctx):
-        item_code, param_code = self.get_item_n_param_codes(ctx)
-        code_iterable = self.get_iterable_code(code_input, ctx)
-
-        if isinstance(self.where, _None):
-            return f"tuple({item_code} for {param_code} in {code_iterable})"
-
-        condition_code = self.where.gen_code_and_update_ctx(param_code, ctx)
-        return f"tuple({item_code} for {param_code} in {code_iterable} if {condition_code})"
+    COMP_PREFIX = "tuple("
+    COMP_SUFFIX = ")"
 
     def to_iter(self):
         return GeneratorComp(self.generator_item, self.where, self.self_conv)
@@ -2805,15 +2806,23 @@ class DictComp(BaseMethodConversion):
         return code_self
 
     def gen_code_and_update_ctx(self, code_input, ctx):
-        param_code = self.gen_random_name("i", ctx)
-        key_code = self.key.gen_code_and_update_ctx(param_code, ctx)
-        value_code = self.value.gen_code_and_update_ctx(param_code, ctx)
         code_iterable = self.get_iterable_code(code_input, ctx)
-        if isinstance(self.where, _None):
-            return f"{{{key_code}: {value_code} for {param_code} in {code_iterable}}}"
-
-        condition_code = self.where.gen_code_and_update_ctx(param_code, ctx)
-        return f"{{{key_code}: {value_code} for {param_code} in {code_iterable} if {condition_code}}}"
+        param_code = self.gen_random_name("i", ctx)
+        with _disallow_reducers(ctx):
+            key_code = self.key.gen_code_and_update_ctx(param_code, ctx)
+            value_code = self.value.gen_code_and_update_ctx(param_code, ctx)
+            if isinstance(self.where, _None):
+                return (
+                    f"{{{key_code}: {value_code} "
+                    f"for {param_code} in {code_iterable}}}"
+                )
+            condition_code = self.where.gen_code_and_update_ctx(
+                param_code, ctx
+            )
+        return (
+            f"{{{key_code}: {value_code} "
+            f"for {param_code} in {code_iterable} if {condition_code}}}"
+        )
 
     def sort(self, key=None, reverse=False) -> "BaseConversion":
         return self.call_method("items").sort(key, reverse).as_type(dict)
@@ -3506,16 +3515,23 @@ class PipeConversion(BaseConversion):
             and managers[-1].accepts_reducers
             and self.where.contents & self.ContentTypes.REDUCER
         ):
+            # Two-channel split: pass post-loop what_code to where while
+            # pushing a deferred per-row loop local onto ReduceManager.
+            # Compiling loop_what here preserves lexical ColumnScope/Namespace;
+            # emission into the loop is deferred until a reducer reads it.
+            if type(self.what) is ThisConversion:
+                return self.where.gen_code_and_update_ctx(code_input, ctx)
             manager = managers[-1]
-            loop_input = manager.resolve_loop_input(code_input)
+            loop_input = manager.loop_input
             with manager.label_scope():
                 what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
                 loop_what = (
                     what_code
-                    if loop_input == code_input
+                    if loop_input == code_input or self.what.ignores_input()
                     else self.what.gen_code_and_update_ctx(loop_input, ctx)
                 )
-            with manager.input_remap(what_code, loop_what):
+            var_pipe = self.gen_random_name("pipe_val", ctx)
+            with manager.pipe_loop_input(var_pipe, loop_what):
                 return self.where.gen_code_and_update_ctx(what_code, ctx)
 
         suffix = self.gen_random_suffix(ctx, "pipe")

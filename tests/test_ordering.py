@@ -927,8 +927,8 @@ def test_sort_reducer_backed_reverse_paths():
     assert events == ["reverse", "items"]
 
 
-def test_sort_reducer_loop_input_remapping_invariants():
-    # Compound piped reducer remaps correctly across sort(reverse=...)
+def test_sort_reducer_loop_input_scoping_invariants():
+    # Compound piped reducer keeps loop and sort inputs distinct across sort(reverse=...)
     total = (c.item(0) + 1).pipe(
         c.reduce(lambda a, b: a + b, c.this, initial=0)
     )
@@ -939,7 +939,7 @@ def test_sort_reducer_loop_input_remapping_invariants():
     )
     assert res == [(4, [3, 2, 1])]
 
-    # Deep 600-term reverse compiles via _has_free_var RecursionError fallback
+    # Deep 600-term reverse compiles via _code_reads_name RecursionError fallback
     deep_rev = c.inline_expr("{}" + "+0" * 600).pass_args(c.this.len()) > 2
     assert c.this.sort(reverse=deep_rev).execute([2, 1, 3]) == [3, 2, 1]
 

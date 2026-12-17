@@ -33,6 +33,7 @@ from ._base import (
     _none,
     ensure_conversion,
 )
+from ._utils import Code
 
 if TYPE_CHECKING:
     from ._aggregations import ReduceManager
@@ -145,7 +146,7 @@ class BaseReducer(BaseConversion):
         ctx,
     ) -> str:
         default_conv = cast(BaseConversion, self.default)
-        with reduce_manager.input_remap(), reduce_manager.label_scope():
+        with reduce_manager.reset_loop_input(), reduce_manager.label_scope():
             return default_conv.gen_code_and_update_ctx(
                 reduce_manager.var_row, ctx
             )
@@ -165,19 +166,20 @@ class BaseReducer(BaseConversion):
 
     def gen_code_and_update_ctx(self, code_input, ctx) -> str:
         manager = self._get_reduce_manager(ctx)
-        row = manager.resolve_loop_input(code_input)
+        row = manager.loop_input
         not_none = self.get_option("works_with_not_none_only", ctx)
         slot = f"{manager.var_agg_data}[{manager.n_reducers}]"
         manager.n_reducers += 1
-        code = manager.reducer_code
+        code = Code()
         args = {"result": slot, "row": row}
         if not isinstance(self.where, _None):
             with manager.label_scope():
                 where = self.where.gen_code_and_update_ctx(row, ctx)
             code.add_line(f"if {where}:", 1)
 
-        # Substitute operands at each use, including the None check.
-        # A piped input can therefore be evaluated more than once per row.
+        # Substitute non-piped operands at each use, including the None check.
+        # Piped inputs are bound once per row into a loop local before this
+        # reducer runs.
         for i, expression in enumerate(self.expressions):
             with manager.label_scope():
                 value = expression.gen_code_and_update_ctx(row, ctx)
@@ -205,7 +207,7 @@ class BaseReducer(BaseConversion):
                 code.add_line("else:", 1)
         for line in reduce_lines:
             code.add_line(line, 0)
-        code.incr_indent_level(-code.indent_level)
+        manager.emit_reducer_code(code)
 
         default_code = self._compile_default(manager, ctx)
         return self._gen_result_code(slot, default_code, ctx)

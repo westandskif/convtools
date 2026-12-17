@@ -1,11 +1,10 @@
 """Defines sorting conversions."""
 
-import ast
 from collections.abc import Iterator
 from operator import attrgetter, index, itemgetter
 from typing import Any, Callable, List, Optional, Tuple
 
-from ._aggregations import _free_names
+from ._aggregations import _code_reads_name
 from ._base import (
     BaseConversion,
     EscapedString,
@@ -268,15 +267,6 @@ def _materialize_if_iterator(data):
     return list(data) if isinstance(data, Iterator) else data
 
 
-def _has_free_var(code: str, var_name: str) -> bool:
-    if var_name not in code:
-        return False
-    try:
-        return var_name in _free_names(ast.parse(code, mode="eval").body)
-    except RecursionError:
-        return True
-
-
 class SortConversion(BaseConversion):
     """Extended version of sorted(..., key=key, reverse=reverse)."""
 
@@ -368,33 +358,21 @@ class SortConversion(BaseConversion):
             for desc_k, group in grouped
         ]
 
-    def _compile_reverse(self, code_input, ctx):
+    def _compile_reverse(self, ctx):
         if self.runtime_reverse is None:
             return None, None
         var_data = self.gen_name("sort_data", ctx, _materialize_if_iterator)
-        managers = ctx.get("current_reduce_manager")
-        if (
-            managers
-            and managers[-1].accepts_reducers
-            and self.runtime_reverse.contents & self.ContentTypes.REDUCER
-        ):
-            outer_code = managers[-1].resolve_loop_input(code_input)
-            with managers[-1].input_remap(var_data, outer_code):
-                rev_code = self.runtime_reverse.gen_code_and_update_ctx(
-                    var_data, ctx
-                )
-        else:
-            rev_code = self.runtime_reverse.gen_code_and_update_ctx(
-                var_data, ctx
-            )
-        wrap_var = var_data if _has_free_var(rev_code, var_data) else None
+        rev_code = self.runtime_reverse.gen_code_and_update_ctx(var_data, ctx)
+        wrap_var = (
+            var_data if _code_reads_name(rev_code, var_data, "eval") else None
+        )
         if self.runs is not None:
             ctx["operator_index"] = index
             rev_code = f"bool(operator_index({rev_code}))"
         return rev_code, wrap_var
 
     def gen_code_and_update_ctx(self, code_input, ctx):
-        rev_expr, wrap_var = self._compile_reverse(code_input, ctx)
+        rev_expr, wrap_var = self._compile_reverse(ctx)
         target_data = wrap_var or code_input
 
         if self.runs is None or len(self.runs) == 1:
