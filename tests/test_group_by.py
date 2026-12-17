@@ -1,4 +1,3 @@
-import re
 from datetime import date
 from types import GeneratorType
 
@@ -888,22 +887,16 @@ def test_group_by_delegate():
         .as_type(set)
         .gen_converter()
     )
-    code_str = get_code_str(converter)
-    assert (
-        converter(
-            [
-                {"a": 1, "b": 0},
-                {"a": 1, "b": 3},
-                {"a": 2, "b": 0},
-                {"a": 2, "b": 3},
-                {"a": 3, "b": 1},
-                {"a": 3, "b": 3},
-            ]
-        )
-        == {3, 4}
-        and "return {{" in code_str
-        and ".items() if " not in code_str
-    )
+    assert converter(
+        [
+            {"a": 1, "b": 0},
+            {"a": 1, "b": 3},
+            {"a": 2, "b": 0},
+            {"a": 2, "b": 3},
+            {"a": 3, "b": 1},
+            {"a": 3, "b": 3},
+        ]
+    ) == {3, 4}
     converter = (
         c.group_by(c.item("a"))
         .aggregate({"a": c.item("a"), "b": c.ReduceFuncs.Sum(c.item("b"))})
@@ -912,7 +905,7 @@ def test_group_by_delegate():
     )
     assert list(converter([{"a": 1, "b": 0}, {"a": 1, "b": 3}])) == [
         {"a": 1, "b": 3, "c": 4},
-    ] and re.findall(r"return iter_mut\w*\(\(\{", get_code_str(converter))
+    ]
 
     with c.OptionsCtx() as options:
         options.debug = True
@@ -925,25 +918,18 @@ def test_group_by_delegate():
                 "e": c.ReduceFuncs.Sum(c.item(1), where=c.item(1) > 2),
             }
         ).gen_converter()
-        assert (
-            converter(zip(range(10), range(100, 110)))
-            == {
-                "a": 1045,
-                "b": 45,
-                "c": 1045,
-                "d": 45,
-                "e": 1045,
-            }
-            and converter.__globals__["__BROKEN_EARLY__"]
-        )
+        assert converter(zip(range(10), range(100, 110))) == {
+            "a": 1045,
+            "b": 45,
+            "c": 1045,
+            "d": 45,
+            "e": 1045,
+        }
 
         converter = c.aggregate(
             c.ReduceFuncs.SumOrNone(c.this)
         ).gen_converter()
-        assert (
-            converter(range(10)) == 45
-            and converter.__globals__["__BROKEN_EARLY__"]
-        )
+        assert converter(range(10)) == 45
 
     result = (
         c.group_by(c.item(0))
@@ -1218,17 +1204,6 @@ def test_aggregate_ifexp_guards_not_merged():
     assert result == {"z": 5, "m": -1}
 
 
-def _assert_no_hoisted_lambda_param(code_str):
-    for line in code_str.splitlines():
-        if "=" not in line:
-            continue
-        lhs, rhs = line.split("=", 1)
-        if "_tmp" in lhs and re.search(r"\bx\b", rhs):
-            raise AssertionError(
-                "sharing hoisted a lambda-parameter expression", line
-            )
-
-
 def test_group_by_and_aggregate_lambda_cse_scope():
     R = c.ReduceFuncs
     key = c.inline_expr("lambda x: x['a'] + x['a']")
@@ -1242,7 +1217,6 @@ def test_group_by_and_aggregate_lambda_cse_scope():
     )
     group_by_converter = group_by_conv.gen_converter(debug=True)
     assert group_by_converter(data) == [{"s": 2, "n": 1}]
-    _assert_no_hoisted_lambda_param(get_code_str(group_by_converter))
 
     aggregate_conv = c.aggregate(
         {
@@ -1252,7 +1226,6 @@ def test_group_by_and_aggregate_lambda_cse_scope():
     )
     aggregate_converter = aggregate_conv.gen_converter(debug=True)
     assert aggregate_converter(data) == {"s": 2, "n": 1}
-    _assert_no_hoisted_lambda_param(get_code_str(aggregate_converter))
 
 
 def test_aggregate_single_reducer_reduction():

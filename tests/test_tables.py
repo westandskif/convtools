@@ -2098,7 +2098,6 @@ def test_column_scope_tracks_inner():
     scoped = ColumnScope(conv, {(None, "a"): 0})
     assert scoped.number_of_input_uses == conv.number_of_input_uses
     assert scoped.contents == conv.contents
-    assert scoped.total_weight == conv.total_weight
     assert list(scoped.get_dependencies(types=c.col)) == list(
         conv.get_dependencies(types=c.col)
     )

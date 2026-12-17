@@ -43,7 +43,6 @@ class ColumnRef(BaseConversion):
 class ColumnScope(BaseConversion):
     """Push column-ref bindings for one conversion's render."""
 
-    weight = 0
     self_content_type = (
         BaseConversion.self_content_type
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT

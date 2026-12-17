@@ -75,7 +75,7 @@ class SortingKeyConversion(BaseConversion):
             raw_keys.append(ensured)
         if common_conv is not None and len(raw_keys) == 1:
             # module-level ensure_conversion: registering common_conv on
-            # self as well would double-count its input uses / weight
+            # self as well would double-count its input uses
             self.keys = [
                 self.ensure_conversion(
                     ensure_conversion(common_conv).pipe(raw_keys[0])

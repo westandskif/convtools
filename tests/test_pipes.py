@@ -1,11 +1,10 @@
 from datetime import date, datetime
 from decimal import Decimal
-from unittest.mock import patch
 
 import pytest
 
 from convtools import conversion as c
-from convtools._base import BaseConversion, Namespace, PipeConversion
+from convtools._base import BaseConversion, Namespace
 
 from .utils import get_code_str
 
@@ -122,16 +121,10 @@ def test_pipes_base():
         ),
         (c.item(0).pipe(c.this).len(), ([1, 2, 1],), 3),
     ]:
-        assert (
-            isinstance(conversion, PipeConversion)
-            and conversion.execute(in_) == out
-        )
+        assert conversion.execute(in_) == out
 
     conversion = c.item(0).pipe(c.this) + c.item(1)
-    assert (
-        not isinstance(conversion, PipeConversion)
-        and conversion.execute((1, 2)) == 3
-    )
+    assert conversion.execute((1, 2)) == 3
     conversion = (
         c.item(0)
         .pipe(c.this, label_output={"abc": c.item(-1)})
@@ -140,74 +133,82 @@ def test_pipes_base():
     )
     assert conversion.execute(((1, 2),)) == [3, 4]
 
-    old_replace = PipeConversion._replace
-    count = 0
+    assert c.item("a").pipe(c.item("b")).iter(c.this + 1).iter(
+        c.this + 2
+    ).as_type(list).execute({"a": {"b": [1, 2, 3]}}) == [4, 5, 6]
 
-    def new_replace(pipe, where):
-        nonlocal count
-        count += 1
-        # if count == 1:
-        #     print(f"[{count}] REPLACING THIS:")
-        #     pipe.where.gen_converter(debug=True)
-        # print(f"[{count}] WITH THIS:")
-        # where.gen_converter(debug=True)
-        return old_replace(pipe, where)
+    data = {"a": {"b": [[1], [2], [3]]}}
+    c.item("a").pipe(c.item("b")).iter_mut(
+        c.Mut.set_item(0, c.item(0) + c.item(0))
+    ).as_type(list).execute(data)
+    assert data["a"]["b"] == [[2], [4], [6]]
 
-    with patch.object(PipeConversion, "_replace", new_replace):
-        # delegate iter
-        count = 0
-        assert (
-            c.item("a")
-            .pipe(c.item("b"))
-            .iter(c.this + 1)
-            .iter(c.this + 2)
-            .as_type(list)
-            .execute({"a": {"b": [1, 2, 3]}})
-            == [4, 5, 6]
-            and count == 3
-        )
+    assert c.item("a").pipe(c.item("b")).iter_windows(2).as_type(list).execute(
+        {"a": {"b": [1, 2, 3]}}
+    ) == [(1,), (1, 2), (2, 3), (3,)]
 
-        # delegate iter_mut
-        count = 0
-        data = {"a": {"b": [[1], [2], [3]]}}
-        c.item("a").pipe(c.item("b")).iter_mut(
-            c.Mut.set_item(0, c.item(0) + c.item(0))
-        ).as_type(list).execute(data)
-        assert data["a"]["b"] == [[2], [4], [6]] and count == 2
+    assert c.item("a").pipe(c.item("b")).filter(c.this > 1).as_type(
+        list
+    ).execute({"a": {"b": [1, 2, 3]}}) == [2, 3]
 
-        # delegate iter_windows
-        count = 0
-        assert (
-            c.item("a")
-            .pipe(c.item("b"))
-            .iter_windows(2)
-            .as_type(list)
-            .execute({"a": {"b": [1, 2, 3]}})
-            == [(1,), (1, 2), (2, 3), (3,)]
-            and count == 2
-        )
+    assert (
+        c.item("a")
+        .pipe(c.item("b"))
+        .pipe(c.item(1))
+        .execute({"a": {"b": [1, 2, 3]}})
+        == 2
+    )
 
-        # delegate filter
-        count = 0
-        assert (
-            c.item("a")
-            .pipe(c.item("b"))
-            .filter(c.this > 1)
-            .as_type(list)
-            .execute({"a": {"b": [1, 2, 3]}})
-            == [2, 3]
-            and count == 2
-        )
 
-        # delegate pipe
-        count = 0
-        assert (
-            c.item("a")
-            .pipe(c.item("b"))
-            .pipe(c.item(1))
-            .execute({"a": {"b": [1, 2, 3]}})
-            == 2
-        ) and count == 1
+def test_pipe_evaluates_producer_once():
+    class _Counter:
+        def __init__(self):
+            self.n = 0
+
+        @property
+        def value(self):
+            self.n += 1
+            return self.n
+
+    assert c.attr("value").pipe((c.this, c.this)).execute(_Counter()) == (1, 1)
+
+    hidden = c.if_multiple((False, 1), else_=2)
+    it = iter([3, 4, 5])
+    assert c.call_func(next, c.this).pipe((c.this, hidden)).execute(it) == (
+        3,
+        2,
+    )
+    assert list(it) == [4, 5]
+
+    it2 = iter([3, 4, 5])
+    assert (
+        c.call_func(next, c.this)
+        .pipe(c.inline_expr("{0} + {0}").pass_args(c.this))
+        .execute(it2)
+        == 6
+    )
+    assert list(it2) == [4, 5]
+
+
+def test_pipe_preserves_container_filter_semantics():
+    assert c.item("a").pipe(c.list_comp(c.this + 1)).filter(
+        c.this > 3
+    ).execute({"a": [1, 2, 3, 4]}) == [4, 5]
+    assert c.item("a").pipe(c.set_comp(c.this + 1)).filter(c.this > 3).execute(
+        {"a": [1, 2, 3, 4]}
+    ) == {4, 5}
+    assert c.item("a").pipe(c.tuple_comp(c.this + 1)).filter(
+        c.this > 3
+    ).execute({"a": [1, 2, 3, 4]}) == (4, 5)
+    assert c.item("a").pipe(c.dict_comp(c.item(0), c.item(1))).filter(
+        c.item(1) > 1
+    ).execute({"a": [("x", 1), ("y", 2)]}) == {"y": 2}
+    assert c.item("a").pipe(
+        c.group_by(c.item(0)).aggregate(c.ReduceFuncs.Sum(c.item(1)))
+    ).filter(c.this > 3).execute({"a": [("x", 1), ("y", 5)]}) == [5]
+    assert c.list_comp(c.this + 1).pipe(c.this).filter(c.this > 3).execute(
+        [1, 2, 3, 4]
+    ) == [4, 5]
 
 
 def test_pipe_inlining():

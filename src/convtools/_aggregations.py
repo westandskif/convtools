@@ -9,20 +9,9 @@ from typing import Any, Dict, FrozenSet, List, Optional, Tuple, Union
 from ._base import (
     BaseConversion,
     ConversionException,
-    ConverterOptionsCtx,
-    GeneratorItem,
-    LazyEscapedString,
-    ListComp,
-    Namespace,
-    NamespaceCtx,
     This,
-    _conversion_uses_input,
-    _None,
-    _none,
 )
-from ._heuristics import Weights
 from ._reducers import (
-    BaseReducer,
     ListSortedOnceWrapper,
     ReducerRecord,
     WelfordAccumulator,
@@ -228,23 +217,63 @@ class _ReplaceKeys(ast.NodeTransformer):
         return node
 
 
-def _free_names(tree):
-    collector = _ReplaceKeys()
-    collector.visit(tree)
-    return frozenset(collector.free_names)
-
-
-_is_ascii: Any
-if hasattr(str, "isascii"):
-    _is_ascii = str.isascii
-else:  # pragma: no cover
-
-    def _is_ascii(s: str) -> bool:
-        try:
-            s.encode("ascii")
-            return True
-        except UnicodeEncodeError:
-            return False
+def _free_names(tree: ast.AST) -> FrozenSet[str]:
+    """Iterative scope-aware collection of free names read in ``tree``."""
+    free: set = set()
+    stack: List[Tuple[ast.AST, FrozenSet[str]]] = [(tree, frozenset())]
+    while stack:
+        node, shadowed = stack.pop()
+        if isinstance(node, ast.Name):
+            if node.id not in shadowed:
+                free.add(node.id)
+            continue
+        if isinstance(node, ast.Lambda):
+            args = node.args
+            for default in args.defaults:
+                stack.append((default, shadowed))
+            for kw_default in args.kw_defaults:
+                if kw_default is not None:
+                    stack.append((kw_default, shadowed))
+            inner_shadowed = shadowed.union(
+                arg.arg
+                for arg in chain(
+                    getattr(args, "posonlyargs", ()),
+                    args.args,
+                    args.kwonlyargs,
+                    (args.vararg, args.kwarg),
+                )
+                if arg
+            )
+            stack.append((node.body, inner_shadowed))
+            continue
+        if isinstance(
+            node,
+            (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp),
+        ):
+            generators = node.generators
+            stack.append((generators[0].iter, shadowed))
+            inner_shadowed = shadowed.union(
+                name.id
+                for gen in generators
+                for name in ast.walk(gen.target)
+                if isinstance(name, ast.Name)
+                and isinstance(name.ctx, ast.Store)
+            )
+            for i, gen in enumerate(generators):
+                stack.append((gen.target, inner_shadowed))
+                if i:
+                    stack.append((gen.iter, inner_shadowed))
+                for if_ in gen.ifs:
+                    stack.append((if_, inner_shadowed))
+            if isinstance(node, ast.DictComp):
+                stack.append((node.key, inner_shadowed))
+                stack.append((node.value, inner_shadowed))
+            else:
+                stack.append((node.elt, inner_shadowed))
+            continue
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, shadowed))
+    return frozenset(free)
 
 
 def _pick_free_prefix(base: str, strings) -> str:
@@ -264,8 +293,8 @@ class ReduceManager:
         "var_agg_data",
         "aggregate_mode",
         "records",
-        "reducer_slots",
-        "pipe_inputs",
+        "pipe_getters",
+        "pipe_getter_defs",
         "label_writes",
         "label_external_reads",
         "scope_label_writes",
@@ -279,8 +308,8 @@ class ReduceManager:
         self.var_agg_data = var_agg_data
         self.aggregate_mode = aggregate_mode
         self.records: List[ReducerRecord] = []
-        self.reducer_slots: Dict[Tuple[Any, ...], str] = {}
-        self.pipe_inputs: Dict[Tuple[Any, ...], str] = {}
+        self.pipe_getters: Dict[Tuple[Any, ...], Tuple[Any, str]] = {}
+        self.pipe_getter_defs: List[Tuple[str, str, str]] = []
         self.label_writes = set()
         self.label_external_reads = set()
         self.scope_label_writes = None
@@ -320,15 +349,21 @@ class ReduceManager:
         )
         return (col_scopes, ns_items)
 
-    def compile_pipe_input(self, what, code_input: str, ctx) -> str:
-        key = (id(what), code_input, self.reducer_ctx_key(ctx))
-        cached = self.pipe_inputs.get(key)
+    def register_pipe_getter(
+        self, pipe_conv, what, loop_input: str, ctx
+    ) -> str:
+        key = (id(pipe_conv), loop_input, self.reducer_ctx_key(ctx))
+        cached = self.pipe_getters.get(key)
         if cached is not None:
-            return cached
+            return cached[1]
         with self.label_scope():
-            code = what.gen_code_and_update_ctx(code_input, ctx)
-        self.pipe_inputs[key] = code
-        return code
+            expr_code = what.gen_code_and_update_ctx(loop_input, ctx)
+        var_cell = pipe_conv.gen_random_name("_pv", ctx)
+        var_getter = pipe_conv.gen_random_name("_gp", ctx)
+        getter_call = f"{var_getter}()"
+        self.pipe_getters[key] = (pipe_conv, getter_call)
+        self.pipe_getter_defs.append((var_cell, var_getter, expr_code))
+        return getter_call
 
     def resolve_loop_input(self, code_input: str) -> str:
         if (
@@ -394,6 +429,8 @@ class ReduceManager:
 
     def _collect_all_code_strings(self, extra_code_strings=()) -> List[str]:
         code_strings = list(extra_code_strings)
+        for var_cell, var_getter, expr_code in self.pipe_getter_defs:
+            code_strings.extend((var_cell, var_getter, expr_code))
         for record in self.records:
             if record.where_code is not None:
                 code_strings.append(record.where_code)
@@ -418,6 +455,19 @@ class ReduceManager:
 
         return next_tmp
 
+    def _emit_pipe_getter_defs(self, code) -> None:
+        for var_cell, var_getter, expr_code in self.pipe_getter_defs:
+            code.add_line(f"{var_cell} = _none", 0)
+            code.add_line(f"def {var_getter}():", 1)
+            code.add_line(f"nonlocal {var_cell}", 0)
+            code.add_line(f"if {var_cell} is _none:", 1)
+            code.add_line(f"{var_cell} = {expr_code}", -1)
+            code.add_line(f"return {var_cell}", -1)
+
+    def _emit_pipe_resets(self, code) -> None:
+        for var_cell, _, _ in self.pipe_getter_defs:
+            code.add_line(f"{var_cell} = _none", 0)
+
     def _emit_branch(
         self,
         code,
@@ -433,35 +483,14 @@ class ReduceManager:
                 0,
             )
         branch_bound = dict(bound)
-        if record.bind_repeated_values:
-            top_level = set()
-            to_bind = set()
-            for idx, bindable in enumerate(record.value_bindable):
-                if idx in branch_bound or not bindable:
-                    continue
-                placeholder = f"%(value{idx})s"
-                total_count = 0
-                has_top_level_use = False
-                for line in lines:
-                    line_count = line.count(placeholder)
-                    if line_count:
-                        total_count += line_count
-                        if not line.startswith((" ", "\t", "elif ")):
-                            has_top_level_use = True
-                if has_top_level_use:
-                    top_level.add(idx)
-                if total_count >= 2 and has_top_level_use:
-                    to_bind.add(idx)
-            if to_bind:
-                max_bind = max(to_bind)
-                for idx in range(max_bind + 1):
-                    if idx in to_bind or idx in top_level:
-                        tmp = next_tmp()
-                        code.add_line(
-                            f"{tmp} = {record.value_codes[idx]}",
-                            0,
-                        )
-                        branch_bound[idx] = tmp
+        for idx in getattr(lines, "bind", ()):
+            if idx not in branch_bound and record.value_bindable[idx]:
+                tmp = next_tmp()
+                code.add_line(
+                    f"{tmp} = {record.value_codes[idx]}",
+                    0,
+                )
+                branch_bound[idx] = tmp
         kwargs = {
             "result": record.slot,
             "row": record.row_code,
@@ -475,12 +504,12 @@ class ReduceManager:
         self,
         code,
         record: ReducerRecord,
-        with_init: bool,
         next_tmp,
+        track_init: bool = False,
     ) -> None:
         indents = 0
         bound: Dict[int, str] = {}
-        init_only = with_init and not record.reduce_lines
+        init_only = not record.reduce_lines
 
         if init_only:
             code.add_line(f"if {record.slot} is _none:", 1)
@@ -499,8 +528,6 @@ class ReduceManager:
                 if active_lines is None:
                     active_lines = (
                         record.prepare_first_lines + record.reduce_lines
-                        if with_init
-                        else record.reduce_lines
                     )
                 placeholder = f"%(value{idx})s"
                 if any(placeholder in line for line in active_lines):
@@ -527,9 +554,9 @@ class ReduceManager:
                 next_tmp,
                 initial_line=record.initial_line,
             )
-            if self.aggregate_mode:
+            if track_init:
                 code.add_line("checksum_ += 1", 0)
-        elif with_init:
+        else:
             code.add_line(f"if {record.slot} is _none:", 1)
             self._emit_branch(
                 code,
@@ -539,8 +566,6 @@ class ReduceManager:
                 next_tmp,
                 initial_line=record.initial_line,
             )
-            if self.aggregate_mode:
-                code.add_line("checksum_ += 1", 0)
             code.incr_indent_level(-1)
             code.add_line("else:", 1)
             self._emit_branch(
@@ -551,14 +576,6 @@ class ReduceManager:
                 next_tmp,
             )
             code.incr_indent_level(-1)
-        else:
-            self._emit_branch(
-                code,
-                record,
-                record.reduce_lines,
-                bound,
-                next_tmp,
-            )
 
         code.incr_indent_level(-indents)
 
@@ -575,14 +592,18 @@ class ReduceManager:
         )
         next_tmp = self._make_tmp_generator(extra_code_strings)
         code = Code()
+        if self.records:
+            self._emit_pipe_getter_defs(code)
         code.add_line(f"for {self.var_row} in data_:", 1)
+        if self.records:
+            self._emit_pipe_resets(code)
         code.add_line(
             f"{self.var_agg_data} = "
             f"{var_signature_to_agg_data}[{code_signature}]",
             0,
         )
         for record in self.records:
-            self._emit_record(code, record, True, next_tmp)
+            self._emit_record(code, record, next_tmp)
         return code
 
     def gen_aggregate_code(self, extra_code_strings=()):
@@ -590,28 +611,18 @@ class ReduceManager:
         if not self.records:
             return code
         next_tmp = self._make_tmp_generator(extra_code_strings)
-        reduce_records = [r for r in self.records if r.reduce_lines]
+        all_init_only = not any(r.reduce_lines for r in self.records)
 
-        code.add_line("checksum_ = 0", 0)
-        if reduce_records:
-            code.add_line("it_ = iter(data_)", 0)
-            code.add_line(f"for {self.var_row} in it_:", 1)
-        else:
-            code.add_line(f"for {self.var_row} in data_:", 1)
+        self._emit_pipe_getter_defs(code)
+        if all_init_only:
+            code.add_line("checksum_ = 0", 0)
+        code.add_line(f"for {self.var_row} in data_:", 1)
+        self._emit_pipe_resets(code)
         for record in self.records:
-            self._emit_record(code, record, True, next_tmp)
-        code.add_line(f"if checksum_ == {len(self.records)}:", 1)
-        if ConverterOptionsCtx.get_option_value("debug"):
-            code.add_line(
-                "globals()['__BROKEN_EARLY__'] = True  # DEBUG ONLY",
-                0,
-            )
-        code.add_line("break", -2)
-
-        if reduce_records:
-            code.add_line(f"for {self.var_row} in it_:", 1)
-            for record in reduce_records:
-                self._emit_record(code, record, False, next_tmp)
+            self._emit_record(code, record, next_tmp, track_init=all_init_only)
+        if all_init_only:
+            code.add_line(f"if checksum_ == {len(self.records)}:", 1)
+            code.add_line("break", -2)
         return code
 
     def gen_group_by_data_container(self, grouper, container_name, ctx):
@@ -651,11 +662,6 @@ class GroupBy:
 
     Reduced value/values is/are defined by the parameter passed to
     ``aggregate`` method.
-
-    Current optimizations:
-     * piping like ``c.group_by(...).aggregate().pipe(...)`` won't run
-       the aggregation twice
-     * using the same reducer twice won't result in double calculation
     """
 
     def __init__(self, *by):
@@ -671,30 +677,7 @@ class GroupBy:
     def aggregate(
         self, reducer: Union[dict, list, set, tuple, BaseConversion]
     ) -> "Grouper":
-        if (
-            not self.by
-            and isinstance(reducer, BaseReducer)
-            and isinstance(reducer.initial, _None)
-            and not (reducer.contents & BaseConversion.ContentTypes.NEW_LABEL)
-        ):
-            conv = reducer.get_single_agg_reduction()
-            if conv is not None:
-                return conv
         return Grouper(self.by, reducer)
-
-
-def delegate_input_switching_method(name, force_iter_first=False):
-    def method(self, *args, **kwargs):
-        conversion = self.conversion
-        if force_iter_first:
-            conversion = conversion.to_iter()
-        return Grouper(
-            by=self.by,
-            reducer=self.reducer,
-            conversion=getattr(conversion, name)(*args, **kwargs),
-        )
-
-    return method
 
 
 GROUPER_TEMPLATE = """
@@ -716,10 +699,7 @@ def {converter_name}({code_args}):
 
 
 class Grouper(BaseConversion):
-    """Fully initialized GroupBy conversion.
-
-    Which delegates some of methods like iter to its internals.
-    """
+    """Fully initialized GroupBy conversion."""
 
     self_content_type = (
         BaseConversion.self_content_type
@@ -727,64 +707,15 @@ class Grouper(BaseConversion):
         | BaseConversion.ContentTypes.NONE_USAGE
     )
 
-    SIGNATURE_NAME = "signature"
-    AGG_DATA_NAME = "agg_data"
-    AGG_RESULT_ITEM_NAME = "agg_result_item"
-    SIGNATURE = Namespace(
-        LazyEscapedString(SIGNATURE_NAME), {SIGNATURE_NAME: None}
-    )
-    AGG_DATA = Namespace(
-        LazyEscapedString(AGG_DATA_NAME), {AGG_DATA_NAME: None}
-    )
-    AGG_RESULT_ITEM = Namespace(
-        LazyEscapedString(AGG_RESULT_ITEM_NAME), {AGG_RESULT_ITEM_NAME: None}
-    )
-    AGG_RESULT_ITEM.weight = Weights.UNPREDICTABLE
-
-    def __init__(self, by, reducer, conversion=None):
+    def __init__(self, by, reducer):
         super().__init__()
         self.by = [self.ensure_conversion(by_) for by_ in by]
         self.reducer = self.ensure_conversion(reducer)
         self.contents = self.contents & ~self.ContentTypes.REDUCER
         self.number_of_input_uses = 1
         self.aggregate_mode = len(self.by) == 0
-
-        if conversion:
-            self.conversion = self.ensure_conversion(conversion)
-        else:
-            self.conversion = self.ensure_conversion(
-                ListComp(
-                    GeneratorItem(
-                        self.AGG_RESULT_ITEM,
-                        self.SIGNATURE,
-                        self.AGG_DATA,
-                    ),
-                    _none,
-                    _none,
-                )
-                if len(self.by)
-                else self.AGG_RESULT_ITEM
-            )
-
-    to_iter = delegate_input_switching_method("to_iter")
-    iter = delegate_input_switching_method("iter", True)
-    iter_mut = delegate_input_switching_method("iter_mut", True)
-    iter_windows = delegate_input_switching_method("iter_windows", True)
-    filter = delegate_input_switching_method("filter")
-    flatten = delegate_input_switching_method("flatten", True)
-    take_while = delegate_input_switching_method("take_while", True)
-    drop_while = delegate_input_switching_method("drop_while", True)
-    as_type = delegate_input_switching_method("as_type", True)
-    _delegate_sort = delegate_input_switching_method("sort", True)
-    tap = delegate_input_switching_method("tap", True)
-
-    def sort(self, key=None, reverse=False) -> "BaseConversion":
-        if _conversion_uses_input(reverse) or (
-            isinstance(reverse, BaseConversion)
-            and reverse.contents & BaseConversion.ContentTypes.REDUCER
-        ):
-            return super().sort(key, reverse)
-        return self._delegate_sort(key, reverse)
+        if not self.aggregate_mode:
+            self.base_type_to_cast = list
 
     def gen_code_and_update_ctx(self, code_input, ctx) -> str:
         ctx["defaultdict"] = defaultdict
@@ -794,7 +725,8 @@ class Grouper(BaseConversion):
 
         if "grouper_function_by_id" not in ctx:
             ctx["grouper_function_by_id"] = {}
-        cached = ctx["grouper_function_by_id"].get(id(self))
+        grouper_cache_key = (id(self), ReduceManager.reducer_ctx_key(ctx))
+        cached = ctx["grouper_function_by_id"].get(grouper_cache_key)
         if cached is not None:
             conversion = cached[1]
             function_ctx = self.as_function_ctx(ctx, optimize_naive=True)
@@ -839,16 +771,12 @@ class Grouper(BaseConversion):
                     for by_ in self.by
                 ]
 
-                if (
-                    self.by
-                    or var_row in code_agg_result
-                    or not _is_ascii(code_agg_result)
-                ):
+                result_tree = ast.parse(code_agg_result, mode="eval").body
+                if self.by:
                     key_trees = [
                         ast.parse(code_by, mode="eval").body
                         for code_by in code_signatures
                     ]
-                    result_tree = ast.parse(code_agg_result, mode="eval").body
                     intern: dict = {}
                     key_to_index: dict = {}
                     for index, key_tree in enumerate(key_trees):
@@ -857,11 +785,7 @@ class Grouper(BaseConversion):
                             index,
                         )
                     replacer = _ReplaceKeys(
-                        (
-                            _structural_keys(result_tree, intern)
-                            if key_to_index
-                            else None
-                        ),
+                        _structural_keys(result_tree, intern),
                         key_to_index,
                         [_free_names(key_tree) for key_tree in key_trees],
                         var_signature,
@@ -880,7 +804,7 @@ class Grouper(BaseConversion):
                             if isinstance(result_tree, _DISPLAY_ATOMS)
                             else _fmt_expr(result_tree)
                         )
-                    if self.by and replacer.has_deferred_expression:
+                    if replacer.has_deferred_expression:
                         # Give closures their own bindings for this group's loop
                         # variables, even if consumed after the loop finishes.
                         group_args = f"{var_signature}, {var_agg_data}"
@@ -888,22 +812,20 @@ class Grouper(BaseConversion):
                             f"(lambda {group_args}: ({code_agg_result}))"
                             f"({group_args})"
                         )
-
-                with NamespaceCtx(
-                    {
-                        self.SIGNATURE_NAME: var_signature,
-                        self.AGG_DATA_NAME: var_agg_data,
-                        self.AGG_RESULT_ITEM_NAME: code_agg_result,
-                    },
-                    ctx,
-                ):
-                    code_final_result = (
-                        self.conversion.gen_code_and_update_ctx(None, ctx)
-                        if self.aggregate_mode
-                        else self.conversion.gen_code_and_update_ctx(
-                            f"{var_signature_to_agg_data}.items()", ctx
-                        )
+                elif var_row in _free_names(result_tree):
+                    raise ConversionException(
+                        "something other than group_by keys and reducers have been used",
+                        code_agg_result,
                     )
+
+                code_final_result = (
+                    code_agg_result
+                    if self.aggregate_mode
+                    else (
+                        f"[{code_agg_result} for {var_signature}, "
+                        f"{var_agg_data} in {var_signature_to_agg_data}.items()]"
+                    )
+                )
                 reduce_manager.check_labels()
                 code_args = function_ctx.get_def_all_args_code()
                 agg_template_kwargs = {
@@ -959,7 +881,7 @@ class Grouper(BaseConversion):
                 if not ctx["current_reduce_manager"]:
                     del ctx["current_reduce_manager"]
 
-        ctx["grouper_function_by_id"][id(self)] = (self, conversion)
+        ctx["grouper_function_by_id"][grouper_cache_key] = (self, conversion)
         return function_ctx.call_with_all_args(
             conversion
         ).gen_code_and_update_ctx(code_input, ctx)

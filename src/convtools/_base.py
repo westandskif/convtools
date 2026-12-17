@@ -32,7 +32,6 @@ from typing import (
 )
 from typing import cast as type_cast
 
-from ._heuristics import Weights
 from ._utils import (
     BaseCtx,
     BaseOptions,
@@ -188,9 +187,6 @@ class BaseConversion(Generic[CT]):
     valid_pipe_output = True
     used_in_narrow_context = False
     trackable_dependency = False
-    # generated code is a constant / arg name / label lookup; it may be
-    # omitted when its value is unused
-    droppable_when_unused = False
 
     class ContentTypes:
         """Defines types of conversion content for bitmask calculations."""
@@ -225,15 +221,12 @@ class BaseConversion(Generic[CT]):
         )
 
     output_hints = 0
-    weight = Weights.UNPREDICTABLE
-    function_call_threshold = Weights.FUNCTION_CALL * 1.33
 
     base_type_to_cast: "Union[_None, Type]" = _none
 
     def __init__(self):
         self._depends_on = {}
         self.contents = self.self_content_type
-        self.total_weight = self.weight
         self.number_of_input_uses = 1 if self.contents & 64 else 0
 
     def __hash__(self):
@@ -248,9 +241,6 @@ class BaseConversion(Generic[CT]):
 
     def has_hint(self, hint: int) -> int:
         return self.output_hints & hint
-
-    def is_simple_for_n_uses(self, n):
-        return self.total_weight * (n - 1) < self.function_call_threshold
 
     def check_dependency(self, b):
         if (
@@ -270,7 +260,6 @@ class BaseConversion(Generic[CT]):
                     self._depends_on[dep] = dep
 
             self.number_of_input_uses += arg.number_of_input_uses
-            self.total_weight += arg.total_weight
             self.contents |= arg.contents
         return self
 
@@ -409,8 +398,10 @@ class BaseConversion(Generic[CT]):
         if "_none" not in args_to_skip and (
             self.contents & 128  # self.ContentTypes.NONE_USAGE
         ):
+            none_arg = EscapedString("_none")
+            none_arg.contents |= self.ContentTypes.NONE_USAGE
             positional_args_as_def_names.append("_none")
-            positional_args_as_conversions.append(EscapedString("_none"))
+            positional_args_as_conversions.append(none_arg)
 
         if (
             LabelConversion.labels_code_name not in args_to_skip
@@ -420,12 +411,12 @@ class BaseConversion(Generic[CT]):
                 20
             )
         ):
+            labels_arg = EscapedString(LabelConversion.labels_code_name)
+            labels_arg.contents |= self.ContentTypes.LABEL_USAGE
             positional_args_as_def_names.append(
                 LabelConversion.labels_code_name
             )
-            positional_args_as_conversions.append(
-                EscapedString(LabelConversion.labels_code_name)
-            )
+            positional_args_as_conversions.append(labels_arg)
 
         suffix = None
         for key, dep in args.items():
@@ -534,7 +525,6 @@ class BaseConversion(Generic[CT]):
             "itertools_chain",
             "iter_frame",
             "ExpectException",
-            "__BROKEN_EARLY__",
         }
     )
 
@@ -837,6 +827,10 @@ class BaseConversion(Generic[CT]):
           if provided
         """
         cast = _none if cast is None else cast
+        if self.base_type_to_cast is dict:
+            return self.call_method("items").filter(
+                condition_conv, cast=dict if cast is _none else cast
+            )
         result = self.to_iter().iter(This, where=condition_conv)
 
         if cast is _none and self.base_type_to_cast is not _none:
@@ -982,38 +976,38 @@ class BaseConversion(Generic[CT]):
         return self != b
 
     def __ne__(self, b) -> "InlineExpr":  # type: ignore
-        return InlineExpr("{0} != {1}", Weights.LOGICAL).pass_args(self, b)
+        return InlineExpr("{0} != {1}").pass_args(self, b)
 
     def gt(self, b) -> "InlineExpr":
         return self > b
 
     def __gt__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} > {1}", Weights.LOGICAL).pass_args(self, b)
+        return InlineExpr("{0} > {1}").pass_args(self, b)
 
     def gte(self, b) -> "InlineExpr":
         return self >= b
 
     def __ge__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} >= {1}", Weights.LOGICAL).pass_args(self, b)
+        return InlineExpr("{0} >= {1}").pass_args(self, b)
 
     def lt(self, b) -> "InlineExpr":
         return self < b
 
     def __lt__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} < {1}", Weights.LOGICAL).pass_args(self, b)
+        return InlineExpr("{0} < {1}").pass_args(self, b)
 
     def lte(self, b) -> "InlineExpr":
         return self <= b
 
     def __le__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} <= {1}", Weights.LOGICAL).pass_args(self, b)
+        return InlineExpr("{0} <= {1}").pass_args(self, b)
 
     def neg(self) -> "InlineExpr":
         return -self
 
     def __neg__(self) -> "InlineExpr":
         return (
-            InlineExpr("-{0}", Weights.MATH_SIMPLE)
+            InlineExpr("-{0}")
             .pass_args(self)
             .add_hint(self.OutputHints.NOT_NONE)
         )
@@ -1023,7 +1017,7 @@ class BaseConversion(Generic[CT]):
 
     def __add__(self, b) -> "InlineExpr":
         return (
-            InlineExpr("{0} + {1}", Weights.MATH_SIMPLE)
+            InlineExpr("{0} + {1}")
             .pass_args(self, b)
             .add_hint(self.OutputHints.NOT_NONE)
         )
@@ -1033,7 +1027,7 @@ class BaseConversion(Generic[CT]):
 
     def __mul__(self, b) -> "InlineExpr":
         return (
-            InlineExpr("{0} * {1}", Weights.MATH_SIMPLE)
+            InlineExpr("{0} * {1}")
             .pass_args(self, b)
             .add_hint(self.OutputHints.NOT_NONE)
         )
@@ -1043,7 +1037,7 @@ class BaseConversion(Generic[CT]):
 
     def __pow__(self, b) -> "InlineExpr":
         return (
-            InlineExpr("{0} ** {1}", Weights.MATH_SIMPLE)
+            InlineExpr("{0} ** {1}")
             .pass_args(self, b)
             .add_hint(self.OutputHints.NOT_NONE)
         )
@@ -1053,7 +1047,7 @@ class BaseConversion(Generic[CT]):
 
     def __sub__(self, b) -> "InlineExpr":
         return (
-            InlineExpr("{0} - {1}", Weights.MATH_SIMPLE)
+            InlineExpr("{0} - {1}")
             .pass_args(self, b)
             .add_hint(self.OutputHints.NOT_NONE)
         )
@@ -1063,7 +1057,7 @@ class BaseConversion(Generic[CT]):
 
     def __truediv__(self, b) -> "InlineExpr":
         return (
-            InlineExpr("{0} / {1}", Weights.MATH_SIMPLE)
+            InlineExpr("{0} / {1}")
             .pass_args(self, b)
             .add_hint(self.OutputHints.NOT_NONE)
         )
@@ -1073,7 +1067,7 @@ class BaseConversion(Generic[CT]):
 
     def __mod__(self, b) -> "InlineExpr":
         return (
-            InlineExpr("{0} % {1}", Weights.MATH_SIMPLE)
+            InlineExpr("{0} % {1}")
             .pass_args(self, b)
             .add_hint(self.OutputHints.NOT_NONE)
         )
@@ -1083,7 +1077,7 @@ class BaseConversion(Generic[CT]):
 
     def __floordiv__(self, b) -> "InlineExpr":
         return (
-            InlineExpr("{0} // {1}", Weights.MATH_SIMPLE)
+            InlineExpr("{0} // {1}")
             .pass_args(self, b)
             .add_hint(self.OutputHints.NOT_NONE)
         )
@@ -1165,9 +1159,6 @@ class BaseConversion(Generic[CT]):
 
         If `next_conversion` is callable, it gets called with the previous result
         passed as the first param.
-
-        Supports predicate/sorting/type casting push down (each is directly applied
-        to the ``where`` conversion.
 
         Supports labeling both pipe input and output data (allows to apply
         conversions before labeling).
@@ -1549,7 +1540,6 @@ class BaseConversion(Generic[CT]):
 
 class BaseMutation(BaseConversion):
     used_in_narrow_context = True
-    weight = Weights.FUNCTION_CALL
 
 
 class BaseMethodConversion(BaseConversion):
@@ -1631,10 +1621,8 @@ class NaiveConversion(BaseConversion):
         BaseConversion.self_content_type
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
     )
-    droppable_when_unused = True
 
     types_to_repr = {type(None), bool, int}
-    weight = Weights.STEP
 
     def __init__(self, value: Any, name_prefix="v"):
         """Initialize instance.
@@ -1675,9 +1663,6 @@ class NaiveConversion(BaseConversion):
                 self.code_str = (
                     f"({value!r})" if value_type is int else repr(value)
                 )
-
-        if not self.code_str:
-            self.total_weight = Weights.DICT_LOOKUP
 
         if value is not None:
             self.add_hint(self.OutputHints.NOT_NONE)
@@ -1727,7 +1712,6 @@ class EscapedString(BaseConversion):
         BaseConversion.self_content_type
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
     )
-    weight = Weights.STEP
 
     def __init__(self, s: str):
         super().__init__()
@@ -1743,8 +1727,6 @@ class ThisConversion(BaseConversion):
     Also, provided that you use this inside comprehension conversions,
     it references an item from an iterator.
     """
-
-    weight = 0
 
     def __call__(self) -> "ThisConversion":
         """To allow using it as singleton."""
@@ -1774,9 +1756,6 @@ class ThisConversion(BaseConversion):
 
         If `next_conversion` is callable, it gets called with the previous result
         passed as the first param.
-
-        Supports predicate/sorting/type casting push down (each is directly applied
-        to the ``where`` conversion.
 
         Supports labeling both pipe input and output data (allows to apply
         conversions before labeling).
@@ -1818,9 +1797,7 @@ class InputArg(BaseConversion):
         BaseConversion.self_content_type
         | BaseConversion.ContentTypes.ARG_USAGE
     ) & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
-    droppable_when_unused = True
     trackable_dependency = True
-    weight = Weights.STEP
     RESERVED_NAMES = frozenset(
         {
             "data_",
@@ -1858,8 +1835,6 @@ class LabelConversion(BaseConversion):
         BaseConversion.self_content_type
         | BaseConversion.ContentTypes.LABEL_USAGE
     ) & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
-    droppable_when_unused = True
-    weight = Weights.DICT_LOOKUP
 
     labels_code_name = "_labels"
 
@@ -1886,7 +1861,6 @@ class Namespace(BaseConversion):
       * a conversion — rendered against the Namespace's input
     """
 
-    weight = 0
     self_content_type = (
         BaseConversion.self_content_type
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
@@ -2085,7 +2059,6 @@ class NamespaceControlledUnit(BaseConversion):
     """Wrapper which conditionally prevents inner conversion from rendering."""
 
     __slots__ = ["conversion", "namespace_ctx"]
-    weight = 0
 
     def __init__(self, namespace_ctx: "NamespaceCtx", conversion):
         super().__init__()
@@ -2115,7 +2088,6 @@ class LazyEscapedString(BaseConversion):
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
     )
     trackable_dependency = True
-    weight = Weights.STEP
 
     def __init__(self, name):
         super().__init__()
@@ -2141,7 +2113,6 @@ class OrAndEqBaseConversion(BaseConversion):
     )
 
     op = ""
-    weight = Weights.LOGICAL
 
     def __init__(self, *args, default=None):
         """Initialize operator.
@@ -2217,7 +2188,6 @@ class If(BaseConversion):
         BaseConversion.self_content_type
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
     )
-    weight = Weights.STEP
 
     def __init__(
         self,
@@ -2252,10 +2222,6 @@ class If(BaseConversion):
         conversion.number_of_input_uses = if_cond.number_of_input_uses + max(
             if_true.number_of_input_uses,
             if_false.number_of_input_uses,
-        )
-        conversion.total_weight = if_cond.total_weight + max(
-            if_true.total_weight,
-            if_false.total_weight,
         )
 
         self.conversion = self.ensure_conversion(conversion)
@@ -2313,12 +2279,6 @@ class IfMultiple(BaseConversion):
         value_uses.append(self.else_.number_of_input_uses)
         self.number_of_input_uses += max(value_uses) - sum(value_uses)
 
-        value_weights = [
-            v.total_weight for _, v in self.condition_to_value_pairs
-        ]
-        value_weights.append(self.else_.total_weight)
-        self.total_weight += max(value_weights) - sum(value_weights)
-
     def gen_code_and_update_ctx(self, code_input, ctx):
         code = Code()
         suffix = self.gen_random_suffix(ctx, "if_multiple")
@@ -2356,7 +2316,6 @@ class Not(BaseConversion):
         BaseConversion.self_content_type
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
     )
-    weight = Weights.LOGICAL
 
     def __init__(self, arg):
         super().__init__()
@@ -2382,21 +2341,17 @@ class InlineExpr(BaseConversion):
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
     )
 
-    def __init__(
-        self, code_str, weight=Weights.UNPREDICTABLE, args=None, kwargs=None
-    ):
+    def __init__(self, code_str, args=None, kwargs=None):
         """Initialize InlineExpr.
 
         Args:
           code_str (str): python code string. Uses `str.format` syntax - `{}`,
             both positional and names ones. To pass arguments, use
             `InlineExpr.pass_args` method.
-          weight: do not use it
           args: args to pass right away, without deferring to pass_args
           kwargs: kwargs to pass right away, without deferring to pass_args
 
         """
-        self.weight = weight
         super().__init__()
         self.code_str = code_str
         self.args = (
@@ -2429,7 +2384,7 @@ class InlineExpr(BaseConversion):
                 "cannot rebind via pass_args "
                 "(use a fresh inline_expr template instead)"
             )
-        return InlineExpr(self.code_str, self.weight, args, kwargs)
+        return InlineExpr(self.code_str, args, kwargs)
 
     def gen_code_and_update_ctx(self, code_input, ctx):
         code = self.code_str.format(
@@ -2474,7 +2429,6 @@ class GetItem(BaseMethodConversion):
         | BaseConversion.ContentTypes.LOOKUP_USAGE
     )
     prefix = "item_or_default"
-    weight = Weights.DICT_LOOKUP
     caching_is_possible = True
     template = GET_ITEM_OR_DEFAULT_TEMPLATE
 
@@ -2502,9 +2456,6 @@ class GetItem(BaseMethodConversion):
             if default is not self._none
             else None
         )
-        self.total_weight += (len(self.indexes) - 1) * self.weight + (
-            0 if self.default is None else Weights.FUNCTION_CALL
-        )
 
         simple_mask = (
             self.ContentTypes.FUNCTION_OF_INPUT
@@ -2519,7 +2470,6 @@ class GetItem(BaseMethodConversion):
         )
         self.hardcoded_version = self.get_hardcoded_version()
         if self.hardcoded_version is not None:
-            self.total_weight = self.hardcoded_version.total_weight
             self.contents = self.hardcoded_version.contents
         elif self.default is not None and (
             not self.indexes_are_simple or not self.default_is_simple
@@ -2660,7 +2610,6 @@ class GetAttr(GetItem):
     """
 
     prefix = "attr_or_default"
-    weight = Weights.ATTR_LOOKUP
     caching_is_possible = False
     template = GET_ATTR_OR_DEFAULT_TEMPLATE
 
@@ -2733,27 +2682,6 @@ def ApplyFunc(  # pylint:disable=invalid-name
     return InlineExpr("{}()").pass_args(func)
 
 
-class GeneratorItem:
-    """Internal use only: element of generator comprehension."""
-
-    __slots__ = ["item", "custom_for_params"]
-
-    def __init__(self, item, *custom_for_params):
-        self.item = ensure_conversion(item)
-        self.custom_for_params = tuple(
-            ensure_conversion(param) for param in custom_for_params
-        )
-
-    @classmethod
-    def ensure_type(cls, item):
-        if isinstance(item, GeneratorItem):
-            return item
-        return cls(item)
-
-    def _replace(self, item):
-        return GeneratorItem(item, *self.custom_for_params)
-
-
 def _conversion_uses_input(conversion) -> bool:
     return isinstance(conversion, BaseConversion) and bool(
         conversion.contents
@@ -2788,12 +2716,7 @@ class BaseComp(BaseMethodConversion):
         """
         super().__init__(self_conv)
 
-        self.generator_item = GeneratorItem.ensure_type(generator_item)
-        self.depends_on(self.generator_item.item)
-
-        for param in self.generator_item.custom_for_params:
-            self.depends_on(param)
-
+        self.generator_item = self.ensure_conversion(generator_item)
         self.where: "Union[_None, BaseConversion]" = (
             _none
             if (where is None or where is _none)
@@ -2807,19 +2730,10 @@ class BaseComp(BaseMethodConversion):
         )
 
     def get_item_n_param_codes(self, ctx):
-        if self.generator_item.custom_for_params:
-            param_code = ", ".join(
-                param.gen_code_and_update_ctx(None, ctx)
-                for param in self.generator_item.custom_for_params
-            )
-            item_code = self.generator_item.item.gen_code_and_update_ctx(
-                None, ctx
-            )
-        else:
-            param_code = self.gen_random_name("i", ctx)
-            item_code = self.generator_item.item.gen_code_and_update_ctx(
-                param_code, ctx
-            )
+        param_code = self.gen_random_name("i", ctx)
+        item_code = self.generator_item.gen_code_and_update_ctx(
+            param_code, ctx
+        )
         return item_code, param_code
 
     def get_iterable_code(self, code_input, ctx):
@@ -2850,7 +2764,7 @@ class GeneratorComp(BaseComp):
             element_conv, NaiveConversion
         ) and callable(element_conv.value)
 
-        cannot_consume = self.generator_item.item is not This and (
+        cannot_consume = self.generator_item is not This and (
             where is not _none
             or element_conv.number_of_input_uses >= 2
             or is_callable_naive
@@ -2866,12 +2780,10 @@ class GeneratorComp(BaseComp):
 
         if element_conv is This:
             new_item = self.generator_item
-        elif self.generator_item.item is This:
-            new_item = self.generator_item._replace(element_conv)
+        elif self.generator_item is This:
+            new_item = element_conv
         else:
-            new_item = self.generator_item._replace(
-                self.generator_item.item.pipe(element_conv)
-            )
+            new_item = self.generator_item.pipe(element_conv)
 
         return GeneratorComp(
             new_item,
@@ -2987,6 +2899,7 @@ class TupleComp(BaseComp):
 class DictComp(BaseMethodConversion):
     """Dict comprehension."""
 
+    base_type_to_cast = dict
     self_content_type = (
         BaseMethodConversion.self_content_type
         | BaseConversion.ContentTypes.LOOKUP_USAGE
@@ -3032,11 +2945,6 @@ class DictComp(BaseMethodConversion):
 
         condition_code = self.where.gen_code_and_update_ctx(param_code, ctx)
         return f"{{{key_code}: {value_code} for {param_code} in {code_iterable} if {condition_code}}}"
-
-    def filter(self, condition_conv, cast=BaseConversion._none):
-        if cast is None or cast is self._none:
-            cast = dict
-        return self.call_method("items").filter(condition_conv, cast=cast)
 
     def sort(self, key=None, reverse=False) -> "BaseConversion":
         return self.call_method("items").sort(key, reverse).as_type(dict)
@@ -3292,7 +3200,6 @@ class Spread(BaseConversion):
 class Tuple_(BaseCollectionConversion):
     """Define tuple."""
 
-    weight = Weights.TUPLE_INIT
     JOINED_ITEMS_PREFIX = "("
     JOINED_ITEMS_SUFFIX = ")"
     EMPTY_JOINED_ITEMS_CODE = "()"
@@ -3304,7 +3211,6 @@ class Tuple_(BaseCollectionConversion):
 class List_(BaseCollectionConversion):
     """Define list."""
 
-    weight = Weights.LIST_INIT
     JOINED_ITEMS_PREFIX = "["
     JOINED_ITEMS_SUFFIX = "]"
     EMPTY_JOINED_ITEMS_CODE = "[]"
@@ -3316,7 +3222,6 @@ class List_(BaseCollectionConversion):
 class Set_(BaseCollectionConversion):
     """Define set."""
 
-    weight = Weights.SET_INIT
     JOINED_ITEMS_PREFIX = "{"
     JOINED_ITEMS_SUFFIX = "}"
     EMPTY_JOINED_ITEMS_CODE = "set()"
@@ -3328,7 +3233,6 @@ class Set_(BaseCollectionConversion):
 class Dict_(BaseCollectionConversion):
     """Define dict."""
 
-    weight = Weights.DICT_INIT
     JOINED_ITEMS_PREFIX = "{"
     JOINED_ITEMS_SUFFIX = "}"
     EMPTY_JOINED_ITEMS_CODE = "{}"
@@ -3513,7 +3417,6 @@ class Dispatcher(BaseConversion):
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
         | BaseConversion.ContentTypes.HIDDEN_INPUT_USAGE
     )
-    weight = Weights.FUNCTION_CALL
 
     def __init__(
         self,
@@ -3589,61 +3492,16 @@ class Dispatcher(BaseConversion):
         ).gen_code_and_update_ctx(code_input, ctx)
 
 
-def delegate_simple_0_args(name):
-    def method(self):
-        if self.label_output is None:
-            return self._replace(getattr(self.where, name)())
-        return getattr(super(self.__class__, self), name)()
-
-    return method
-
-
-def delegate_simple_1_arg(name):
-    def method(self, arg):
-        converted_arg = ensure_conversion(arg)
-        if self.label_output is None and (
-            self.what is This
-            or (
-                converted_arg.contents
-                & (
-                    BaseConversion.ContentTypes.FUNCTION_OF_INPUT
-                    | BaseConversion.ContentTypes.HIDDEN_INPUT_USAGE
-                )
-                == 0
-                and not any(
-                    converted_arg.get_dependencies(types=LazyEscapedString)
-                )
-            )
-        ):
-            return self._replace(getattr(self.where, name)(arg))
-        return getattr(super(self.__class__, self), name)(arg)
-
-    return method
-
-
-def delegate_input_switching_method(name):
-    def method(self, *args, **kwargs):
-        if self.label_output is None:
-            return self._replace(getattr(self.where, name)(*args, **kwargs))
-        return getattr(super(self.__class__, self), name)(*args, **kwargs)
-
-    return method
-
-
 class PipeConversion(BaseConversion):
     """Pass the result of one conversion as an input to another.
 
     If `next_conversion` is callable, it gets called with the previous result
     passed as the first param.
 
-    Supports predicate/sorting/type casting push down (each is directly applied
-    to the ``where`` conversion.
-
     Supports labeling both pipe input and output data (allows to apply
     conversions before labeling).
     """
 
-    weight = 0
     self_content_type = (
         BaseConversion.self_content_type
     ) & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
@@ -3718,49 +3576,19 @@ class PipeConversion(BaseConversion):
             if label_output is None
             else self._prepare_labels(self.input_args_container, label_output)
         )
-        input_has_no_side_effects = (
-            what.contents & 4 == 0  # self.ContentTypes.NEW_LABEL
-            and self.label_input is None
-        )
 
-        self.to_be_inlined = (
-            # can be inlined
-            (
-                (
-                    # if "where" uses an input multiple times, we should weigh
-                    # wrapping it into a function and so the input is calculated
-                    # only once (of course taking into account function call
-                    # overhead)
-                    what.is_simple_for_n_uses(where.number_of_input_uses)
-                )
-                and self.label_output is None
-                and input_has_no_side_effects
-            )
-            # must be inlined - self.ContentTypes.REDUCER
-            or where.contents & 1
-        )
-
-        if not self.to_be_inlined:
-            self.input_args_container.ensure_conversion(where)
+        self.input_args_container.ensure_conversion(where)
 
         self.what = self.ensure_conversion(what)
         self.where = self.ensure_conversion(where)
         self.ensure_conversion(self.input_args_container)
 
-        if not self.to_be_inlined:
-            self.number_of_input_uses = what.number_of_input_uses
-            self.total_weight = (
-                what.total_weight
-                + (
-                    self.input_args_container.total_weight
-                    - self.input_args_container.weight
-                )
-                + Weights.FUNCTION_CALL
-            )
-        else:
-            n = max(where.number_of_input_uses, 1)
-            self.number_of_input_uses = what.number_of_input_uses * n
-            self.total_weight = where.total_weight + what.total_weight * n
+        self.number_of_input_uses = what.number_of_input_uses
+        self.base_type_to_cast = (
+            self.what.base_type_to_cast
+            if self.where is This
+            else self.where.base_type_to_cast
+        )
 
         mask = (
             self.ContentTypes.FUNCTION_OF_INPUT
@@ -3773,16 +3601,6 @@ class PipeConversion(BaseConversion):
                 4  # self.ContentTypes.NEW_LABEL
             )
             self.contents |= 4  # self.ContentTypes.NEW_LABEL
-
-    def _replace(self, where):
-        if self.label_output:
-            raise AssertionError("it's a bug")
-        return PipeConversion(
-            self.what,
-            where,
-            label_input=self.label_input,
-            label_output=self.label_output,
-        )
 
     def __hash__(self):
         return id(self)
@@ -3797,55 +3615,6 @@ class PipeConversion(BaseConversion):
         if self.where is This:
             return self.what.has_hint(hint)
         return self.where.has_hint(hint)
-
-    __add__ = delegate_simple_1_arg("__add__")
-    add = delegate_simple_1_arg("add")
-    __and__ = delegate_simple_1_arg("__and__")
-    __eq__ = delegate_simple_1_arg("__eq__")
-    __floordiv__ = delegate_simple_1_arg("__floordiv__")
-    floor_div = delegate_simple_1_arg("floor_div")
-    __ge__ = delegate_simple_1_arg("__ge__")
-    gte = delegate_simple_1_arg("gte")
-    __gt__ = delegate_simple_1_arg("__gt__")
-    gt = delegate_simple_1_arg("gt")
-    __le__ = delegate_simple_1_arg("__le__")
-    lte = delegate_simple_1_arg("lte")
-    __lt__ = delegate_simple_1_arg("__lt__")
-    lt = delegate_simple_1_arg("lt")
-    __mod__ = delegate_simple_1_arg("__mod__")
-    mod = delegate_simple_1_arg("mod")
-    __mul__ = delegate_simple_1_arg("__mul__")
-    pow = delegate_simple_1_arg("pow")
-    __pow__ = delegate_simple_1_arg("__pow__")
-    mul = delegate_simple_1_arg("mul")
-    __ne__ = delegate_simple_1_arg("__ne__")
-    not_eq = delegate_simple_1_arg("not_eq")
-    __or__ = delegate_simple_1_arg("__or__")
-    __sub__ = delegate_simple_1_arg("__sub__")
-    sub = delegate_simple_1_arg("sub")
-    __truediv__ = delegate_simple_1_arg("__truediv__")
-    div = delegate_simple_1_arg("div")
-    as_type = delegate_simple_1_arg("as_type")
-    in_ = delegate_simple_1_arg("in_")
-    not_in = delegate_simple_1_arg("not_in")
-    is_ = delegate_simple_1_arg("is_")
-    is_not = delegate_simple_1_arg("is_not")
-
-    __neg__ = delegate_simple_0_args("__neg__")
-    neg = delegate_simple_0_args("neg")
-    __invert__ = delegate_simple_0_args("__invert__")
-    not_ = delegate_simple_0_args("not_")
-    flatten = delegate_simple_0_args("flatten")
-    len = delegate_simple_0_args("len")
-
-    iter = delegate_input_switching_method("iter")
-    iter_mut = delegate_input_switching_method("iter_mut")
-    iter_windows = delegate_input_switching_method("iter_windows")
-    filter = delegate_input_switching_method("filter")
-    pipe = delegate_input_switching_method("pipe")
-    drop_while = delegate_input_switching_method("drop_while")
-    take_while = delegate_input_switching_method("take_while")
-    tap = delegate_input_switching_method("tap")
 
     @staticmethod
     def _prepare_labels(
@@ -3866,58 +3635,27 @@ class PipeConversion(BaseConversion):
         )
 
     def gen_code_and_update_ctx(self, code_input, ctx):
-        if self.to_be_inlined:
-            managers = ctx.get("current_reduce_manager")
-            if (
-                managers
-                and managers[-1].accepts_reducers
-                and self.where.contents & self.ContentTypes.REDUCER
-            ):
-                reduce_manager = managers[-1]
-                loop_input = reduce_manager.resolve_loop_input(code_input)
-                if loop_input != code_input:
-                    loop_what_code = reduce_manager.compile_pipe_input(
-                        self.what, loop_input, ctx
+        managers = ctx.get("current_reduce_manager")
+        if (
+            managers
+            and managers[-1].accepts_reducers
+            and self.where.contents & self.ContentTypes.REDUCER
+        ):
+            reduce_manager = managers[-1]
+            loop_input = reduce_manager.resolve_loop_input(code_input)
+            loop_what_code = reduce_manager.register_pipe_getter(
+                self, self.what, loop_input, ctx
+            )
+            if self.where.self_content_type & self.ContentTypes.REDUCER:
+                with reduce_manager.input_remap(
+                    loop_what_code, loop_what_code
+                ):
+                    return self.where.gen_code_and_update_ctx(
+                        loop_what_code, ctx
                     )
-                    if (
-                        self.where.self_content_type
-                        & self.ContentTypes.REDUCER
-                    ):
-                        with reduce_manager.input_remap(
-                            loop_what_code, loop_what_code
-                        ):
-                            return self.where.gen_code_and_update_ctx(
-                                loop_what_code, ctx
-                            )
-                    what_code = reduce_manager.compile_pipe_input(
-                        self.what, code_input, ctx
-                    )
-                    with reduce_manager.input_remap(what_code, loop_what_code):
-                        return self.where.gen_code_and_update_ctx(
-                            what_code, ctx
-                        )
-                what_code = reduce_manager.compile_pipe_input(
-                    self.what, code_input, ctx
-                )
-                return self.where.gen_code_and_update_ctx(what_code, ctx)
             what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
-            where_code = self.where.gen_code_and_update_ctx(what_code, ctx)
-            if (
-                self.where.contents
-                & (
-                    self.ContentTypes.FUNCTION_OF_INPUT
-                    | self.ContentTypes.HIDDEN_INPUT_USAGE
-                )
-                == 0
-                and not self.what.droppable_when_unused
-                and what_code is not None
-                and not (
-                    isinstance(what_code, str) and what_code.isidentifier()
-                )
-                and not self.where.contents & self.ContentTypes.REDUCER
-            ):
-                return f"({what_code}, {where_code})[1]"
-            return where_code
+            with reduce_manager.input_remap(what_code, loop_what_code):
+                return self.where.gen_code_and_update_ctx(what_code, ctx)
 
         suffix = self.gen_random_suffix(ctx, "pipe")
         converter_name = f"pipe{suffix}"

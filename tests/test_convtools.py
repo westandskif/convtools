@@ -15,7 +15,6 @@ from convtools._base import (
     NaiveConversion,
     Namespace,
 )
-from convtools._heuristics import Weights
 from convtools._utils import Code
 
 from .utils import _StrictCtx, get_code_str
@@ -581,9 +580,6 @@ def test_item_attr_zero_indexes_preserve_dependencies(get):
     breakpoint_flag = c.BaseConversion.ContentTypes.BREAKPOINT
     assert get(c.this.breakpoint()).contents & breakpoint_flag
 
-    expr = c.call_func(int, c.this)
-    assert get(expr).total_weight == expr.total_weight
-
     class Strict(GetItem):
         def __bool__(self):
             raise TypeError("ambiguous")
@@ -598,7 +594,6 @@ def test_item_attr_zero_indexes_preserve_dependencies(get):
     assert get(falsy).contents == falsy.contents
     falsy_with_default = get(falsy, default=0)
     assert falsy_with_default.contents == falsy.contents
-    assert falsy_with_default.total_weight == falsy.total_weight
     assert falsy_with_default.execute(None) == 1
 
 
@@ -1106,21 +1101,13 @@ def test_if():
 def test_pipe_input_uses_and_if_no_op_pipe():
     heavy = c.item("a").item("b").item("c").item("d")
     p = heavy.pipe(c.this + c.this)
-    assert not p.to_be_inlined
     assert p.number_of_input_uses == 1
-    assert p.total_weight == (
-        heavy.total_weight
-        + (c.this + c.this).total_weight
-        + Weights.FUNCTION_CALL
-    )
 
     q = c.item("a").pipe(c.this + c.this)
-    assert q.number_of_input_uses == 2
+    assert q.number_of_input_uses == 1
     assert c.item("a").pipe(c.naive(0)).number_of_input_uses == 1
 
     outer = c.item("x").pipe(heavy.pipe(c.this + c.this))
-    source = get_code_str(outer.gen_converter())
-    assert source.count("def pipe") == 1
     assert outer.execute({"x": {"a": {"b": {"c": {"d": 3}}}}}) == 6
 
     assert c.if_(c.this, c.this + 1, c.this + 2).number_of_input_uses == 2

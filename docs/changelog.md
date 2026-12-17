@@ -2,36 +2,44 @@
 
 **Changed**
 
-- removed AST subexpression CSE, guard-tree reordering, cross-reducer temporary
-  hoisting, guard/projection coalescing, structural accumulator deduplication,
-  and aggregation pipe-producer memoization in `c.aggregate` and `c.group_by`
-  in favor of a simple, direct user-declaration-order emitter:
-  - reducers now run strictly in user-written order; init-only `First` checks
-    its uninitialized-slot guard outermost so its `where=` and value stop
-    running after initialization
-  - within a single built-in reducer, repeated eager uses of an operand still
-    bind locally so each argument evaluates once per row; distinct arguments
-    and distinct sibling reducers evaluate independently, and custom
-    `c.reduce(c.inline_expr(...), ...)` templates substitute conservatively
-    like macros
-  - reusing the same reducer instance under the same input and scope still
-    shares one accumulator slot; to share an expensive row calculation across
-    sibling reducers, pre-project explicitly with
+- removed pipe and `group_by` / `aggregate` optimizations for a clean baseline:
+  - removed `_heuristics.py`, weight-based pipe inlining, and `PipeConversion`
+    operator/method pushdown; ordinary non-identity pipes now always evaluate
+    their producer once via a helper function boundary
+  - removed AST subexpression CSE, guard-tree reordering, cross-reducer
+    temporary hoisting, guard/projection coalescing, same-instance and
+    structural accumulator deduplication, single-reducer comprehension
+    shortcuts (`Array` / `DictLast`), `c.aggregate`'s steady-state second loop,
+    `Grouper` post-aggregation method pushdown, and `c.aggregate`'s `ast.parse`
+    skip fast-path
+  - reducers now run strictly in user-written order in a single loop (with
+    early exit when all reducers are init-only `First`), init-only `First`
+    checks its uninitialized-slot guard outermost, and every reducer occurrence
+    accumulates into its own slot independently
+  - within a single built-in reducer, repeated eager uses of an operand bind
+    locally via explicit branch declarations so each argument evaluates once
+    per row; custom `c.reduce(c.inline_expr(...), ...)` templates substitute
+    conservatively like macros
+  - piping a row expression into reducers evaluates the producer lazily at most
+    once per row via a uniform per-pipe getter; to share an expensive row
+    calculation across sibling reducers, pre-project explicitly with
     `c.iter(...).pipe(c.aggregate(...))`
   - unweighted `Average` now uses a single `[sum, count]` accumulator that
     skips `None` before accumulating and preserves typed zeros (`Decimal`,
     `Fraction`, `timedelta`) consistently
-  - `c.aggregate` skips `ast.parse` when no row variable or non-ASCII
-    identifier appears in the result expression
 
 **Bugfix**
 
 - fixed silent exhaustion of single-use iterators and aliasing of mutable
-  containers across distinct sibling reducers in `c.aggregate` / `c.group_by`,
-  preserved key-first evaluation order in `Dict`, `DictLast`, `DictSum`, and
-  `DictSumOrNone`, evaluated `Average` / `WeightedAverage` `default=` against
-  the outer row with label isolation, and prevented collisions between
-  generated temporary names and user expressions
+  containers across reducers and piped reducer producers (including piped
+  `MaxRow`, chained pipes into reducers, independent pipes feeding the same
+  reducer instance, and Python <3.12 f-strings), preserved key-first evaluation
+  order in `Dict`, `DictLast`, `DictSum`, and `DictSumOrNone`, evaluated
+  `Average` / `WeightedAverage` `default=` against the outer row with label
+  isolation, scoped `Grouper` function memoization by active column/namespace
+  bindings, propagated `_none` / `_labels` content flags through
+  `BaseConversion.as_function_ctx`, and prevented collisions between generated
+  temporary names and user expressions
 - generators and lambdas returned by `group_by` now retain their group's
   key and reducer values when evaluated after iteration advances
 - `c.aggregate` with a single `Array` or `DictLast` reducer now raises
@@ -56,7 +64,7 @@
   sorting-key helpers when reused as `group_by` keys
 - window `RANGE` frames now normalize zero offsets to `CURRENT ROW`
 - empty-path `c.item()` and `c.attr()` now preserve chained conversion
-  metadata (weights and content flags)
+  metadata (content flags)
 - `GeneratorComp.iter` no longer treats plain callable values as functions to
   invoke during comprehension fusion
 

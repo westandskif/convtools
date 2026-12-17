@@ -26,14 +26,12 @@ from ._base import (
     BaseConversion,
     CallFunc,
     ConversionException,
-    DictComp,
     EscapedString,
     GetItem,
     If,
     InlineExpr,
     InputArg,
     List_,
-    ListComp,
     NaiveConversion,
     This,
     ThisConversion,
@@ -42,7 +40,6 @@ from ._base import (
     _none,
     ensure_conversion,
 )
-from ._utils import PY_VERSION
 
 if TYPE_CHECKING:
     from ._aggregations import ReduceManager
@@ -95,6 +92,17 @@ def _substitute_names(code, name_to_placeholder):
     return "".join(parts)
 
 
+class _BoundLines(tuple):
+    """Template lines that bind specified operand indices before running."""
+
+    bind: Tuple[int, ...]
+
+    def __new__(cls, lines: Tuple[str, ...], bind: Tuple[int, ...]):
+        obj = super().__new__(cls, lines)
+        obj.bind = bind
+        return obj
+
+
 class ReducerRecord:
     """One reducer's generated snippets, template lines, and emission flags."""
 
@@ -108,7 +116,6 @@ class ReducerRecord:
         "prepare_first_lines",
         "reduce_lines",
         "row_code",
-        "bind_repeated_values",
     )
 
     def __init__(
@@ -121,7 +128,6 @@ class ReducerRecord:
         prepare_first_lines: Tuple[str, ...],
         reduce_lines: Tuple[str, ...],
         row_code: str,
-        bind_repeated_values: bool,
     ):
         self.slot: Optional[str] = None
         self.where_code = where_code
@@ -132,26 +138,6 @@ class ReducerRecord:
         self.prepare_first_lines = prepare_first_lines
         self.reduce_lines = reduce_lines
         self.row_code = row_code
-        self.bind_repeated_values = bind_repeated_values
-
-
-def _owner_is_builtin(cls, attr_name: str) -> bool:
-    for base in cls.__mro__:
-        if attr_name in base.__dict__:
-            return base.__module__ == __name__
-    return False
-
-
-def _can_use_single_agg_comp(reducer: "BaseReducer") -> bool:
-    return (
-        not isinstance(reducer.default, _None)
-        and reducer.default.contents
-        & (
-            BaseConversion.ContentTypes.FUNCTION_OF_INPUT
-            | BaseConversion.ContentTypes.HIDDEN_INPUT_USAGE
-        )
-        == 0
-    )
 
 
 class BaseReducer(BaseConversion):
@@ -286,19 +272,15 @@ class BaseReducer(BaseConversion):
             (This if post_conversion is None else post_conversion),
         ).gen_code_and_update_ctx(new_code_input, ctx)
 
+    @staticmethod
+    def _normalize_lines(raw_lines) -> Tuple[str, ...]:
+        if isinstance(raw_lines, _BoundLines):
+            return raw_lines
+        return tuple(raw_lines or ())
+
     def gen_code_and_update_ctx(self, code_input, ctx) -> str:
         reduce_manager = self._get_reduce_manager(ctx)
         loop_code_input = reduce_manager.resolve_loop_input(code_input)
-
-        memo_key = (
-            id(self),
-            loop_code_input,
-            reduce_manager.reducer_ctx_key(ctx),
-        )
-        cached_slot = reduce_manager.reducer_slots.get(memo_key)
-        if cached_slot is not None:
-            default_code = self._compile_default(reduce_manager, ctx)
-            return self._gen_result_code(cached_slot, default_code, ctx)
 
         compiled_expressions = self._get_compiled_expressions()
         works_with_not_none_only = self.get_option(
@@ -309,15 +291,17 @@ class BaseReducer(BaseConversion):
             and not expression.has_hint(BaseConversion.OutputHints.NOT_NONE)
             for index, expression in enumerate(compiled_expressions)
         )
-        reduce_lines = tuple(self.get_option("reduce_lines", ctx) or ())
+        reduce_lines = self._normalize_lines(
+            self.get_option("reduce_lines", ctx)
+        )
         has_public_initial = (
             not isinstance(self.initial, _None) and self.internals_are_public
         )
         if has_public_initial:
             prepare_first_lines = reduce_lines
         else:
-            prepare_first_lines = tuple(
-                self.get_option("prepare_first_lines", ctx) or ()
+            prepare_first_lines = self._normalize_lines(
+                self.get_option("prepare_first_lines", ctx)
             )
             if not prepare_first_lines:
                 raise ConversionException(
@@ -325,20 +309,6 @@ class BaseReducer(BaseConversion):
                     "(prepare_first_lines); every reducer must initialize "
                     "its result on the first row"
                 )
-
-        bind_repeated_values = (
-            not (
-                isinstance(self, Reduce)
-                and isinstance(self.to_call_with_2_args, InlineExpr)
-            )
-            and "prepare_first_lines" not in self.__dict__
-            and "reduce_lines" not in self.__dict__
-            and (
-                has_public_initial
-                or _owner_is_builtin(type(self), "prepare_first_lines")
-            )
-            and _owner_is_builtin(type(self), "reduce_lines")
-        )
 
         # each reducer argument is its own label scope (user arguments
         # compiled by option callables, e.g. ArraySorted key, open their
@@ -383,15 +353,10 @@ class BaseReducer(BaseConversion):
             prepare_first_lines=prepare_first_lines,
             reduce_lines=reduce_lines,
             row_code=loop_code_input,
-            bind_repeated_values=bind_repeated_values,
         )
         new_code_input = reduce_manager.add_reducer_code(record)
-        reduce_manager.reducer_slots[memo_key] = new_code_input
         default_code = self._compile_default(reduce_manager, ctx)
         return self._gen_result_code(new_code_input, default_code, ctx)
-
-    def get_single_agg_reduction(self):
-        pass
 
 
 class OptionalExpressionReducer(BaseReducer):
@@ -519,11 +484,14 @@ class SumOrNoneReducer(SingleExpressionReducer):
             add = "%(result)s = %(result)s + %(value0)s"
         if self.expressions[0].has_hint(BaseConversion.OutputHints.NOT_NONE):
             return (add,)
-        return (
-            "if %(value0)s is None:",
-            "    %(result)s = None",
-            "elif %(result)s is not None:",
-            f"    {add}",
+        return _BoundLines(
+            (
+                "if %(value0)s is None:",
+                "    %(result)s = None",
+                "elif %(result)s is not None:",
+                f"    {add}",
+            ),
+            bind=(0,),
         )
 
 
@@ -539,9 +507,12 @@ class _ComparisonReducer(SingleExpressionReducer):
 
     @property
     def reduce_lines(self):
-        return (
-            f"if %(result)s {self.comparison_op} %(value0)s:",
-            "    %(result)s = %(value0)s",
+        return _BoundLines(
+            (
+                f"if %(result)s {self.comparison_op} %(value0)s:",
+                "    %(result)s = %(value0)s",
+            ),
+            bind=(0,),
         )
 
 
@@ -674,14 +645,19 @@ class _RowComparisonReducer(SingleExpressionReducer):
 
     def prepare_first_lines(self, ctx):  # pylint: disable=unused-argument
         if self._is_this_key():
-            return ("%(result)s = (%(value0)s, %(value0)s)",)
+            return _BoundLines(
+                ("%(result)s = (%(value0)s, %(value0)s)",), bind=(0,)
+            )
         return ("%(result)s = (%(value0)s, %(value1)s)",)
 
     def reduce_lines(self, ctx):  # pylint: disable=unused-argument
         row_ref = "%(value0)s" if self._is_this_key() else "%(value1)s"
-        return (
-            f"if %(result)s[0] {self.comparison_op} %(value0)s:",
-            f"    %(result)s = (%(value0)s, {row_ref})",
+        return _BoundLines(
+            (
+                f"if %(result)s[0] {self.comparison_op} %(value0)s:",
+                f"    %(result)s = (%(value0)s, {row_ref})",
+            ),
+            bind=(0,),
         )
 
 
@@ -705,12 +681,6 @@ class ArrayReducer(SingleExpressionReducer):
     works_with_not_none_only = (False,)
     prepare_first_lines = ("%(result)s = [%(value0)s]",)
     reduce_lines = ("%(result)s.append(%(value0)s)",)
-
-    def get_single_agg_reduction(self):
-        if _can_use_single_agg_comp(self):
-            return ListComp(self.expressions[0], self.where, This).or_(
-                self.default
-            )
 
 
 class ListSortedOnceWrapper:
@@ -896,10 +866,13 @@ class ArraySortedReducer(SingleExpressionReducer):
             reverse_code = self.reverse.gen_code_and_update_ctx(
                 "%(value0)s", ctx
             )
-        return (
+        lines = (
             "%(result)s = ListSortedOnceWrapper("
             f"[%(value0)s], {key_code}, {reverse_code})",
         )
+        if "%(value0)s" in key_code or "%(value0)s" in reverse_code:
+            return _BoundLines(lines, bind=(0,))
+        return lines
 
 
 class ArrayDistinctReducer(SingleExpressionReducer):
@@ -1048,12 +1021,18 @@ class DictSumReducer(BaseDictReducer):
 
     def reduce_lines(self, ctx):  # pylint: disable=unused-argument
         if self.expressions[1].has_hint(BaseConversion.OutputHints.NOT_NONE):
-            return (
-                "%(result)s[%(value0)s] = %(result)s[%(value0)s] + %(value1)s",
+            return _BoundLines(
+                (
+                    "%(result)s[%(value0)s] = %(result)s[%(value0)s] + %(value1)s",
+                ),
+                bind=(0,),
             )
-        return (
-            "%(result)s[%(value0)s] = %(result)s[%(value0)s]"
-            " + (%(value1)s or 0)",
+        return _BoundLines(
+            (
+                "%(result)s[%(value0)s] = %(result)s[%(value0)s]"
+                " + (%(value1)s or 0)",
+            ),
+            bind=(0,),
         )
 
 
@@ -1075,14 +1054,20 @@ class DictSumOrNoneReducer(BaseDictReducer):
 
     def reduce_lines(self, ctx):  # pylint: disable=unused-argument
         if self.expressions[1].has_hint(BaseConversion.OutputHints.NOT_NONE):
-            return (
-                "%(result)s[%(value0)s] = %(result)s[%(value0)s] + %(value1)s",
+            return _BoundLines(
+                (
+                    "%(result)s[%(value0)s] = %(result)s[%(value0)s] + %(value1)s",
+                ),
+                bind=(0,),
             )
-        return (
-            "if %(result)s[%(value0)s] is None or %(value1)s is None:",
-            "    %(result)s[%(value0)s] = None",
-            "else:",
-            "    %(result)s[%(value0)s] = %(result)s[%(value0)s] + %(value1)s",
+        return _BoundLines(
+            (
+                "if %(result)s[%(value0)s] is None or %(value1)s is None:",
+                "    %(result)s[%(value0)s] = None",
+                "else:",
+                "    %(result)s[%(value0)s] = %(result)s[%(value0)s] + %(value1)s",
+            ),
+            bind=(0, 1),
         )
 
 
@@ -1101,9 +1086,12 @@ class _DictComparisonReducer(BaseDictReducer):
         return (False, True)
 
     def reduce_lines(self, ctx):  # pylint: disable=unused-argument
-        return (
-            f"if %(value0)s not in %(result)s or %(value1)s {self.comparison_op} %(result)s[%(value0)s]:",
-            "    %(result)s[%(value0)s] = %(value1)s",
+        return _BoundLines(
+            (
+                f"if %(value0)s not in %(result)s or %(value1)s {self.comparison_op} %(result)s[%(value0)s]:",
+                "    %(result)s[%(value0)s] = %(value1)s",
+            ),
+            bind=(0, 1),
         )
 
 
@@ -1139,11 +1127,14 @@ class DictCountReducer(BaseDictReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     prepare_first_lines = ("%(result)s = { %(value0)s: 1 }",)
-    reduce_lines = (
-        "if %(value0)s not in %(result)s:",
-        "    %(result)s[%(value0)s] = 1",
-        "else:",
-        "    %(result)s[%(value0)s] += 1",
+    reduce_lines = _BoundLines(
+        (
+            "if %(value0)s not in %(result)s:",
+            "    %(result)s[%(value0)s] = 1",
+            "else:",
+            "    %(result)s[%(value0)s] += 1",
+        ),
+        bind=(0,),
     )
 
     def check_expressions(self):
@@ -1181,11 +1172,14 @@ class DictCountDistinctReducer(BaseDictReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     prepare_first_lines = ("%(result)s = { %(value0)s: { %(value1)s } }",)
-    reduce_lines = (
-        "if %(value0)s not in %(result)s:",
-        "    %(result)s[%(value0)s] = { %(value1)s }",
-        "else:",
-        "    %(result)s[%(value0)s].add(%(value1)s)",
+    reduce_lines = _BoundLines(
+        (
+            "if %(value0)s not in %(result)s:",
+            "    %(result)s[%(value0)s] = { %(value1)s }",
+            "else:",
+            "    %(result)s[%(value0)s].add(%(value1)s)",
+        ),
+        bind=(0,),
     )
     post_conversion = InlineExpr(
         "{{ k_: len(v_) for k_, v_ in {}.items() }}"
@@ -1208,9 +1202,12 @@ class DictFirstReducer(BaseDictReducer):
     internals_are_public = False
     works_with_not_none_only = (False, False)
     prepare_first_lines = ("%(result)s = { %(value0)s: %(value1)s }",)
-    reduce_lines = (
-        "if %(value0)s not in %(result)s:",
-        "    %(result)s[%(value0)s] = %(value1)s",
+    reduce_lines = _BoundLines(
+        (
+            "if %(value0)s not in %(result)s:",
+            "    %(result)s[%(value0)s] = %(value1)s",
+        ),
+        bind=(0,),
     )
 
 
@@ -1226,12 +1223,6 @@ class DictLastReducer(BaseDictReducer):
     works_with_not_none_only = (False, False)
     prepare_first_lines = ("%(result)s = { %(value0)s: %(value1)s }",)
     reduce_lines = ("%(result)s.__setitem__(%(value0)s, %(value1)s)",)
-
-    def get_single_agg_reduction(self):
-        if _can_use_single_agg_comp(self) and PY_VERSION >= (3, 8):
-            return DictComp(
-                self.expressions[0], self.expressions[1], self.where, This
-            ).or_(self.default)
 
 
 class DictFirstNReducer(BaseDictReducer):
@@ -1257,11 +1248,14 @@ class DictFirstNReducer(BaseDictReducer):
         return ("%(result)s = { %(value0)s: [%(value1)s] }",)
 
     def reduce_lines(self, _):
-        return (
-            "if %(value0)s not in %(result)s:",
-            "    %(result)s[%(value0)s] = [%(value1)s]",
-            f"elif len(%(result)s[%(value0)s]) < {self.n}:",
-            "    %(result)s[%(value0)s].append(%(value1)s)",
+        return _BoundLines(
+            (
+                "if %(value0)s not in %(result)s:",
+                "    %(result)s[%(value0)s] = [%(value1)s]",
+                f"elif len(%(result)s[%(value0)s]) < {self.n}:",
+                "    %(result)s[%(value0)s].append(%(value1)s)",
+            ),
+            bind=(0,),
         )
 
 
@@ -1310,12 +1304,16 @@ class WeightedAverageReducer(BaseDictReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (True, True)
-    prepare_first_lines = (
-        "%(result)s = [%(value0)s * %(value1)s, %(value1)s]",
+    prepare_first_lines = _BoundLines(
+        ("%(result)s = [%(value0)s * %(value1)s, %(value1)s]",),
+        bind=(0, 1),
     )
-    reduce_lines = (
-        "%(result)s[0] = %(result)s[0] + %(value0)s * %(value1)s",
-        "%(result)s[1] = %(result)s[1] + %(value1)s",
+    reduce_lines = _BoundLines(
+        (
+            "%(result)s[0] = %(result)s[0] + %(value0)s * %(value1)s",
+            "%(result)s[1] = %(result)s[1] + %(value1)s",
+        ),
+        bind=(0, 1),
     )
 
     def _gen_result_code(self, new_code_input, default_code, ctx) -> str:
@@ -1383,11 +1381,14 @@ class _FrequencyReducer(SingleExpressionReducer):
     internals_are_public = False
     works_with_not_none_only = (True,)
     prepare_first_lines = ("%(result)s = { %(value0)s: 1 }",)
-    reduce_lines = (
-        "if %(value0)s not in %(result)s:",
-        "    %(result)s[%(value0)s] = 1",
-        "else:",
-        "    %(result)s[%(value0)s] += 1",
+    reduce_lines = _BoundLines(
+        (
+            "if %(value0)s not in %(result)s:",
+            "    %(result)s[%(value0)s] = 1",
+            "else:",
+            "    %(result)s[%(value0)s] += 1",
+        ),
+        bind=(0,),
     )
 
 

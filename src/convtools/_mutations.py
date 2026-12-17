@@ -1,7 +1,6 @@
 """In-place mutations."""
 
 from ._base import BaseConversion, BaseMutation, NaiveConversion, This
-from ._heuristics import Weights
 from ._utils import Code
 
 
@@ -128,8 +127,6 @@ class Mutations:
 
 class TapConversion(BaseConversion):
     """Apply mutations to input and return it."""
-
-    weight = Weights.FUNCTION_CALL
 
     def __init__(self, obj, *mutations: BaseMutation):
         super().__init__()

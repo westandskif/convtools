@@ -231,8 +231,10 @@ can lose precision when an integer origin is rounded on float subtraction.
     once per row. Distinct arguments of a reducer (`where=`, value, weight,
     key) evaluate independently, and custom `c.reduce(c.inline_expr(...), ...)`
     templates substitute arguments conservatively like macros.
-  - Distinct sibling reducers evaluate independently (and piping into reducers
-    inlines the producer into each consumer). To share an expensive row
+  - Every reducer occurrence in an aggregation accumulates into its own slot
+    independently (no cross-reducer sharing or automatic deduplication).
+    Piping a row expression into reducers evaluates that pipe's producer lazily
+    at most once per row via a per-pipe getter. To share an expensive row
     calculation across sibling reducers — or across multiple arguments of one
     reducer — pre-project each row explicitly with
     `c.iter(...).pipe(c.aggregate(...))`:
@@ -246,10 +248,6 @@ can lose precision when an integer origin is rounded on float subtraction.
       })
   )
   ```
-* **Same-instance reducer reuse:** Reusing the **same reducer instance** under
-  the same input and scope shares one accumulator slot so it is not calculated
-  twice. Separately constructed reducer instances always accumulate
-  independently.
 * **Label scoping inside reducers:** A label written inside a reducer argument
   (`where`, a value expression, `initial`, or `default`; via `add_label`,
   `label_input`, `label_output`, or `c.cumulative` / `c.cumulative_reset`) is
@@ -259,4 +257,4 @@ can lose precision when an integer origin is rounded on float subtraction.
   `c.ReduceFuncs.Last`; to reuse an expensive row calculation across reducers,
   pre-project with `c.iter(...).pipe(c.aggregate(...))`. (This check is per
   aggregate: reads inside a nested aggregate, or after the aggregate via
-  `.pipe(...)` or an enclosing expression, are not checked.)
+  `.pipe(...)`, `.iter(...)`, or an enclosing expression, are not checked.)

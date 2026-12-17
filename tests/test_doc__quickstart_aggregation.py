@@ -52,10 +52,7 @@ def test_doc__quickstart_aggregation():
                 # this would work as well
                 # c.item("company_name"): ...,
                 "none_sensitive_sum": c.ReduceFuncs.SumOrNone(c.item("sales")),
-                # as you can see, next two reduce objects do the same except taking
-                # different fields after finding a row with max value.
-                # but please check the generated code below, you'll see that it is
-                # calculated just once AND then reused to take necessary fields
+                # take two different fields from the row with the max value
                 "top_sales_app": top_sales_day.item("app_name"),
                 "top_sales_day": (
                     top_sales_day.item("date")

@@ -194,9 +194,6 @@ def test_reducer_label_scope():
                 c.naive(99).add_label("x").pipe(c.label("x")),
             )
         ),
-        c.group_by(c.item("k"))
-        .aggregate({"s": R.Sum(c.item("v").add_label("x"))})
-        .iter({"s": c.item("s"), "x": c.label("x")}),
         # user arguments compiled by option callables
         c.aggregate(
             {
