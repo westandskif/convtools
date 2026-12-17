@@ -2603,18 +2603,27 @@ def test_group_by_deep_expressions_and_key_equality_edge_cases():
             )
         ).execute([nested]) == [(True, 7)]
     if sys.version_info >= (3, 14):
-        assert (
-            c.group_by(c.item("k"))
+        nested_tuple_2 = 8
+        for _ in range(500):
+            nested_tuple_2 = (nested_tuple_2,)
+        assert [
+            t.interpolations[0].value
+            for t in c.group_by(c.item("k"))
             .aggregate(
                 c.inline_expr('t"{{{x}}}"').pass_args(
                     x=c.item("k").item(*([0] * 500))
                 )
             )
-            .execute([{"k": nested_tuple}])[0]
-            .interpolations[0]
-            .value
-            == 7
-        )
+            .execute([{"k": nested_tuple}, {"k": nested_tuple_2}])
+        ] == [7, 8]
+        assert [
+            t.interpolations[0].value()
+            for t in c.group_by(c.item("k"))
+            .aggregate(
+                c.inline_expr('t"{{(lambda: {x})}}"').pass_args(x=c.item("k"))
+            )
+            .execute([{"k": 1}, {"k": 2}])
+        ] == [1, 2]
 
     # F-string format_spec is never replaced as a whole node even when matching a key.
     assert c.group_by(c.inline_expr("f'.2f'")).aggregate(

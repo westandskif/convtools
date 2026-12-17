@@ -4,7 +4,7 @@ import ast
 from collections import defaultdict
 from contextlib import contextmanager
 from itertools import chain
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Tuple, Union
 
 from ._base import (
     BaseConversion,
@@ -103,25 +103,69 @@ def _comp_bound_names(generators) -> FrozenSet[str]:
 
 def _make_key_node(
     var_signature: str, index: int, single_key: bool
-) -> Tuple[ast.AST, str]:
+) -> Tuple[ast.expr, str]:
     if single_key:
         return ast.Name(id=var_signature, ctx=ast.Load()), var_signature
     code = f"{var_signature}[{index}]"
     return ast.parse(code, mode="eval").body, code
 
 
+def _scoped_children(
+    node: ast.AST, shadowed: FrozenSet[str]
+) -> Iterator[Tuple[Any, Union[str, int], ast.AST, FrozenSet[str]]]:
+    """Yield ``(parent, field_or_index, child, child_shadowed)`` in lexical scope."""
+    if isinstance(node, ast.Lambda):
+        yield (node, "args", node.args, shadowed)
+        yield (node, "body", node.body, shadowed | _lambda_bound_names(node))
+        return
+    if isinstance(
+        node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+    ):
+        generators = node.generators
+        inner = shadowed | _comp_bound_names(generators)
+        # only the first iter is evaluated in the enclosing scope
+        yield (generators[0], "iter", generators[0].iter, shadowed)
+        for i, gen in enumerate(generators):
+            yield (gen, "target", gen.target, inner)
+            if i:
+                yield (gen, "iter", gen.iter, inner)
+            for j, if_ in enumerate(gen.ifs):
+                yield (gen.ifs, j, if_, inner)
+        if isinstance(node, ast.DictComp):
+            yield (node, "key", node.key, inner)
+            yield (node, "value", node.value, inner)
+        else:
+            yield (node, "elt", node.elt, inner)
+        return
+    if isinstance(node, _STRING_TEMPLATES):
+        # literal segments are not expressions; only interpolated values are
+        for part in node.values:
+            if isinstance(part, _INTERPOLATIONS):
+                yield (part, "value", part.value, shadowed)
+                if part.format_spec is not None:
+                    yield (part, "format_spec", part.format_spec, shadowed)
+        return
+    for field, value in ast.iter_fields(node):
+        if isinstance(value, ast.AST):
+            yield (node, field, value, shadowed)
+        elif isinstance(value, list):
+            for i, child in enumerate(value):
+                if isinstance(child, ast.AST):
+                    yield (value, i, child, shadowed)
+
+
 def _replace_keys(
-    tree: ast.AST,
-    key_trees: List[ast.AST],
+    tree: ast.expr,
+    key_trees: List[ast.expr],
     var_signature: str,
     single_key: bool,
-) -> Tuple[ast.AST, bool, List[Tuple[ast.expr, str]]]:
+) -> Tuple[ast.expr, bool, List[Tuple[ast.expr, str]]]:
     """Iteratively replace subtrees equal to a group_by key with signature ref.
 
     Scope-aware: inside a lambda / comprehension, a key whose free names the
     binder rebinds is not that key. Returns ``(new_tree, changed, spans)``.
     """
-    by_type: Dict[type, List[Tuple[int, ast.AST, FrozenSet[str]]]] = {}
+    by_type: Dict[type, List[Tuple[int, ast.expr, FrozenSet[str]]]] = {}
     for i, key_tree in enumerate(key_trees):
         bucket = by_type.setdefault(type(key_tree), [])
         if not any(
@@ -129,61 +173,24 @@ def _replace_keys(
         ):
             bucket.append((i, key_tree, _free_names(key_tree)))
 
-    root: ast.AST = tree
-    root_changed = [False]
+    root = ast.Expression(body=tree)
     replaced: List[Tuple[ast.expr, str]] = []
-    # Stack items:
-    #   ("visit", node, shadowed, setter, change_box)
-    #   ("template", node, shadowed, change_box)
-    #   ("interp_post", part, inner_box, outer_box)
-    stack: List[tuple] = [
-        ("visit", tree, _lambda_walrus_names(tree), None, root_changed)
+    inserted_ids: set = set()
+    tstring_interps: List[Any] = []
+    stack: List[Tuple[Any, Union[str, int], ast.AST, FrozenSet[str]]] = [
+        (root, "body", tree, _lambda_walrus_names(tree))
     ]
 
     while stack:
-        item = stack.pop()
-        if item[0] == "interp_post":
-            _, part, inner_box, outer_box = item
-            if inner_box[0]:
-                if hasattr(part, "str"):
-                    # 3.14 unparses an Interpolation from its source text;
-                    # ignore RecursionError so Grouper's span fallback runs.
-                    try:  # pragma: no cover
-                        part.str = ast_unparse(part.value)
-                    except RecursionError:
-                        pass
-                outer_box[0] = True
-            continue
+        parent, field, node, shadowed = stack.pop()
+        if (
+            field == "value"
+            and isinstance(parent, _INTERPOLATIONS)
+            and hasattr(parent, "str")
+        ):
+            tstring_interps.append(parent)  # pragma: no cover
 
-        if item[0] == "template":
-            _, node, shadowed, change_box = item
-            # literal segments are not expressions; only interpolated values are
-            for part in reversed(node.values):
-                if isinstance(part, _INTERPOLATIONS):
-                    if part.format_spec is not None:
-                        stack.append(
-                            (
-                                "template",
-                                part.format_spec,
-                                shadowed,
-                                change_box,
-                            )
-                        )
-                    inner_box = [False]
-                    stack.append(("interp_post", part, inner_box, change_box))
-                    stack.append(
-                        (
-                            "visit",
-                            part.value,
-                            shadowed,
-                            (part, "value"),
-                            inner_box,
-                        )
-                    )
-            continue
-
-        _, node, shadowed, setter, change_box = item
-        if isinstance(node, ast.expr):
+        if field != "format_spec":
             candidates = by_type.get(type(node))
             if candidates:
                 matched_index: Optional[int] = None
@@ -197,150 +204,25 @@ def _replace_keys(
                     new_node, rep_code = _make_key_node(
                         var_signature, matched_index, single_key
                     )
-                    if setter is None:
-                        root = new_node
+                    if isinstance(field, int):
+                        parent[field] = new_node
                     else:
-                        target, slot = setter
-                        if isinstance(target, list):
-                            target[slot] = new_node
-                        else:
-                            setattr(target, slot, new_node)
-                    change_box[0] = True
+                        setattr(parent, field, new_node)
+                    inserted_ids.add(id(new_node))
+                    assert isinstance(node, ast.expr)
                     replaced.append((node, rep_code))
                     continue
 
-            if isinstance(node, _STRING_TEMPLATES):
-                stack.append(("template", node, shadowed, change_box))
-                continue
+        stack.extend(_scoped_children(node, shadowed))
 
-            if isinstance(node, ast.Lambda):
-                args = node.args
-                inner_shadowed = shadowed | _lambda_bound_names(node)
-                stack.append(
-                    (
-                        "visit",
-                        node.body,
-                        inner_shadowed,
-                        (node, "body"),
-                        change_box,
-                    )
-                )
-                for i in range(len(args.kw_defaults) - 1, -1, -1):
-                    kw_default = args.kw_defaults[i]
-                    if kw_default is not None:
-                        stack.append(
-                            (
-                                "visit",
-                                kw_default,
-                                shadowed,
-                                (args.kw_defaults, i),
-                                change_box,
-                            )
-                        )
-                for i in range(len(args.defaults) - 1, -1, -1):
-                    stack.append(
-                        (
-                            "visit",
-                            args.defaults[i],
-                            shadowed,
-                            (args.defaults, i),
-                            change_box,
-                        )
-                    )
-                continue
+    if inserted_ids and tstring_interps:  # pragma: no cover
+        # 3.14 unparses an Interpolation from part.str when non-None;
+        # clearing it makes ast.unparse render part.value directly.
+        for part in tstring_interps:
+            if any(id(n) in inserted_ids for n in ast.walk(part.value)):
+                part.str = None
 
-            if isinstance(
-                node,
-                (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp),
-            ):
-                generators = node.generators
-                inner_shadowed = shadowed | _comp_bound_names(generators)
-                if isinstance(node, ast.DictComp):
-                    stack.append(
-                        (
-                            "visit",
-                            node.value,
-                            inner_shadowed,
-                            (node, "value"),
-                            change_box,
-                        )
-                    )
-                    stack.append(
-                        (
-                            "visit",
-                            node.key,
-                            inner_shadowed,
-                            (node, "key"),
-                            change_box,
-                        )
-                    )
-                else:
-                    stack.append(
-                        (
-                            "visit",
-                            node.elt,
-                            inner_shadowed,
-                            (node, "elt"),
-                            change_box,
-                        )
-                    )
-                for i in range(len(generators) - 1, -1, -1):
-                    gen = generators[i]
-                    for j in range(len(gen.ifs) - 1, -1, -1):
-                        stack.append(
-                            (
-                                "visit",
-                                gen.ifs[j],
-                                inner_shadowed,
-                                (gen.ifs, j),
-                                change_box,
-                            )
-                        )
-                    if i:
-                        stack.append(
-                            (
-                                "visit",
-                                gen.iter,
-                                inner_shadowed,
-                                (gen, "iter"),
-                                change_box,
-                            )
-                        )
-                    stack.append(
-                        (
-                            "visit",
-                            gen.target,
-                            inner_shadowed,
-                            (gen, "target"),
-                            change_box,
-                        )
-                    )
-                # only the first iter is evaluated in the enclosing scope
-                stack.append(
-                    (
-                        "visit",
-                        generators[0].iter,
-                        shadowed,
-                        (generators[0], "iter"),
-                        change_box,
-                    )
-                )
-                continue
-
-        for field, value in reversed(list(ast.iter_fields(node))):
-            if isinstance(value, ast.AST):
-                stack.append(
-                    ("visit", value, shadowed, (node, field), change_box)
-                )
-            elif isinstance(value, list):
-                for i in range(len(value) - 1, -1, -1):
-                    child = value[i]
-                    if isinstance(child, ast.AST):
-                        stack.append(
-                            ("visit", child, shadowed, (value, i), change_box)
-                        )
-
-    return root, root_changed[0], replaced
+    return root.body, bool(replaced), replaced
 
 
 def _splice_replaced_spans(
@@ -387,38 +269,11 @@ def _free_names(tree: ast.AST) -> FrozenSet[str]:
         if isinstance(node, ast.Name):
             if node.id not in shadowed:
                 free.add(node.id)
-            continue
-        if isinstance(node, ast.Lambda):
-            args = node.args
-            for default in args.defaults:
-                stack.append((default, shadowed))
-            for kw_default in args.kw_defaults:
-                if kw_default is not None:
-                    stack.append((kw_default, shadowed))
-            inner_shadowed = shadowed | _lambda_bound_names(node)
-            stack.append((node.body, inner_shadowed))
-            continue
-        if isinstance(
-            node,
-            (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp),
-        ):
-            generators = node.generators
-            stack.append((generators[0].iter, shadowed))
-            inner_shadowed = shadowed | _comp_bound_names(generators)
-            for i, gen in enumerate(generators):
-                stack.append((gen.target, inner_shadowed))
-                if i:
-                    stack.append((gen.iter, inner_shadowed))
-                for if_ in gen.ifs:
-                    stack.append((if_, inner_shadowed))
-            if isinstance(node, ast.DictComp):
-                stack.append((node.key, inner_shadowed))
-                stack.append((node.value, inner_shadowed))
-            else:
-                stack.append((node.elt, inner_shadowed))
-            continue
-        for child in ast.iter_child_nodes(node):
-            stack.append((child, shadowed))
+        else:
+            for _, _, child, child_shadowed in _scoped_children(
+                node, shadowed
+            ):
+                stack.append((child, child_shadowed))
     return frozenset(free)
 
 
