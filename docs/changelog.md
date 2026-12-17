@@ -2,63 +2,36 @@
 
 **Changed**
 
-- replaced AST subexpression CSE, guard-tree reordering, and cross-reducer
-  static temporary hoisting in `c.aggregate` and `c.group_by` with strict
-  user-declaration execution order, intra-reducer local binding, adjacent
-  pure-projection binding with matching `is not None` sub-run coalescing,
-  demand-site per-row piped-producer evaluation, adjacent pure-`where=` guard
-  coalescing (without reordering), and opt-in structural accumulator
-  deduplication on safe built-ins over pure row projections and pure `where=`
-  predicates (plus `Percentile` reducers sharing one piped producer; reusing
-  the same reducer instance under the same rendered recipe still always
-  deduplicates):
-  - reducers now run strictly in user-written order (dropping the prior
-    "unguarded reducers run before `where=`-guarded ones" ordering); init-only
-    `First` guards its uninitialized slot outermost so its `where=`, piped
-    producer, and value stop running after initialization
-  - piped producers resolve at their actual demand sites (direct inlining when
-    single dynamic evaluation is proven, unconditional local binding at first
-    unconditional use, or a hoisted per-loop memoizing getter for conditional /
-    multi-reference pipes), preserving short-circuit `where=`, `FirstN`,
-    `DictFirst`, `initial=`, and `if_` laziness while running the producer at
-    most once per row during synchronous reducer execution (escaping raw Python
-    closures inside reducer operands should capture explicitly; callers who
-    need independent traversals of an iterator producer across multiple
-    consumers should materialize it or construct separate pipes)
-  - unweighted `Average` now skips `None` before accumulating and preserves
-    typed zeros (`Decimal`, `Fraction`, `timedelta`) consistently across pure
-    projections and computed expressions (evaluating standalone
-    `Average(c.item(...))` once per row and sharing `Count` slots with sibling
-    `Count`/`Average` reducers rather than nullable `Sum`)
-  - identical conversion-object operands (`expr_1 is expr_0`) share one
-    evaluation within built-in numeric two-operand reducers
-    (`Average(v, weight=v)`, `Covariance(v, v)`, `Correlation(v, v)`) and
-    guard-only `DictCount(v, v)` while keeping `Dict*` active operands and
-    custom `c.reduce` operands independent; `expression is self.where` remains
-    shared; custom `c.reduce(c.inline_expr(...), ...)` templates substitute
-    conservatively like macros
-  - distinct sibling reducers no longer implicitly share arbitrary computed
-    expressions; use explicit `c.iter(...).pipe(c.aggregate(...))` or
-    multi-reducer `expr.pipe({...})` to share expensive computed expressions
-    (including computed `Percentile` inputs and sorted accumulators)
-  - `c.aggregate` now skips `ast.parse` when no row variable or non-ASCII
-    identifier appears in the result expression, substantially improving
-    aggregation compile times
+- removed AST subexpression CSE, guard-tree reordering, cross-reducer temporary
+  hoisting, guard/projection coalescing, structural accumulator deduplication,
+  and aggregation pipe-producer memoization in `c.aggregate` and `c.group_by`
+  in favor of a simple, direct user-declaration-order emitter:
+  - reducers now run strictly in user-written order; init-only `First` checks
+    its uninitialized-slot guard outermost so its `where=` and value stop
+    running after initialization
+  - within a single built-in reducer, repeated eager uses of an operand still
+    bind locally so each argument evaluates once per row; distinct arguments
+    and distinct sibling reducers evaluate independently, and custom
+    `c.reduce(c.inline_expr(...), ...)` templates substitute conservatively
+    like macros
+  - reusing the same reducer instance under the same input and scope still
+    shares one accumulator slot; to share an expensive row calculation across
+    sibling reducers, pre-project explicitly with
+    `c.iter(...).pipe(c.aggregate(...))`
+  - unweighted `Average` now uses a single `[sum, count]` accumulator that
+    skips `None` before accumulating and preserves typed zeros (`Decimal`,
+    `Fraction`, `timedelta`) consistently
+  - `c.aggregate` skips `ast.parse` when no row variable or non-ASCII
+    identifier appears in the result expression
 
 **Bugfix**
 
 - fixed silent exhaustion of single-use iterators and aliasing of mutable
-  containers across sibling reducers and separately constructed accumulators in
-  `c.aggregate` / `c.group_by`, fixed piped producers consumed multiple times
-  or evaluated unnecessarily (e.g. grouped piped `First`, disabled
-  input-independent `where=`, `MaxRow`, `Last`, multi-reducer pipes, chained
-  intermediate pipes, `Mode`/`TopK`/`Average`, and outer-row `default=` on
-  piped `Average`), preserved key-first evaluation order in `Dict`, `DictLast`,
-  `DictSum`, and `DictSumOrNone` (note: value `None`-filtering guards in
-  `DictMax`, `DictMin`, and `DictCountDistinct` still evaluate the value guard
-  first) as well as bare `Array`/`DictLast` aggregates with `where=`, and
-  prevented collisions between generated temporary/pipe names and user
-  expressions
+  containers across distinct sibling reducers in `c.aggregate` / `c.group_by`,
+  preserved key-first evaluation order in `Dict`, `DictLast`, `DictSum`, and
+  `DictSumOrNone`, evaluated `Average` / `WeightedAverage` `default=` against
+  the outer row with label isolation, and prevented collisions between
+  generated temporary names and user expressions
 - generators and lambdas returned by `group_by` now retain their group's
   key and reducer values when evaluated after iteration advances
 - `c.aggregate` with a single `Array` or `DictLast` reducer now raises

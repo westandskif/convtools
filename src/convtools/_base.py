@@ -3773,22 +3773,16 @@ class PipeConversion(BaseConversion):
                 4  # self.ContentTypes.NEW_LABEL
             )
             self.contents |= 4  # self.ContentTypes.NEW_LABEL
-        self._pipe_owner: Optional[object] = None
 
     def _replace(self, where):
         if self.label_output:
             raise AssertionError("it's a bug")
-        pipe = PipeConversion(
+        return PipeConversion(
             self.what,
             where,
             label_input=self.label_input,
             label_output=self.label_output,
         )
-        if self.where.contents & self.ContentTypes.REDUCER:
-            if self._pipe_owner is None:
-                self._pipe_owner = object()
-            pipe._pipe_owner = self._pipe_owner
-        return pipe
 
     def __hash__(self):
         return id(self)
@@ -3880,83 +3874,32 @@ class PipeConversion(BaseConversion):
                 and self.where.contents & self.ContentTypes.REDUCER
             ):
                 reduce_manager = managers[-1]
-                stage = self.what
-                tail = self.where
-                while (
-                    isinstance(tail, PipeConversion)
-                    and (tail.where.contents & self.ContentTypes.REDUCER)
-                    and not (tail.what.contents & self.ContentTypes.REDUCER)
-                    and not (
-                        isinstance(tail.what, NaiveConversion)
-                        and callable(tail.what.value)
-                    )
-                ):
-                    stage = PipeConversion(stage, tail.what)
-                    tail = tail.where
                 loop_input = reduce_manager.resolve_loop_input(code_input)
-                owner_key = (
-                    self._pipe_owner
-                    if self._pipe_owner is not None
-                    else id(self)
-                )
-                scope = reduce_manager.lookup_pipe_scope(
-                    owner_key, loop_input, ctx
-                )
-                if scope is None:
-                    with reduce_manager.label_scope():
-                        loop_what_code = stage.gen_code_and_update_ctx(
-                            loop_input, ctx
-                        )
-                    if (
-                        loop_what_code == loop_input
-                        or loop_what_code.isidentifier()
-                        or reduce_manager.is_trivial_expr(
-                            stage, loop_what_code
-                        )
-                    ):
-                        if loop_input != code_input:
-                            if (
-                                tail.self_content_type
-                                & self.ContentTypes.REDUCER
-                            ):
-                                with reduce_manager.input_remap(
-                                    loop_what_code, loop_what_code
-                                ):
-                                    return tail.gen_code_and_update_ctx(
-                                        loop_what_code, ctx
-                                    )
-                            with reduce_manager.label_scope():
-                                what_code = stage.gen_code_and_update_ctx(
-                                    code_input, ctx
-                                )
-                            with reduce_manager.input_remap(
-                                what_code, loop_what_code
-                            ):
-                                return tail.gen_code_and_update_ctx(
-                                    what_code, ctx
-                                )
-                        return tail.gen_code_and_update_ctx(
-                            loop_what_code, ctx
-                        )
-                    scope = reduce_manager.register_pipe_scope(
-                        owner_key,
-                        loop_input,
-                        loop_what_code,
-                        ctx,
+                if loop_input != code_input:
+                    loop_what_code = reduce_manager.compile_pipe_input(
+                        self.what, loop_input, ctx
                     )
-                pipe_var = scope.var
-                if tail.self_content_type & self.ContentTypes.REDUCER:
-                    with reduce_manager.input_remap(pipe_var, pipe_var):
-                        return tail.gen_code_and_update_ctx(pipe_var, ctx)
-                if loop_input == code_input:
-                    what_code = scope.expr_code
-                else:
-                    with reduce_manager.label_scope():
-                        what_code = stage.gen_code_and_update_ctx(
-                            code_input, ctx
+                    if (
+                        self.where.self_content_type
+                        & self.ContentTypes.REDUCER
+                    ):
+                        with reduce_manager.input_remap(
+                            loop_what_code, loop_what_code
+                        ):
+                            return self.where.gen_code_and_update_ctx(
+                                loop_what_code, ctx
+                            )
+                    what_code = reduce_manager.compile_pipe_input(
+                        self.what, code_input, ctx
+                    )
+                    with reduce_manager.input_remap(what_code, loop_what_code):
+                        return self.where.gen_code_and_update_ctx(
+                            what_code, ctx
                         )
-                with reduce_manager.input_remap(what_code, pipe_var):
-                    return tail.gen_code_and_update_ctx(what_code, ctx)
+                what_code = reduce_manager.compile_pipe_input(
+                    self.what, code_input, ctx
+                )
+                return self.where.gen_code_and_update_ctx(what_code, ctx)
             what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
             where_code = self.where.gen_code_and_update_ctx(what_code, ctx)
             if (
@@ -3971,6 +3914,7 @@ class PipeConversion(BaseConversion):
                 and not (
                     isinstance(what_code, str) and what_code.isidentifier()
                 )
+                and not self.where.contents & self.ContentTypes.REDUCER
             ):
                 return f"({what_code}, {where_code})[1]"
             return where_code
