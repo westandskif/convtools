@@ -4,8 +4,7 @@ import ast
 from collections import defaultdict
 from contextlib import contextmanager
 from itertools import chain
-from operator import is_
-from typing import FrozenSet, List, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple, Union
 
 from ._base import (
     BaseConversion,
@@ -28,103 +27,355 @@ _INTERPOLATIONS = tuple(
     for name in ("FormattedValue", "Interpolation")
     if hasattr(ast, name)
 )
+_NAMED_EXPR = getattr(ast, "NamedExpr", None)
+_DEFERRED_OR_SCOPED_NODES = tuple(
+    getattr(ast, name)
+    for name in ("Lambda", "GeneratorExp", "NamedExpr", "Yield", "YieldFrom")
+    if hasattr(ast, name)
+)
 
 
-class _ReplaceKeys(ast.NodeTransformer):
-    """Replace subtrees equal to a group_by key with the signature ref.
-
-    Scope-aware: inside a lambda / comprehension, a key whose free names
-    the binder rebinds is not that key.
-    """
-
-    def __init__(self, key_trees, var_signature):
-        self.key_to_index: dict = {}
-        for i, tree in enumerate(key_trees):
-            self.key_to_index.setdefault(ast.dump(tree), i)
-        self.key_names = [_free_names(tree) for tree in key_trees]
-        self.var_signature = var_signature
-        self.shadowed: FrozenSet[str] = frozenset()
-        self.changed = False
-
-    def visit(self, node):
-        if isinstance(node, ast.expr):
-            index = self.key_to_index.get(ast.dump(node))
-            if index is not None and not (
-                self.key_names[index] & self.shadowed
+def _ast_equal(left: Any, right: Any) -> bool:
+    """Iterative structural equality matching ``ast.dump`` (strict scalar types)."""
+    stack: List[Tuple[Any, Any]] = [(left, right)]
+    while stack:
+        a, b = stack.pop()
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, ast.AST):
+            for (_, val_a), (_, val_b) in zip(
+                ast.iter_fields(a), ast.iter_fields(b)
             ):
-                self.changed = True
-                return ast.parse(
-                    f"{self.var_signature}[{index}]", mode="eval"
-                ).body
+                stack.append((val_a, val_b))
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                return False
+            stack.extend(zip(a, b))
+        elif a != b:
+            return False
+    return True
+
+
+def _lambda_walrus_names(body: ast.AST) -> FrozenSet[str]:
+    """Collect ``NamedExpr`` target names bound in a lambda's scope."""
+    if _NAMED_EXPR is None:
+        return frozenset()
+    names: set = set()
+    stack: List[ast.AST] = [body]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Lambda):
+            for default in node.args.defaults:
+                stack.append(default)
+            for kw_default in node.args.kw_defaults:
+                if kw_default is not None:
+                    stack.append(kw_default)
+            continue
+        if isinstance(node, _NAMED_EXPR) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        stack.extend(ast.iter_child_nodes(node))
+    return frozenset(names)
+
+
+def _lambda_bound_names(node: ast.Lambda) -> FrozenSet[str]:
+    args = node.args
+    param_names = {
+        arg.arg
+        for arg in chain(
+            getattr(args, "posonlyargs", ()),
+            args.args,
+            args.kwonlyargs,
+            (args.vararg, args.kwarg),
+        )
+        if arg
+    }
+    return frozenset(param_names) | _lambda_walrus_names(node.body)
+
+
+def _comp_bound_names(generators) -> FrozenSet[str]:
+    return frozenset(
+        name.id
+        for gen in generators
+        for name in ast.walk(gen.target)
+        if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
+    )
+
+
+def _make_key_node(
+    var_signature: str, index: int, single_key: bool
+) -> Tuple[ast.AST, str]:
+    if single_key:
+        return ast.Name(id=var_signature, ctx=ast.Load()), var_signature
+    code = f"{var_signature}[{index}]"
+    return ast.parse(code, mode="eval").body, code
+
+
+def _replace_keys(
+    tree: ast.AST,
+    key_trees: List[ast.AST],
+    var_signature: str,
+    single_key: bool,
+) -> Tuple[ast.AST, bool, List[Tuple[ast.expr, str]]]:
+    """Iteratively replace subtrees equal to a group_by key with signature ref.
+
+    Scope-aware: inside a lambda / comprehension, a key whose free names the
+    binder rebinds is not that key. Returns ``(new_tree, changed, spans)``.
+    """
+    by_type: Dict[type, List[Tuple[int, ast.AST, FrozenSet[str]]]] = {}
+    for i, key_tree in enumerate(key_trees):
+        bucket = by_type.setdefault(type(key_tree), [])
+        if not any(
+            _ast_equal(existing, key_tree) for _, existing, _ in bucket
+        ):
+            bucket.append((i, key_tree, _free_names(key_tree)))
+
+    root: ast.AST = tree
+    root_changed = [False]
+    replaced: List[Tuple[ast.expr, str]] = []
+    # Stack items:
+    #   ("visit", node, shadowed, setter, change_box)
+    #   ("template", node, shadowed, change_box)
+    #   ("interp_post", part, inner_box, outer_box)
+    stack: List[tuple] = [
+        ("visit", tree, _lambda_walrus_names(tree), None, root_changed)
+    ]
+
+    while stack:
+        item = stack.pop()
+        if item[0] == "interp_post":
+            _, part, inner_box, outer_box = item
+            if inner_box[0]:
+                if hasattr(part, "str"):
+                    # 3.14 unparses an Interpolation from its source text;
+                    # ignore RecursionError so Grouper's span fallback runs.
+                    try:  # pragma: no cover
+                        part.str = ast_unparse(part.value)
+                    except RecursionError:
+                        pass
+                outer_box[0] = True
+            continue
+
+        if item[0] == "template":
+            _, node, shadowed, change_box = item
+            # literal segments are not expressions; only interpolated values are
+            for part in reversed(node.values):
+                if isinstance(part, _INTERPOLATIONS):
+                    if part.format_spec is not None:
+                        stack.append(
+                            (
+                                "template",
+                                part.format_spec,
+                                shadowed,
+                                change_box,
+                            )
+                        )
+                    inner_box = [False]
+                    stack.append(("interp_post", part, inner_box, change_box))
+                    stack.append(
+                        (
+                            "visit",
+                            part.value,
+                            shadowed,
+                            (part, "value"),
+                            inner_box,
+                        )
+                    )
+            continue
+
+        _, node, shadowed, setter, change_box = item
+        if isinstance(node, ast.expr):
+            candidates = by_type.get(type(node))
+            if candidates:
+                matched_index: Optional[int] = None
+                for idx, key_tree, key_names in candidates:
+                    if not (key_names & shadowed) and _ast_equal(
+                        node, key_tree
+                    ):
+                        matched_index = idx
+                        break
+                if matched_index is not None:
+                    new_node, rep_code = _make_key_node(
+                        var_signature, matched_index, single_key
+                    )
+                    if setter is None:
+                        root = new_node
+                    else:
+                        target, slot = setter
+                        if isinstance(target, list):
+                            target[slot] = new_node
+                        else:
+                            setattr(target, slot, new_node)
+                    change_box[0] = True
+                    replaced.append((node, rep_code))
+                    continue
+
             if isinstance(node, _STRING_TEMPLATES):
-                return self._visit_string_template(node)
+                stack.append(("template", node, shadowed, change_box))
+                continue
+
             if isinstance(node, ast.Lambda):
-                return self._visit_lambda(node)
+                args = node.args
+                inner_shadowed = shadowed | _lambda_bound_names(node)
+                stack.append(
+                    (
+                        "visit",
+                        node.body,
+                        inner_shadowed,
+                        (node, "body"),
+                        change_box,
+                    )
+                )
+                for i in range(len(args.kw_defaults) - 1, -1, -1):
+                    kw_default = args.kw_defaults[i]
+                    if kw_default is not None:
+                        stack.append(
+                            (
+                                "visit",
+                                kw_default,
+                                shadowed,
+                                (args.kw_defaults, i),
+                                change_box,
+                            )
+                        )
+                for i in range(len(args.defaults) - 1, -1, -1):
+                    stack.append(
+                        (
+                            "visit",
+                            args.defaults[i],
+                            shadowed,
+                            (args.defaults, i),
+                            change_box,
+                        )
+                    )
+                continue
+
             if isinstance(
                 node,
                 (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp),
             ):
-                return self._visit_comprehension(node)
-        return self.generic_visit(node)
+                generators = node.generators
+                inner_shadowed = shadowed | _comp_bound_names(generators)
+                if isinstance(node, ast.DictComp):
+                    stack.append(
+                        (
+                            "visit",
+                            node.value,
+                            inner_shadowed,
+                            (node, "value"),
+                            change_box,
+                        )
+                    )
+                    stack.append(
+                        (
+                            "visit",
+                            node.key,
+                            inner_shadowed,
+                            (node, "key"),
+                            change_box,
+                        )
+                    )
+                else:
+                    stack.append(
+                        (
+                            "visit",
+                            node.elt,
+                            inner_shadowed,
+                            (node, "elt"),
+                            change_box,
+                        )
+                    )
+                for i in range(len(generators) - 1, -1, -1):
+                    gen = generators[i]
+                    for j in range(len(gen.ifs) - 1, -1, -1):
+                        stack.append(
+                            (
+                                "visit",
+                                gen.ifs[j],
+                                inner_shadowed,
+                                (gen.ifs, j),
+                                change_box,
+                            )
+                        )
+                    if i:
+                        stack.append(
+                            (
+                                "visit",
+                                gen.iter,
+                                inner_shadowed,
+                                (gen, "iter"),
+                                change_box,
+                            )
+                        )
+                    stack.append(
+                        (
+                            "visit",
+                            gen.target,
+                            inner_shadowed,
+                            (gen, "target"),
+                            change_box,
+                        )
+                    )
+                # only the first iter is evaluated in the enclosing scope
+                stack.append(
+                    (
+                        "visit",
+                        generators[0].iter,
+                        shadowed,
+                        (generators[0], "iter"),
+                        change_box,
+                    )
+                )
+                continue
 
-    def _visit_string_template(self, node):
-        # literal segments are not expressions; only interpolated values are
-        for part in node.values:
-            if isinstance(part, _INTERPOLATIONS):
-                changed, self.changed = self.changed, False
-                part.value = self.visit(part.value)
-                if self.changed and hasattr(part, "str"):
-                    # 3.14 unparses an Interpolation from its source text
-                    part.str = ast_unparse(part.value)  # pragma: no cover
-                self.changed = self.changed or changed
-                if part.format_spec is not None:
-                    self._visit_string_template(part.format_spec)
-        return node
+        for field, value in reversed(list(ast.iter_fields(node))):
+            if isinstance(value, ast.AST):
+                stack.append(
+                    ("visit", value, shadowed, (node, field), change_box)
+                )
+            elif isinstance(value, list):
+                for i in range(len(value) - 1, -1, -1):
+                    child = value[i]
+                    if isinstance(child, ast.AST):
+                        stack.append(
+                            ("visit", child, shadowed, (value, i), change_box)
+                        )
 
-    def _visit_lambda(self, node):
-        args = node.args
-        args.defaults = [self.visit(d) for d in args.defaults]
-        args.kw_defaults = [
-            d if d is None else self.visit(d) for d in args.kw_defaults
-        ]
-        outer = self.shadowed
-        self.shadowed = outer.union(
-            arg.arg
-            for arg in chain(
-                getattr(args, "posonlyargs", ()),
-                args.args,
-                args.kwonlyargs,
-                (args.vararg, args.kwarg),
-            )
-            if arg
-        )
-        node.body = self.visit(node.body)
-        self.shadowed = outer
-        return node
+    return root, root_changed[0], replaced
 
-    def _visit_comprehension(self, node):
-        generators = node.generators
-        # only the first iter is evaluated in the enclosing scope
-        generators[0].iter = self.visit(generators[0].iter)
-        outer = self.shadowed
-        self.shadowed = outer.union(
-            name.id
-            for gen in generators
-            for name in ast.walk(gen.target)
-            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
-        )
-        for i, gen in enumerate(generators):
-            gen.target = self.visit(gen.target)
-            if i:
-                gen.iter = self.visit(gen.iter)
-            gen.ifs = [self.visit(if_) for if_ in gen.ifs]
-        if isinstance(node, ast.DictComp):
-            node.key = self.visit(node.key)
-            node.value = self.visit(node.value)
-        else:
-            node.elt = self.visit(node.elt)
-        self.shadowed = outer
-        return node
+
+def _splice_replaced_spans(
+    code: str, replaced: List[Tuple[ast.expr, str]]
+) -> str:
+    """Fallback when ``ast_unparse`` hits ``RecursionError`` on deep trees."""
+    code_bytes = code.encode("utf-8")
+    line_offsets = [0]
+    for line in code_bytes.splitlines(keepends=True):
+        line_offsets.append(line_offsets[-1] + len(line))
+
+    spans: List[Tuple[int, int, bytes]] = []
+    for node, rep_code in replaced:
+        end_lineno = getattr(node, "end_lineno", None)
+        end_col_offset = getattr(node, "end_col_offset", None)
+        if end_lineno is None or end_col_offset is None:
+            raise RecursionError("cannot splice spans without end offsets")
+        start = line_offsets[node.lineno - 1] + node.col_offset
+        end = line_offsets[end_lineno - 1] + end_col_offset
+        # Parenthesize to preserve token boundaries (e.g. `not'a'` -> `not(sig)`)
+        # and call parens (e.g. `sum(x for x in y)` -> `sum(sig)`).
+        spans.append((start, end, f"({rep_code})".encode("utf-8")))
+
+    spans.sort(key=lambda item: item[0], reverse=True)
+    result = bytearray(code_bytes)
+    for start, end, rep_bytes in spans:
+        result[start:end] = rep_bytes
+    return result.decode("utf-8")
+
+
+def _needs_group_scope(tree: ast.AST) -> bool:
+    """Return True if ``tree`` has deferred or scope-binding expressions."""
+    return any(
+        isinstance(node, _DEFERRED_OR_SCOPED_NODES) for node in ast.walk(tree)
+    )
 
 
 def _free_names(tree: ast.AST) -> FrozenSet[str]:
@@ -144,16 +395,7 @@ def _free_names(tree: ast.AST) -> FrozenSet[str]:
             for kw_default in args.kw_defaults:
                 if kw_default is not None:
                     stack.append((kw_default, shadowed))
-            inner_shadowed = shadowed.union(
-                arg.arg
-                for arg in chain(
-                    getattr(args, "posonlyargs", ()),
-                    args.args,
-                    args.kwonlyargs,
-                    (args.vararg, args.kwarg),
-                )
-                if arg
-            )
+            inner_shadowed = shadowed | _lambda_bound_names(node)
             stack.append((node.body, inner_shadowed))
             continue
         if isinstance(
@@ -162,13 +404,7 @@ def _free_names(tree: ast.AST) -> FrozenSet[str]:
         ):
             generators = node.generators
             stack.append((generators[0].iter, shadowed))
-            inner_shadowed = shadowed.union(
-                name.id
-                for gen in generators
-                for name in ast.walk(gen.target)
-                if isinstance(name, ast.Name)
-                and isinstance(name.ctx, ast.Store)
-            )
+            inner_shadowed = shadowed | _comp_bound_names(generators)
             for i, gen in enumerate(generators):
                 stack.append((gen.target, inner_shadowed))
                 if i:
@@ -224,10 +460,13 @@ class ReduceManager:
     skipping unconsumed pipes.
     """
 
-    def __init__(self, var_row, var_agg_data):
+    def __init__(self, var_row, var_agg_data, suffix, grouped):
         self.var_row = var_row
         self.var_agg_data = var_agg_data
+        self.suffix = suffix
+        self.grouped = grouped
         self.n_reducers = 0
+        self.slots: List[str] = []
         self.reducer_code = Code()
         self.label_writes = set()
         self.label_external_reads = set()
@@ -235,6 +474,17 @@ class ReduceManager:
         self.scope_label_reads = None
         self.accepts_reducers = False
         self._pipe_binding: Optional[_LoopPipeBinding] = None
+
+    def next_slot(self) -> str:
+        idx = self.n_reducers
+        self.n_reducers += 1
+        slot = (
+            f"{self.var_agg_data}[{idx}]"
+            if self.grouped
+            else f"agg_data_{idx}{self.suffix}"
+        )
+        self.slots.append(slot)
+        return slot
 
     @property
     def loop_input(self) -> str:
@@ -334,19 +584,39 @@ class ReduceManager:
             )
 
     def gen_loop(self, code, groups, signatures):
-        slots = f"[_none] * {self.n_reducers}"
         if signatures:
-            code.add_line(f"{groups} = defaultdict(lambda: {slots})", 0)
+            # Design decision: single-key group_by stores keys directly
+            # without a 1-tuple wrapper. Hashable-key equivalence, NaN, and
+            # insertion order are identical; hash-table probing order for
+            # stateful __eq__ is not part of Python's dict contract.
+            key = (
+                signatures[0]
+                if len(signatures) == 1
+                else ", ".join(signatures)
+            )
+            if self.n_reducers:
+                code.add_line(
+                    f"{groups} = defaultdict(([_none] * {self.n_reducers}).copy)",
+                    0,
+                )
+                code.add_line(f"for {self.var_row} in data_:", 1)
+                code.add_line(f"{self.var_agg_data} = {groups}[{key}]", 0)
+                code.add_code(self.reducer_code)
+            else:
+                assert not self.reducer_code.lines_info
+                code.add_line(f"{groups} = {{}}", 0)
+                code.add_line(f"for {self.var_row} in data_:", 1)
+                code.add_line(f"{groups}[{key}] = None", 0)
+            code.incr_indent_level(-1)
         else:
-            code.add_line(f"{self.var_agg_data} = {slots}", 0)
-        code.add_line(f"for {self.var_row} in data_:", 1)
-        if signatures:
-            key = ", ".join(signatures)
-            code.add_line(f"{self.var_agg_data} = {groups}[{key},]", 0)
-        elif not self.n_reducers:
-            code.add_line("pass", 0)
-        code.add_code(self.reducer_code)
-        code.incr_indent_level(-1)
+            if self.slots:
+                code.add_line(f"{' = '.join(self.slots)} = _none", 0)
+            code.add_line(f"for {self.var_row} in data_:", 1)
+            if self.n_reducers:
+                code.add_code(self.reducer_code)
+            else:
+                code.add_line("pass", 0)
+            code.incr_indent_level(-1)
 
 
 class GroupBy:
@@ -394,7 +664,6 @@ class Grouper(BaseConversion):
 
     def gen_code_and_update_ctx(self, code_input, ctx) -> str:
         ctx["defaultdict"] = defaultdict
-        ctx["operator_is"] = is_
         ctx["WelfordAccumulator"] = WelfordAccumulator
         ctx["WelfordCovarianceAccumulator"] = WelfordCovarianceAccumulator
 
@@ -408,7 +677,9 @@ class Grouper(BaseConversion):
         var_signature = f"signature{suffix}"
         var_signature_to_agg_data = f"signature_to_agg_data{suffix}"
         var_agg_data = f"agg_data{suffix}"
-        reduce_manager = ReduceManager(var_row, var_agg_data)
+        reduce_manager = ReduceManager(
+            var_row, var_agg_data, suffix, grouped=bool(self.by)
+        )
         with function_ctx:
             ctx.setdefault("current_reduce_manager", []).append(reduce_manager)
             try:
@@ -426,13 +697,18 @@ class Grouper(BaseConversion):
                 ]
 
                 result_tree = ast.parse(code_agg_result, mode="eval").body
+                changed = False
+                replaced: List[Tuple[ast.expr, str]] = []
                 if self.by:
                     key_trees = [
                         ast.parse(code_by, mode="eval").body
                         for code_by in code_signatures
                     ]
-                    result_tree = _ReplaceKeys(key_trees, var_signature).visit(
-                        result_tree
+                    result_tree, changed, replaced = _replace_keys(
+                        result_tree,
+                        key_trees,
+                        var_signature,
+                        single_key=len(self.by) == 1,
                     )
 
                 if var_row in _free_names(result_tree):
@@ -441,14 +717,39 @@ class Grouper(BaseConversion):
                         code_agg_result,
                     )
                 if self.by:
-                    # Give closures their own bindings for this group's loop
-                    # variables, even if consumed after the loop finishes.
-                    group_args = f"{var_signature}, {var_agg_data}"
-                    code_agg_result = (
-                        f"[(lambda {group_args}: ({ast_unparse(result_tree).strip()}))"
-                        f"({group_args}) for {group_args} in "
-                        f"{var_signature_to_agg_data}.items()]"
+                    if changed:
+                        try:
+                            result_code = ast_unparse(result_tree).strip()
+                        except RecursionError:
+                            result_code = _splice_replaced_spans(
+                                code_agg_result, replaced
+                            )
+                    else:
+                        result_code = code_agg_result
+
+                    has_reducers = reduce_manager.n_reducers > 0
+                    group_args = (
+                        f"{var_signature}, {var_agg_data}"
+                        if has_reducers
+                        else var_signature
                     )
+                    iter_src = (
+                        f"{var_signature_to_agg_data}.items()"
+                        if has_reducers
+                        else var_signature_to_agg_data
+                    )
+                    if _needs_group_scope(result_tree):
+                        # Give closures/walrus their own bindings for this
+                        # group's loop variables, even if consumed after the
+                        # loop finishes.
+                        code_agg_result = (
+                            f"[(lambda {group_args}: ({result_code}))"
+                            f"({group_args}) for {group_args} in {iter_src}]"
+                        )
+                    else:
+                        code_agg_result = (
+                            f"[({result_code}) for {group_args} in {iter_src}]"
+                        )
 
                 reduce_manager.check_labels()
                 code_args = function_ctx.get_def_all_args_code()

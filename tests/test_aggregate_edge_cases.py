@@ -1593,8 +1593,8 @@ def test_group_by_key_substituted_inside_tstring_interpolations():
             "(t'{{{x} + 1!r:>3}}'.interpolations[0])"
         ).pass_args(x=c.item("a"))
     ).execute([{"a": 1}, {"a": 2}]) == [
-        (2, "signature_[0] + 1"),
-        (3, "signature_[0] + 1"),
+        (2, "signature_ + 1"),
+        (3, "signature_ + 1"),
     ]
 
 
@@ -2497,3 +2497,248 @@ def test_comprehension_body_rejects_outer_reducers():
     assert c.aggregate(
         stuff.iter(c.aggregate(R.Sum(c.this))).as_type(list)
     ).execute([1, 2], stuff=[[10, 20], [30]]) == [30, 30]
+
+
+def test_array_sorted_percent_and_custom_reducer_overrides():
+    R = c.ReduceFuncs
+    # `%` in reverse= and key= must not collide with template formatting.
+    assert c.aggregate(
+        R.ArraySorted(c.this, reverse=(c.input_arg("rev") % 2) == 0)
+    ).execute([3, 1, 2], rev=2) == [3, 2, 1]
+    assert c.group_by(c.item("g")).aggregate(
+        (
+            c.item("g"),
+            R.ArraySorted(c.item("v"), reverse=(c.input_arg("rev") % 2) == 0),
+        )
+    ).execute([{"g": "a", "v": 3}, {"g": "a", "v": 1}], rev=2) == [
+        ("a", [3, 1])
+    ]
+    assert c.aggregate(
+        R.ArraySorted(
+            c.this,
+            key=c.inline_expr("lambda x: x % 3"),
+            reverse=(c.input_arg("rev") % 2) == 1,
+        )
+    ).execute([5, 3, 4], rev=1) == [5, 4, 3]
+
+    # Subclass overrides of reduce_lines / prepare_first_lines stay active.
+    from convtools._reducers import (
+        ArraySortedReducer,
+        DictSumOrNoneReducer,
+        SumOrNoneReducer,
+    )
+
+    class CustomSumOrNone(SumOrNoneReducer):
+        reduce_lines = ("%(result)s = %(value0)s",)
+
+    class CustomInstanceSumOrNone(SumOrNoneReducer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.reduce_lines = ("%(result)s = %(value0)s",)
+
+    class CustomDictSumOrNone(DictSumOrNoneReducer):
+        reduce_lines = ("%(result)s[%(value0)s] = %(value1)s",)
+
+    class CustomInstanceDictSumOrNone(DictSumOrNoneReducer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.reduce_lines = ("%(result)s[%(value0)s] = %(value1)s",)
+
+    class CustomArraySorted(ArraySortedReducer):
+        prepare_first_lines = (
+            "%(result)s = ([%(value0)s, %(value0)s], None, False)",
+        )
+
+    assert c.aggregate(CustomSumOrNone(c.this)).execute([1, 2]) == 2
+    assert c.aggregate(CustomInstanceSumOrNone(c.this)).execute([1, 2]) == 2
+    assert c.aggregate(CustomDictSumOrNone(c.item(0), c.item(1))).execute(
+        [(0, 1), (0, 2)]
+    ) == {0: 2}
+    assert c.aggregate(
+        CustomInstanceDictSumOrNone(c.item(0), c.item(1))
+    ).execute([(0, 1), (0, 2)]) == {0: 2}
+    assert c.aggregate(CustomArraySorted(c.this)).execute([2, 1]) == [1, 2, 2]
+
+
+def test_excess_reducer_args_warn_without_index_error():
+    R = c.ReduceFuncs
+    for make_reducer in (
+        lambda: R.Sum(c.item("x"), c.item("y")),
+        lambda: R.Count(c.item("x"), c.item("y")),
+    ):
+        with pytest.warns(DeprecationWarning, match="more than 1 expression"):
+            reducer = make_reducer()
+        assert c.aggregate(reducer).execute([{"x": 2, "y": 9}]) == (
+            2 if isinstance(reducer, SumReducer) else 1
+        )
+
+
+def test_group_by_deep_expressions_and_key_equality_edge_cases():
+    R = c.ReduceFuncs
+    nested = 7
+    nested_tuple = 7
+    for _ in range(500):
+        nested = [nested]
+        nested_tuple = (nested_tuple,)
+
+    # Both untouched (changed=False) and key-substituted (changed=True) deep trees.
+    assert c.group_by(c.naive(1)).aggregate(
+        R.First(c.this).item(*([0] * 500))
+    ).execute([nested]) == [7]
+    if sys.version_info >= (3, 8):
+        assert c.group_by(c.item("k")).aggregate(
+            (c.item("k"), R.First(c.item("v")).item(*([0] * 500)))
+        ).execute([{"k": "a", "v": nested}]) == [("a", 7)]
+        assert c.group_by(c.item("k")).aggregate(
+            c.item("k").item(*([0] * 500))
+        ).execute([{"k": nested_tuple}]) == [7]
+        # Token-boundary preservation during deep-tree span splicing.
+        assert c.group_by(c.naive("a")).aggregate(
+            (c.inline_expr("not'a'"), R.First(c.this).item(*([0] * 500)))
+        ).execute([nested]) == [(False, 7)]
+        assert c.group_by(c.naive("a")).aggregate(
+            (
+                c.inline_expr('"a"in("a",)'),
+                R.First(c.this).item(*([0] * 500)),
+            )
+        ).execute([nested]) == [(True, 7)]
+    if sys.version_info >= (3, 14):
+        assert (
+            c.group_by(c.item("k"))
+            .aggregate(
+                c.inline_expr('t"{{{x}}}"').pass_args(
+                    x=c.item("k").item(*([0] * 500))
+                )
+            )
+            .execute([{"k": nested_tuple}])[0]
+            .interpolations[0]
+            .value
+            == 7
+        )
+
+    # F-string format_spec is never replaced as a whole node even when matching a key.
+    assert c.group_by(c.inline_expr("f'.2f'")).aggregate(
+        c.inline_expr('f"{{1.5:.2f}}"')
+    ).execute([0]) == ["1.50"]
+
+    # Strict scalar type equality: True != 1 and 1.0 != 1 in key substitution.
+    res = (
+        c.group_by(c.naive(1))
+        .aggregate((True, 1.0, 1, R.Count()))
+        .execute(["x"])
+    )
+    assert res == [(True, 1.0, 1, 1)]
+    assert type(res[0][0]) is bool and type(res[0][1]) is float
+
+    # Walrus bindings inside lambdas and root expressions shadow keys (3.8+).
+    if sys.version_info >= (3, 8):
+        key = c.call_func(len, "abc")
+        assert c.group_by(key).aggregate(
+            c.inline_expr(
+                "(lambda: ((len := lambda _: 7), {k})[1])()"
+            ).pass_args(k=key)
+        ).execute([1]) == [7]
+        assert c.group_by(key).aggregate(
+            c.inline_expr("((len := lambda _: 7), {k})[1]").pass_args(k=key)
+        ).execute([1]) == [7]
+        # Walrus inside group_by output stays isolated per group (no leak).
+        with pytest.raises(UnboundLocalError):
+            c.group_by(c.item("k")).aggregate(
+                c.inline_expr("(tmp := 1) if {k} == 1 else tmp").pass_args(
+                    k=c.item("k")
+                )
+            ).execute([{"k": 1}, {"k": 2}])
+
+
+def test_none_checks_emit_no_syntax_warning_for_literals_and_debug():
+    R = c.ReduceFuncs
+    specs = [
+        c.aggregate(R.Max(1)),
+        c.aggregate(R.Count(None)),
+        c.aggregate(R.Max(c.naive(1) + 2)),
+        c.aggregate(R.Count(c.inline_expr("(__debug__,)"))),
+        c.aggregate(R.SumOrNone(1)),
+        c.aggregate(R.SumOrNone(None)),
+        c.aggregate(R.SumOrNone(c.naive(1) + 2)),
+        c.aggregate(R.DictSumOrNone(c.item("k"), 1)),
+        c.aggregate(R.DictSumOrNone(c.item("k"), None)),
+        c.aggregate(R.DictSumOrNone(c.item("k"), c.naive(1) + 2)),
+        c.aggregate(R.Average(c.item("v"), weight=2)),
+        c.aggregate(R.Average(c.item("v"), weight=None)),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SyntaxWarning)
+        converters = [spec.gen_converter() for spec in specs]
+
+    assert converters[0]([10]) == 1
+    assert converters[1]([10]) == 0
+    assert converters[2]([10]) == 3
+    assert converters[3]([10]) == 1
+    assert converters[4]([10, 20]) == 2
+    assert converters[5]([10, 20]) is None
+    assert converters[6]([10, 20]) == 6
+    assert converters[7]([{"k": "a"}, {"k": "a"}]) == {"a": 2}
+    assert converters[8]([{"k": "a"}]) == {"a": None}
+    assert converters[9]([{"k": "a"}, {"k": "a"}]) == {"a": 6}
+    assert converters[10]([{"v": 4}, {"v": 6}]) == 5.0
+    assert converters[11]([{"v": 4}, {"v": 6}]) is None
+
+
+def test_unweighted_average_and_dict_key_first_and_zero_reducer_paths():
+    R = c.ReduceFuncs
+
+    # Unweighted Average avoids __mul__(1); explicit weight=1 still invokes it.
+    class AddDivOnly:
+        def __init__(self, v):
+            self.v = v
+
+        def __add__(self, other):
+            return AddDivOnly(self.v + other.v)
+
+        def __truediv__(self, n):
+            return self.v / n
+
+    assert (
+        c.aggregate(R.Average(c.this)).execute(
+            [AddDivOnly(2), None, AddDivOnly(6)]
+        )
+        == 4.0
+    )
+    with pytest.raises(TypeError):
+        c.aggregate(R.Average(c.this, weight=1)).execute([AddDivOnly(2)])
+
+    # Dict / DictLast keep key-first evaluation order on rows 2+, and
+    # DictSumOrNone keeps non-piped key evaluation count with constant None.
+    arg = c.call_func(next, c.this)
+    for reducer_cls in (R.Dict, R.DictLast):
+        assert c.aggregate(reducer_cls(arg, arg)).execute(
+            [iter([1, 2]), iter([3, 4])]
+        ) == {1: 2, 3: 4}
+    assert c.aggregate(R.DictSumOrNone(arg, None)).execute(
+        [iter([1]), iter([1, 2])]
+    ) == {1: None, 2: None}
+
+    # Last without redundant is-_none branch still respects where= and defaults.
+    assert c.group_by(c.item("g")).aggregate(
+        (
+            c.item("g"),
+            R.Last(c.item("v"), where=c.item("v") > 0, default=-1),
+        )
+    ).execute(
+        [{"g": "a", "v": -2}, {"g": "b", "v": 1}, {"g": "b", "v": 3}]
+    ) == [
+        ("a", -1),
+        ("b", 3),
+    ]
+
+    # Zero-reducer group_by (1-key and 2-key) and ungrouped aggregate exhaustion.
+    assert c.group_by(c.item("a"), c.item("b")).aggregate(
+        (c.item("a"), c.item("b"))
+    ).execute([{"a": 1, "b": 2}, {"a": 1, "b": 2}, {"a": 2, "b": 3}]) == [
+        (1, 2),
+        (2, 3),
+    ]
+    assert c.group_by(c.item("a")).aggregate(c.item("a")).execute([]) == []
+    it = iter([1, 2, 3])
+    assert c.aggregate(42).execute(it) == 42
+    assert list(it) == []
