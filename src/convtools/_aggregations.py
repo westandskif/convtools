@@ -306,7 +306,6 @@ class Grouper(BaseConversion):
 
     self_content_type = (
         BaseConversion.self_content_type
-        | BaseConversion.ContentTypes.AGGREGATION
         | BaseConversion.ContentTypes.NONE_USAGE
     )
 
@@ -315,7 +314,6 @@ class Grouper(BaseConversion):
         self.by = [self.ensure_conversion(by_) for by_ in by]
         self.reducer = self.ensure_conversion(reducer)
         self.contents = self.contents & ~self.ContentTypes.REDUCER
-        self.number_of_input_uses = 1
         if self.by:
             self.base_type_to_cast = list
 

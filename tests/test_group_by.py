@@ -1323,20 +1323,42 @@ def test_reducer_default_evaluated_like_output_expression():
         == 99
     )
 
-    hidden_if_multiple = c.if_multiple((c.input_arg("flag"), 1), else_=2)
-    hidden_item = c.input_arg("d").item(
+    from convtools._base import Dispatcher
+
+    if_multiple_default = c.if_multiple((c.input_arg("flag"), 1), else_=2)
+    item_default = c.input_arg("d").item(
         "k", default=c.input_arg("fb").item("k")
     )
     for reducer in (
-        R.Max(c.this, default=hidden_if_multiple),
-        R.Array(c.this, default=hidden_if_multiple),
-        R.DictLast(c.this, c.this, default=hidden_if_multiple),
-        R.Max(c.this, default=hidden_item),
-        R.Array(c.this, default=hidden_item),
-        R.DictLast(c.this, c.this, default=hidden_item),
+        R.Max(c.this, default=if_multiple_default),
+        R.Array(c.this, default=if_multiple_default),
+        R.DictLast(c.this, c.this, default=if_multiple_default),
+    ):
+        conv = c.aggregate(reducer).gen_converter()
+        assert conv([], flag=True) == 1
+        assert conv([], flag=False) == 2
+
+    for reducer in (
+        R.Max(c.this, default=item_default),
+        R.Array(c.this, default=item_default),
+        R.DictLast(c.this, c.this, default=item_default),
+    ):
+        conv = c.aggregate(reducer).gen_converter()
+        assert conv([], d={"k": 10}, fb={"k": 20}) == 10
+        assert conv([], d={}, fb={"k": 20}) == 20
+
+    assert R.MaxRow(1).ignores_input() is False
+    assert R.MinRow(1).ignores_input() is False
+
+    # Reducers nested inside standalone helper functions fail at compile time
+    for invalid_agg in (
+        c.aggregate(c.if_multiple((R.Count() > 1, True), else_=False)),
+        c.aggregate(c.list(c.optional(R.Count()))),
+        c.aggregate(Dispatcher(c.naive(1), {1: R.Count()})),
+        c.aggregate(R.First(c.this).item("a", default=R.Count())),
     ):
         with pytest.raises(c.ConversionException):
-            c.aggregate(reducer).gen_converter()
+            invalid_agg.gen_converter()
 
     code_str = get_code_str(
         c.aggregate(R.Max(c.this, default=-1)).gen_converter()

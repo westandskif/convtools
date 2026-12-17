@@ -2094,7 +2094,6 @@ def test_col_ref_outside_table_raises():
 def test_column_scope_tracks_inner():
     conv = c.col("a") + 1
     scoped = ColumnScope(conv, {(None, "a"): 0})
-    assert scoped.number_of_input_uses == conv.number_of_input_uses
     assert scoped.contents == conv.contents
     assert list(scoped.get_dependencies(types=c.col)) == list(
         conv.get_dependencies(types=c.col)

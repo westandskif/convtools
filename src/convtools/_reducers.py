@@ -418,6 +418,11 @@ class LastNReducer(SingleExpressionReducer):
 class _RowComparisonReducer(SingleExpressionReducer):
     """Base class for reducers returning a row with an extreme key."""
 
+    self_content_type = (
+        BaseReducer.self_content_type
+        | BaseConversion.ContentTypes.FUNCTION_OF_INPUT
+    )
+
     comparison_op: str  # "<" for MaxRow, ">" for MinRow
 
     default = NaiveConversion(None)

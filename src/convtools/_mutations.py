@@ -135,7 +135,6 @@ class TapConversion(BaseConversion):
             self.ensure_conversion(mut, explicitly_allowed_cls=BaseMutation)
             for mut in mutations
         ]
-        self.number_of_input_uses = 1
 
     def gen_code_and_update_ctx(self, code_input, ctx):
         suffix = self.gen_random_suffix(ctx, "tap_")

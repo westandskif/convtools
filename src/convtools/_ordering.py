@@ -14,7 +14,6 @@ from ._base import (
     InputArg,
     NaiveConversion,
     ThisConversion,
-    _conversion_uses_input,
     ensure_conversion,
 )
 from ._utils import Code
@@ -74,8 +73,6 @@ class SortingKeyConversion(BaseConversion):
                 )
             raw_keys.append(ensured)
         if common_conv is not None and len(raw_keys) == 1:
-            # module-level ensure_conversion: registering common_conv on
-            # self as well would double-count its input uses
             self.keys = [
                 self.ensure_conversion(
                     ensure_conversion(common_conv).pipe(raw_keys[0])
@@ -324,7 +321,6 @@ class SortConversion(BaseConversion):
         self.runs = None
         self.runtime_reverse = None
         self.static_reverse = False
-        self.input_dependent_reverse = False
 
         conversion_keys = None
         if key is not None:
@@ -345,15 +341,10 @@ class SortConversion(BaseConversion):
 
         if isinstance(reverse, BaseConversion):
             self.runtime_reverse = self.ensure_conversion(reverse)
-            self.input_dependent_reverse = _conversion_uses_input(
-                self.runtime_reverse
-            )
 
         if conversion_keys is None:
             if self.runtime_reverse is None and reverse:
                 self.sorted_kwargs["reverse"] = self.ensure_conversion(reverse)
-            if self.input_dependent_reverse:
-                self.number_of_input_uses = 1
             return
 
         if self.runtime_reverse is None:
@@ -376,37 +367,27 @@ class SortConversion(BaseConversion):
             )
             for desc_k, group in grouped
         ]
-        if self.input_dependent_reverse:
-            self.number_of_input_uses = 1
 
     def _compile_reverse(self, code_input, ctx):
         if self.runtime_reverse is None:
             return None, None
-        if not self.input_dependent_reverse:
-            rev_code = self.runtime_reverse.gen_code_and_update_ctx(
-                code_input, ctx
-            )
-            wrap_var = None
-        else:
-            var_data = self.gen_name(
-                "sort_data", ctx, _materialize_if_iterator
-            )
-            managers = ctx.get("current_reduce_manager")
-            if (
-                managers
-                and managers[-1].accepts_reducers
-                and self.runtime_reverse.contents & self.ContentTypes.REDUCER
-            ):
-                outer_code = managers[-1].resolve_loop_input(code_input)
-                with managers[-1].input_remap(var_data, outer_code):
-                    rev_code = self.runtime_reverse.gen_code_and_update_ctx(
-                        var_data, ctx
-                    )
-            else:
+        var_data = self.gen_name("sort_data", ctx, _materialize_if_iterator)
+        managers = ctx.get("current_reduce_manager")
+        if (
+            managers
+            and managers[-1].accepts_reducers
+            and self.runtime_reverse.contents & self.ContentTypes.REDUCER
+        ):
+            outer_code = managers[-1].resolve_loop_input(code_input)
+            with managers[-1].input_remap(var_data, outer_code):
                 rev_code = self.runtime_reverse.gen_code_and_update_ctx(
                     var_data, ctx
                 )
-            wrap_var = var_data if _has_free_var(rev_code, var_data) else None
+        else:
+            rev_code = self.runtime_reverse.gen_code_and_update_ctx(
+                var_data, ctx
+            )
+        wrap_var = var_data if _has_free_var(rev_code, var_data) else None
         if self.runs is not None:
             ctx["operator_index"] = index
             rev_code = f"bool(operator_index({rev_code}))"

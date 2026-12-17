@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 
 from convtools import conversion as c
-from convtools._base import BaseConversion, Namespace
+from convtools._base import Namespace
 
 
 def test_pipes_base():
@@ -170,9 +170,11 @@ def test_pipe_evaluates_producer_once():
 
     assert c.attr("value").pipe((c.this, c.this)).execute(_Counter()) == (1, 1)
 
-    hidden = c.if_multiple((False, 1), else_=2)
+    const_if_multiple = c.if_multiple((False, 1), else_=2)
     it = iter([3, 4, 5])
-    assert c.call_func(next, c.this).pipe((c.this, hidden)).execute(it) == (
+    assert c.call_func(next, c.this).pipe((c.this, const_if_multiple)).execute(
+        it
+    ) == (
         3,
         2,
     )
@@ -506,15 +508,29 @@ def test_method_conversion_ignores_input(conv, expected):
     assert conv.ignores_input() is expected
 
 
-def test_left_item_propagates_hidden_input_usage():
-    hidden = BaseConversion.ContentTypes.HIDDEN_INPUT_USAGE
-    assert c.LEFT.item("k").contents & hidden == 0
-    assert Namespace(c.LEFT.item("k"), {c.LEFT.name: True}).contents & hidden
+def test_left_item_namespace_ignores_input():
+    from convtools._base import DictComp
+
+    assert c.LEFT.item("k").ignores_input() is True
     assert (
-        Namespace(c.LEFT.item("k"), {c.LEFT.name: "left_item"}).contents
-        & hidden
-        == 0
+        Namespace(c.LEFT.item("k"), {c.LEFT.name: True}).ignores_input()
+        is False
     )
+    assert (
+        Namespace(c.LEFT.item("k"), {c.LEFT.name: "left_item"}).ignores_input()
+        is True
+    )
+
+    chained = c.naive([0]).iter(1).iter(c.this + 1).as_type(list)
+    assert chained.ignores_input() is True
+    agg = c.aggregate(c.ReduceFuncs.Array(c.this, initial=chained))
+    assert agg.execute([]) == [2]
+    assert agg.execute([5]) == [2, 5]
+
+    dict_comp = DictComp(c.this, c.this + 1, None, c.naive([1, 2]))
+    assert dict_comp.ignores_input() is True
+    assert dict_comp.execute(None) == {1: 2, 2: 3}
+    assert c.dict_comp(c.this, c.this + 1).ignores_input() is False
 
 
 def test_reducer_initial_input_arg_item():
@@ -547,7 +563,7 @@ def test_pipe_constant_results():
     ]
 
 
-def test_pipe_hidden_input_usage_once():
+def test_pipe_helper_ignoring_input_evaluates_left_once():
     calls = []
 
     def counting(value):

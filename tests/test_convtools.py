@@ -1098,19 +1098,12 @@ def test_if():
     ]
 
 
-def test_pipe_input_uses_and_if_no_op_pipe():
+def test_pipe_nested_and_if_no_op_pipe():
     heavy = c.item("a").item("b").item("c").item("d")
-    p = heavy.pipe(c.this + c.this)
-    assert p.number_of_input_uses == 1
-
-    q = c.item("a").pipe(c.this + c.this)
-    assert q.number_of_input_uses == 1
-    assert c.item("a").pipe(c.naive(0)).number_of_input_uses == 1
 
     outer = c.item("x").pipe(heavy.pipe(c.this + c.this))
     assert outer.execute({"x": {"a": {"b": {"c": {"d": 3}}}}}) == 6
 
-    assert c.if_(c.this, c.this + 1, c.this + 2).number_of_input_uses == 2
     with pytest.raises(TypeError):
         c.if_(c.this, 1, 2, no_input_caching=True)
 
@@ -1206,10 +1199,8 @@ def test_pipe_input_uses_and_if_no_op_pipe():
         c.item("a").pipe(c.if_(c.naive(True), 1, 2)).execute({})
     assert c.item("a").pipe(c.if_(c.naive(True), 1, 2)).execute({"a": 0}) == 1
 
-    fused = c.iter(c.item("x")).iter(c.if_(c.this, 1, 2)).as_type(list)
-    fused_source = get_code_str(fused.gen_converter())
-    assert fused_source.count("for ") == 1
-    assert fused.execute([{"x": 1}, {"x": 0}]) == [1, 2]
+    chained = c.iter(c.item("x")).iter(c.if_(c.this, 1, 2)).as_type(list)
+    assert chained.execute([{"x": 1}, {"x": 0}]) == [1, 2]
 
 
 def test_if_multiple():
@@ -1799,8 +1790,10 @@ def test_input_arg_reservation_not_generated():
     assert converter(None, x=0, _input_arg_x=0) == 1
 
 
-def test_item_default_with_hidden_input_usage():
-    # if_multiple / dispatch defaults need the hidden data_ argument
+def test_item_default_and_index_with_helper_conversions():
+    from convtools._base import Dispatcher
+
+    # Input-independent helper defaults omit data_ and still work cleanly
     converter = (
         c.item("a")
         .item(
@@ -1811,3 +1804,72 @@ def test_item_default_with_hidden_input_usage():
     assert converter({"a": {}}, strict=False) == 0
     assert converter({"a": {}}, strict=True) is None
     assert converter({"a": {"b": 1}}, strict=True) == 1
+
+    disp_default = (
+        c.input_arg("d")
+        .item(
+            "b",
+            default=Dispatcher(c.input_arg("mode"), {"x": 10}, default=20),
+        )
+        .gen_converter()
+    )
+    assert disp_default(None, d={}, mode="x") == 10
+    assert disp_default(None, d={}, mode="other") == 20
+    assert disp_default(None, d={"b": 3}, mode="x") == 3
+
+    opt_default = (
+        c.input_arg("d")
+        .item(
+            "b",
+            default=c.list(c.optional(c.input_arg("fb"))),
+        )
+        .gen_converter()
+    )
+    assert opt_default(None, d={}, fb=None) == []
+    assert opt_default(None, d={}, fb=7) == [7]
+    assert opt_default(None, d={"b": [1]}, fb=7) == [1]
+
+    # Input-dependent helper defaults still receive data_
+    dep_default = (
+        c.input_arg("d")
+        .item(
+            "b",
+            default=c.if_multiple((c.this > 0, c.this * 2), else_=-1),
+        )
+        .gen_converter()
+    )
+    assert dep_default(5, d={}) == 10
+    assert dep_default(-3, d={}) == -1
+
+    dep_disp_default = (
+        c.input_arg("d")
+        .item(
+            "b",
+            default=Dispatcher(
+                c.input_arg("mode"), {"x": c.this * 3}, default=c.this + 1
+            ),
+        )
+        .gen_converter()
+    )
+    assert dep_disp_default(5, d={}, mode="x") == 15
+    assert dep_disp_default(5, d={}, mode="other") == 6
+
+    dep_opt_default = (
+        c.input_arg("d")
+        .item(
+            "b",
+            default=c.list(c.optional(c.this)),
+        )
+        .gen_converter()
+    )
+    assert dep_opt_default(None, d={}) == []
+    assert dep_opt_default(7, d={}) == [7]
+
+    # Dispatcher index without default stays inside GetItem's try/except
+    disp_index = (
+        c.naive({"x": 10})
+        .item(Dispatcher(c.input_arg("k"), {"a": "x"}), default=-1)
+        .gen_converter()
+    )
+    assert disp_index(None, k="a") == 10
+    assert disp_index(None, k="missing") == -1

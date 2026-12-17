@@ -191,17 +191,13 @@ class BaseConversion(Generic[CT]):
         """Defines types of conversion content for bitmask calculations."""
 
         REDUCER = 1
-        AGGREGATION = 2
         NEW_LABEL = 4
-        ARG_USAGE = 8
         LABEL_USAGE = 16
         BREAKPOINT = 32
         FUNCTION_OF_INPUT = 64
         NONE_USAGE = 128
-        # renders code_input even though FUNCTION_OF_INPUT may be clear
-        HIDDEN_INPUT_USAGE = 256
-        # subtree contains an item/attr lookup or a comprehension; GetItem
-        # keeps such indexes/defaults inside its try/except
+        # subtree contains an item/attr lookup, comprehension, or Dispatcher;
+        # GetItem keeps such indexes inside its try/except
         LOOKUP_USAGE = 512
 
     self_content_type = ContentTypes.FUNCTION_OF_INPUT
@@ -225,7 +221,6 @@ class BaseConversion(Generic[CT]):
     def __init__(self):
         self._depends_on = {}
         self.contents = self.self_content_type
-        self.number_of_input_uses = 1 if self.contents & 64 else 0
 
     def __hash__(self):
         return id(self)
@@ -257,7 +252,6 @@ class BaseConversion(Generic[CT]):
                 if self.is_dependency_trackable(dep):
                     self._depends_on[dep] = dep
 
-            self.number_of_input_uses += arg.number_of_input_uses
             self.contents |= arg.contents
         return self
 
@@ -1528,7 +1522,6 @@ class BaseMethodConversion(BaseConversion):
         if self_conv is self._none:
             self.self_conv = self_conv
             self.contents |= self.ContentTypes.FUNCTION_OF_INPUT
-            self.number_of_input_uses = 1
         else:
             self.self_conv = self.ensure_conversion(self_conv)
 
@@ -1708,8 +1701,8 @@ class InputArg(BaseConversion):
 
     self_content_type = (
         BaseConversion.self_content_type
-        | BaseConversion.ContentTypes.ARG_USAGE
-    ) & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
+        & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
+    )
     trackable_dependency = True
     RESERVED_NAMES = frozenset(
         {
@@ -1787,15 +1780,11 @@ class Namespace(BaseConversion):
         super().__init__()
         self.name_to_code = name_to_code
         self.conversion = self.ensure_conversion(conversion)
-        uses_input = False
         for value in name_to_code.values():
             if value is True:
-                uses_input = True
+                self.contents |= self.ContentTypes.FUNCTION_OF_INPUT
             elif isinstance(value, BaseConversion):
-                uses_input = True
                 self.depends_on(value)
-        if uses_input:
-            self.contents |= self.ContentTypes.HIDDEN_INPUT_USAGE
 
     def gen_code_and_update_ctx(self, code_input, ctx):
         name_to_code = {}
@@ -1855,6 +1844,7 @@ class FunctionCtx:
         self.optimize_naive = optimize_naive
         self.naive_to_optimize = None
         self.rename_input_args = rename_input_args
+        self.prev_accepts_reducers = None
 
     def gen_function(self, name, code):
         return self.ctx[self.compile_n_return_name(name, code)]
@@ -1920,8 +1910,19 @@ class FunctionCtx:
         self.ctx[BaseConversion.INPUT_ARG_RENAMED_STACK].append(
             self.rename_input_args
         )
+        managers = self.ctx.get("current_reduce_manager")
+        if managers:
+            self.prev_accepts_reducers = (
+                managers[-1],
+                managers[-1].accepts_reducers,
+            )
+            managers[-1].accepts_reducers = False
 
     def __exit__(self, exc_type, exc_value, exc_traceback):
+        if self.prev_accepts_reducers is not None:
+            manager, accepts_reducers = self.prev_accepts_reducers
+            manager.accepts_reducers = accepts_reducers
+            self.prev_accepts_reducers = None
         self.ctx[BaseConversion.INPUT_ARG_RENAMED_STACK].pop()
         self.ctx[BaseConversion.NAIVE_TO_WARM_UP] = self.prev_names_to_warm_up
         return self.namespace_ctx.__exit__(exc_type, exc_value, exc_traceback)
@@ -2132,10 +2133,6 @@ class If(BaseConversion):
             if_true=if_true,
             if_false=if_false,
         )
-        conversion.number_of_input_uses = if_cond.number_of_input_uses + max(
-            if_true.number_of_input_uses,
-            if_false.number_of_input_uses,
-        )
 
         self.conversion = self.ensure_conversion(conversion)
 
@@ -2165,7 +2162,6 @@ class IfMultiple(BaseConversion):
     self_content_type = (
         BaseConversion.self_content_type
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
-        | BaseConversion.ContentTypes.HIDDEN_INPUT_USAGE
     )
 
     def __init__(self, *condition_to_value_pairs, else_):
@@ -2183,31 +2179,29 @@ class IfMultiple(BaseConversion):
         ]
         self.else_ = self.ensure_conversion(else_)
 
-        # ensure_conversion sums all uses (conditions + values + else), but
-        # for short-circuit evaluation, only one value branch executes.
-        # Adjust: replace sum(value_uses) with max(value_uses)
-        value_uses = [
-            v.number_of_input_uses for _, v in self.condition_to_value_pairs
-        ]
-        value_uses.append(self.else_.number_of_input_uses)
-        self.number_of_input_uses += max(value_uses) - sum(value_uses)
-
     def gen_code_and_update_ctx(self, code_input, ctx):
         code = Code()
         suffix = self.gen_random_suffix(ctx, "if_multiple")
         converter_name = f"if_multiple{suffix}"
+        uses_input = not self.ignores_input()
+        inner_code_input = "data_" if uses_input else "NOT_NEEDED_OR_BUG"
         function_ctx = self.as_function_ctx(ctx, optimize_naive=True)
-        function_ctx.add_arg("data_", This())
+        if uses_input:
+            function_ctx.add_arg("data_", This())
         with function_ctx:
             code.add_line("def placeholder", 1)
             for condition, value in self.condition_to_value_pairs:
                 condition_code = condition.gen_code_and_update_ctx(
-                    "data_", ctx
+                    inner_code_input, ctx
                 )
-                value_code = value.gen_code_and_update_ctx("data_", ctx)
+                value_code = value.gen_code_and_update_ctx(
+                    inner_code_input, ctx
+                )
                 code.add_line(f"if {condition_code}:", 1)
                 code.add_line(f"return {value_code}", -1)
-            else_code = self.else_.gen_code_and_update_ctx("data_", ctx)
+            else_code = self.else_.gen_code_and_update_ctx(
+                inner_code_input, ctx
+            )
             code.add_line(f"return {else_code}", -1)
 
             code.lines_info[0] = (
@@ -2373,25 +2367,13 @@ class GetItem(BaseMethodConversion):
         simple_mask = (
             self.ContentTypes.FUNCTION_OF_INPUT
             | self.ContentTypes.LOOKUP_USAGE
-            | self.ContentTypes.HIDDEN_INPUT_USAGE
         )
         self.indexes_are_simple = not any(
             index.contents & simple_mask for index in self.indexes
         )
-        self.default_is_simple = (
-            self.default is None or self.default.contents & simple_mask == 0
-        )
         self.hardcoded_version = self.get_hardcoded_version()
         if self.hardcoded_version is not None:
             self.contents = self.hardcoded_version.contents
-        elif self.default is not None and (
-            not self.indexes_are_simple or not self.default_is_simple
-        ):
-            # When self_ is distinct from data_, the helper's data_ argument
-            # is an extra input use.
-            self.contents |= self.ContentTypes.HIDDEN_INPUT_USAGE
-            if self.self_conv is not self._none:
-                self.number_of_input_uses += 1
 
     def get_hardcoded_version(self):
         if not self.indexes:
@@ -2404,7 +2386,7 @@ class GetItem(BaseMethodConversion):
         ):
             return
 
-        if self.indexes_are_simple and self.default_is_simple:
+        if self.indexes_are_simple:
 
             if isinstance(
                 self.default, (NaiveConversion, InputArg, EscapedString)
@@ -2454,16 +2436,25 @@ class GetItem(BaseMethodConversion):
             return code_output
 
         function_ctx = self.as_function_ctx(ctx, optimize_naive=True)
+        uses_input = (
+            code_self == code_input
+            or any(
+                index.contents & self.ContentTypes.FUNCTION_OF_INPUT
+                for index in self.indexes
+            )
+            or bool(
+                self.default.contents & self.ContentTypes.FUNCTION_OF_INPUT
+            )
+        )
+        inner_code_input = "data_" if uses_input else "NOT_NEEDED_OR_BUG"
         with function_ctx:
             # default
-            default_code = self.default.gen_code_and_update_ctx("data_", ctx)
+            default_code = self.default.gen_code_and_update_ctx(
+                inner_code_input, ctx
+            )
 
             # data_
-            if (
-                code_self == code_input
-                or not self.indexes_are_simple
-                or not self.default_is_simple
-            ):
+            if uses_input:
                 function_ctx.add_arg("data_", This())
 
             # self_
@@ -2481,10 +2472,10 @@ class GetItem(BaseMethodConversion):
                     code_output = self.wrap_path_item(code_output, var_index)
 
             else:
-                for _, index in enumerate(self.indexes):
+                for index in self.indexes:
                     code_output = self.wrap_path_item(
                         code_output,
-                        index.gen_code_and_update_ctx("data_", ctx),
+                        index.gen_code_and_update_ctx(inner_code_input, ctx),
                     )
 
             converter_name = self.gen_random_name(self.prefix, ctx)
@@ -2594,16 +2585,6 @@ def ApplyFunc(  # pylint:disable=invalid-name
     return InlineExpr("{}()").pass_args(func)
 
 
-def _conversion_uses_input(conversion) -> bool:
-    return isinstance(conversion, BaseConversion) and bool(
-        conversion.contents
-        & (
-            BaseConversion.ContentTypes.FUNCTION_OF_INPUT
-            | BaseConversion.ContentTypes.HIDDEN_INPUT_USAGE
-        )
-    )
-
-
 class BaseComp(BaseMethodConversion):
     """Base non-dict comprehension."""
 
@@ -2634,11 +2615,11 @@ class BaseComp(BaseMethodConversion):
             if (where is None or where is _none)
             else self.ensure_conversion(where)
         )
-        self_conv = self.self_conv
-        self.number_of_input_uses = (
-            1
-            if isinstance(self_conv, _None)
-            else self_conv.number_of_input_uses
+        mask = self.ContentTypes.FUNCTION_OF_INPUT
+        self.contents = (self.contents & ~mask) | (
+            mask
+            if isinstance(self.self_conv, _None)
+            else (self.self_conv.contents & mask)
         )
 
     def get_item_n_param_codes(self, ctx):
@@ -2672,16 +2653,9 @@ class GeneratorComp(BaseComp):
     def iter(self, element_conv, *, where=None) -> "BaseConversion":
         where = _none if (where is None or where is _none) else where
         element_conv = ensure_conversion(element_conv)
-        is_callable_naive = isinstance(
-            element_conv, NaiveConversion
-        ) and callable(element_conv.value)
-
-        cannot_consume = self.generator_item is not This and (
-            where is not _none
-            or element_conv.number_of_input_uses >= 2
-            or is_callable_naive
-        )
-        if cannot_consume:
+        if element_conv is This and where is _none:
+            return self
+        if self.generator_item is not This:
             return super().iter(element_conv, where=where)
 
         where_conditions = []
@@ -2690,15 +2664,8 @@ class GeneratorComp(BaseComp):
         if where is not _none:
             where_conditions.append(where)
 
-        if element_conv is This:
-            new_item = self.generator_item
-        elif self.generator_item is This:
-            new_item = element_conv
-        else:
-            new_item = self.generator_item.pipe(element_conv)
-
         return GeneratorComp(
-            new_item,
+            element_conv,
             And(*where_conditions) if where_conditions else _none,
             self.self_conv,
         )
@@ -2767,11 +2734,6 @@ class ListComp(BaseComp):
             return self
         return self.to_iter().as_type(callable_)
 
-    def sort(self, key=None, reverse=False) -> "BaseConversion":
-        if _conversion_uses_input(reverse):
-            return super().sort(key, reverse)
-        return self.to_iter().sort(key, reverse)
-
 
 class TupleComp(BaseComp):
     """Generates python tuple comprehension code."""
@@ -2800,12 +2762,7 @@ class TupleComp(BaseComp):
         return self.to_iter().as_type(callable_)
 
     def sort(self, key=None, reverse=False) -> "BaseConversion":
-        target = self if _conversion_uses_input(reverse) else self.to_iter()
-        return target.pipe(
-            convtools_ordering.SortConversion(
-                key=key, reverse=reverse
-            ).as_type(tuple)
-        )
+        return super().sort(key=key, reverse=reverse).as_type(tuple)
 
 
 class DictComp(BaseMethodConversion):
@@ -2836,11 +2793,11 @@ class DictComp(BaseMethodConversion):
             if (where is None or where is _none)
             else self.ensure_conversion(where)
         )
-        self_conv = self.self_conv
-        self.number_of_input_uses = (
-            1
-            if isinstance(self_conv, _None)
-            else self_conv.number_of_input_uses
+        mask = self.ContentTypes.FUNCTION_OF_INPUT
+        self.contents = (self.contents & ~mask) | (
+            mask
+            if isinstance(self.self_conv, _None)
+            else (self.self_conv.contents & mask)
         )
 
     def get_iterable_code(self, code_input, ctx):
@@ -2935,11 +2892,13 @@ class BaseCollectionConversion(BaseConversion):
         return var, 1
 
     def gen_optional_items_generator_code(self, code_input, ctx):
-        inner_code_input = "data_"
+        uses_input = not self.ignores_input()
+        inner_code_input = "data_" if uses_input else "NOT_NEEDED_OR_BUG"
         code = Code()
         converter_name = self.gen_random_name("optional_items_generator", ctx)
         function_ctx = self.as_function_ctx(ctx, optimize_naive=True)
-        function_ctx.add_arg("data_", This())
+        if uses_input:
+            function_ctx.add_arg("data_", This())
         with function_ctx:
             code.add_line("def placeholder", 1)
 
@@ -3026,6 +2985,10 @@ class OptionalCollectionItem(BaseConversion):
     """Make collection item optional, so it conditionally disappears."""
 
     valid_pipe_output = False
+    self_content_type = (
+        BaseConversion.self_content_type
+        & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
+    )
 
     conversion: BaseConversion
     condition: Optional[BaseConversion]
@@ -3327,7 +3290,7 @@ class Dispatcher(BaseConversion):
     self_content_type = (
         BaseConversion.self_content_type
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
-        | BaseConversion.ContentTypes.HIDDEN_INPUT_USAGE
+        | BaseConversion.ContentTypes.LOOKUP_USAGE
     )
 
     def __init__(
@@ -3344,13 +3307,14 @@ class Dispatcher(BaseConversion):
         self.default_conversion = (
             None if default is _none else self.ensure_conversion(default)
         )
-        self.number_of_input_uses = 2
 
     def gen_code_and_update_ctx(self, code_input, ctx):
-        var_input = "data_"
+        uses_input = not self.ignores_input()
+        var_input = "data_" if uses_input else "NOT_NEEDED_OR_BUG"
 
         function_ctx = self.as_function_ctx(ctx, optimize_naive=True)
-        function_ctx.add_arg(var_input, This())
+        if uses_input:
+            function_ctx.add_arg(var_input, This())
         with function_ctx:
             key_to_func = {}
             for key, then_conversion in self.key_to_conversion.items():
@@ -3495,17 +3459,13 @@ class PipeConversion(BaseConversion):
         self.where = self.ensure_conversion(where)
         self.ensure_conversion(self.input_args_container)
 
-        self.number_of_input_uses = what.number_of_input_uses
         self.base_type_to_cast = (
             self.what.base_type_to_cast
             if self.where is This
             else self.where.base_type_to_cast
         )
 
-        mask = (
-            self.ContentTypes.FUNCTION_OF_INPUT
-            | self.ContentTypes.HIDDEN_INPUT_USAGE
-        )
+        mask = self.ContentTypes.FUNCTION_OF_INPUT
         self.contents = (self.contents & ~mask) | (what.contents & mask)
 
         if self.label_input or self.label_output:
