@@ -5,6 +5,7 @@ import builtins
 import re
 import string
 import sys
+import unicodedata
 from collections import deque
 from contextlib import ExitStack, contextmanager
 from copy import copy
@@ -31,6 +32,7 @@ from typing import (
 )
 from typing import cast as type_cast
 
+from ._ast import try_inline_pipe
 from ._utils import (
     BaseCtx,
     BaseOptions,
@@ -147,9 +149,9 @@ def ensure_conversion(
     if isinstance(conversion, set):
         return Set_(*conversion)
     if isinstance(conversion, slice):
-        return InlineExpr("slice({}, {}, {})").pass_args(
-            conversion.start, conversion.stop, conversion.step
-        )
+        return InlineExpr(
+            "slice({}, {}, {})", _allow_pipe_inlining=True
+        ).pass_args(conversion.start, conversion.stop, conversion.step)
     return NaiveConversion(conversion)
 
 
@@ -292,7 +294,10 @@ class BaseConversion(Generic[CT]):
         generated_names = ctx[self.GENERATED_NAMES]
         reserved = ctx[self.INPUT_ARG_RENAME_MAP]
         signature_names = ctx[self.SIGNATURE_PARAM_NAMES]
-        name = prefix if prefix.startswith("_") else f"_{prefix}"
+        outer_param_nfkc = ctx[self.OUTER_PARAM_NFKC]
+        name = unicodedata.normalize(
+            "NFKC", prefix if prefix.startswith("_") else f"_{prefix}"
+        )
         for _ in range(10):
             if _:
                 if name == "_":
@@ -304,7 +309,10 @@ class BaseConversion(Generic[CT]):
                 name not in generated_names
                 and name not in reserved
                 and name not in signature_names
+                and name not in outer_param_nfkc
                 and name not in self.FIXED_CTX_NAMES
+                and name != "__debug__"
+                and not iskeyword(name)
             ):
                 generated_names.add(name)
                 return name
@@ -484,6 +492,8 @@ class BaseConversion(Generic[CT]):
     INPUT_ARG_RENAME_MAP = "_input_arg_rename_map"
     INPUT_ARG_RENAMED_STACK = "_input_arg_renamed_stack"
     SIGNATURE_PARAM_NAMES = "_signature_param_names"
+    OUTER_PARAM_NFKC = "_outer_param_nfkc"
+    PIPE_INLINING_DISABLED = "_pipe_inlining_disabled"
     # Any literal key written into ctx must be listed here, including names
     # generated code assigns at run time; names produced by gen_random_name
     # are exempt. The strict test dict enforces it.
@@ -501,6 +511,8 @@ class BaseConversion(Generic[CT]):
             INPUT_ARG_RENAME_MAP,
             INPUT_ARG_RENAMED_STACK,
             SIGNATURE_PARAM_NAMES,
+            OUTER_PARAM_NFKC,
+            PIPE_INLINING_DISABLED,
             "__convtools__code_storage",
             "__exceptions_to_dump_sources",
             "__builtins__",
@@ -540,6 +552,8 @@ class BaseConversion(Generic[CT]):
         ctx[cls.INPUT_ARG_RENAME_MAP] = {}
         ctx[cls.INPUT_ARG_RENAMED_STACK] = []
         ctx[cls.SIGNATURE_PARAM_NAMES] = set()
+        ctx[cls.OUTER_PARAM_NFKC] = frozenset()
+        ctx[cls.PIPE_INLINING_DISABLED] = 0
         ctx["__convtools__code_storage"] = CodeStorage()
         ctx["__exceptions_to_dump_sources"] = cls.exceptions_to_dump_sources
         return ctx
@@ -635,6 +649,11 @@ class BaseConversion(Generic[CT]):
                             'c.input_arg("cls") requires '
                             "gen_converter(class_method=True)"
                         )
+            outer_param_names = set(input_arg_rename_map) | signature_names
+            ctx[self.OUTER_PARAM_NFKC] = frozenset(
+                unicodedata.normalize("NFKC", name)
+                for name in outer_param_names
+            )
             for name in input_arg_rename_map:
                 input_arg_rename_map[name] = self.gen_random_name(
                     f"_input_arg_{name}", ctx
@@ -642,7 +661,7 @@ class BaseConversion(Generic[CT]):
 
             delegate = any(
                 hasattr(builtins, name) or name in self.FIXED_CTX_NAMES
-                for name in set(input_arg_rename_map) | signature_names
+                for name in outer_param_names
             )
 
             if signature is not None:
@@ -756,6 +775,8 @@ class BaseConversion(Generic[CT]):
             del ctx[self.INPUT_ARG_RENAME_MAP]
             del ctx[self.INPUT_ARG_RENAMED_STACK]
             del ctx[self.SIGNATURE_PARAM_NAMES]
+            del ctx[self.OUTER_PARAM_NFKC]
+            del ctx[self.PIPE_INLINING_DISABLED]
 
             if debug or (self.contents & self.ContentTypes.BREAKPOINT):
                 ctx["__convtools__code_storage"].dump_sources()
@@ -939,26 +960,34 @@ class BaseConversion(Generic[CT]):
         return self.and_(b)
 
     def not_(self) -> "InlineExpr":
-        return InlineExpr("not {0}").pass_args(self)
+        return InlineExpr("not {0}", _allow_pipe_inlining=True).pass_args(self)
 
     def __invert__(self) -> "InlineExpr":
         return self.not_()
 
     def is_(self, arg) -> "InlineExpr":
-        return InlineExpr("{0} is {1}").pass_args(self, arg)
+        return InlineExpr("{0} is {1}", _allow_pipe_inlining=True).pass_args(
+            self, arg
+        )
 
     def is_not(self, arg) -> "InlineExpr":
-        return InlineExpr("{0} is not {1}").pass_args(self, arg)
+        return InlineExpr(
+            "{0} is not {1}", _allow_pipe_inlining=True
+        ).pass_args(self, arg)
 
     def in_(self, arg) -> "BaseConversion":
         # Use global ensure_conversion to avoid modifying self.contents
         arg = ensure_conversion(arg)
-        return InlineExpr("{0} in {1}").pass_args(self, arg)
+        return InlineExpr("{0} in {1}", _allow_pipe_inlining=True).pass_args(
+            self, arg
+        )
 
     def not_in(self, arg) -> "BaseConversion":
         # Use global ensure_conversion to avoid modifying self.contents
         arg = ensure_conversion(arg)
-        return InlineExpr("{0} not in {1}").pass_args(self, arg)
+        return InlineExpr(
+            "{0} not in {1}", _allow_pipe_inlining=True
+        ).pass_args(self, arg)
 
     def eq(self, b, *args) -> "Eq":
         return Eq(self, b, *args)
@@ -970,79 +999,103 @@ class BaseConversion(Generic[CT]):
         return self != b
 
     def __ne__(self, b) -> "InlineExpr":  # type: ignore
-        return InlineExpr("{0} != {1}").pass_args(self, b)
+        return InlineExpr("{0} != {1}", _allow_pipe_inlining=True).pass_args(
+            self, b
+        )
 
     def gt(self, b) -> "InlineExpr":
         return self > b
 
     def __gt__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} > {1}").pass_args(self, b)
+        return InlineExpr("{0} > {1}", _allow_pipe_inlining=True).pass_args(
+            self, b
+        )
 
     def gte(self, b) -> "InlineExpr":
         return self >= b
 
     def __ge__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} >= {1}").pass_args(self, b)
+        return InlineExpr("{0} >= {1}", _allow_pipe_inlining=True).pass_args(
+            self, b
+        )
 
     def lt(self, b) -> "InlineExpr":
         return self < b
 
     def __lt__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} < {1}").pass_args(self, b)
+        return InlineExpr("{0} < {1}", _allow_pipe_inlining=True).pass_args(
+            self, b
+        )
 
     def lte(self, b) -> "InlineExpr":
         return self <= b
 
     def __le__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} <= {1}").pass_args(self, b)
+        return InlineExpr("{0} <= {1}", _allow_pipe_inlining=True).pass_args(
+            self, b
+        )
 
     def neg(self) -> "InlineExpr":
         return -self
 
     def __neg__(self) -> "InlineExpr":
-        return InlineExpr("-{0}").pass_args(self)
+        return InlineExpr("-{0}", _allow_pipe_inlining=True).pass_args(self)
 
     def add(self, b) -> "InlineExpr":
         return self + b
 
     def __add__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} + {1}").pass_args(self, b)
+        return InlineExpr("{0} + {1}", _allow_pipe_inlining=True).pass_args(
+            self, b
+        )
 
     def mul(self, b) -> "InlineExpr":
         return self * b
 
     def __mul__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} * {1}").pass_args(self, b)
+        return InlineExpr("{0} * {1}", _allow_pipe_inlining=True).pass_args(
+            self, b
+        )
 
     def pow(self, b) -> "InlineExpr":
         return self**b
 
     def __pow__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} ** {1}").pass_args(self, b)
+        return InlineExpr("{0} ** {1}", _allow_pipe_inlining=True).pass_args(
+            self, b
+        )
 
     def sub(self, b) -> "InlineExpr":
         return self - b
 
     def __sub__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} - {1}").pass_args(self, b)
+        return InlineExpr("{0} - {1}", _allow_pipe_inlining=True).pass_args(
+            self, b
+        )
 
     def div(self, b) -> "InlineExpr":
         return self / b
 
     def __truediv__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} / {1}").pass_args(self, b)
+        return InlineExpr("{0} / {1}", _allow_pipe_inlining=True).pass_args(
+            self, b
+        )
 
     def mod(self, b) -> "InlineExpr":
         return self % b
 
     def __mod__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} % {1}").pass_args(self, b)
+        return InlineExpr("{0} % {1}", _allow_pipe_inlining=True).pass_args(
+            self, b
+        )
 
     def floor_div(self, b) -> "InlineExpr":
         return self // b
 
     def __floordiv__(self, b) -> "InlineExpr":
-        return InlineExpr("{0} // {1}").pass_args(self, b)
+        return InlineExpr("{0} // {1}", _allow_pipe_inlining=True).pass_args(
+            self, b
+        )
 
     def len(self) -> "BaseConversion":
         """Shortcut for CallFunc(len, self)."""
@@ -1424,7 +1477,9 @@ class BaseConversion(Generic[CT]):
         if fmt == "%Y-%m-%d":
             return self.pipe(
                 If(
-                    InlineExpr("type({}) is {}").pass_args(This, date),
+                    InlineExpr(
+                        "type({}) is {}", _allow_pipe_inlining=True
+                    ).pass_args(This, date),
                     This.call_method("isoformat"),
                     If(
                         CallFunc(isinstance, This, datetime),
@@ -2127,7 +2182,8 @@ class If(BaseConversion):
             this if if_false is self._none else ensure_conversion(if_false)
         )
         conversion = InlineExpr(
-            "({if_true} if {if_cond} else {if_false})"
+            "({if_true} if {if_cond} else {if_false})",
+            _allow_pipe_inlining=True,
         ).pass_args(
             if_cond=if_cond,
             if_true=if_true,
@@ -2248,7 +2304,9 @@ class InlineExpr(BaseConversion):
         & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
     )
 
-    def __init__(self, code_str, args=None, kwargs=None):
+    def __init__(
+        self, code_str, args=None, kwargs=None, *, _allow_pipe_inlining=False
+    ):
         """Initialize InlineExpr.
 
         Args:
@@ -2261,6 +2319,12 @@ class InlineExpr(BaseConversion):
         """
         super().__init__()
         self.code_str = code_str
+        # Design decision: raw user c.inline_expr(...) templates can introduce
+        # enclosing comprehension binders or Python 3.6-3.11 f-string quote
+        # constraints invisible to PipeConversion's local AST verifier, so
+        # pipe inlining is disabled while rendering their arguments unless
+        # opted in by convtools' own operator/conditional/slice/apply builders.
+        self._allow_pipe_inlining = _allow_pipe_inlining
         self.args = (
             [self.ensure_conversion(arg) for arg in args] if args else []
         )
@@ -2291,7 +2355,12 @@ class InlineExpr(BaseConversion):
                 "cannot rebind via pass_args "
                 "(use a fresh inline_expr template instead)"
             )
-        return InlineExpr(self.code_str, args, kwargs)
+        return InlineExpr(
+            self.code_str,
+            args,
+            kwargs,
+            _allow_pipe_inlining=self._allow_pipe_inlining,
+        )
 
     def gen_code_and_update_ctx(self, code_input, ctx):
         # Design decision: InlineExpr is intentionally unhygienic str.format
@@ -2299,16 +2368,23 @@ class InlineExpr(BaseConversion):
         # them in a helper function (which would defeat its zero-call-overhead
         # purpose). User code that binds generated internal locals (e.g.
         # data_, row_, _i, _pipe_val) can shadow substituted args.
-        code = self.code_str.format(
-            *(
-                arg.gen_code_and_update_ctx(code_input, ctx)
-                for arg in self.args
-            ),
-            **{
-                k: v.gen_code_and_update_ctx(code_input, ctx)
-                for k, v in self.kwargs.items()
-            },
-        )
+        disable_inlining = not self._allow_pipe_inlining
+        if disable_inlining:
+            ctx[self.PIPE_INLINING_DISABLED] += 1
+        try:
+            code = self.code_str.format(
+                *(
+                    arg.gen_code_and_update_ctx(code_input, ctx)
+                    for arg in self.args
+                ),
+                **{
+                    k: v.gen_code_and_update_ctx(code_input, ctx)
+                    for k, v in self.kwargs.items()
+                },
+            )
+        finally:
+            if disable_inlining:
+                ctx[self.PIPE_INLINING_DISABLED] -= 1
         return f"({code})"
 
 
@@ -2583,11 +2659,17 @@ def ApplyFunc(  # pylint:disable=invalid-name
     """Shortcut to `c.naive(func).apply(args, kwargs)`."""
     if args:
         if kwargs:
-            return InlineExpr("{}(*{}, **{})").pass_args(func, args, kwargs)
-        return InlineExpr("{}(*{})").pass_args(func, args)
+            return InlineExpr(
+                "{}(*{}, **{})", _allow_pipe_inlining=True
+            ).pass_args(func, args, kwargs)
+        return InlineExpr("{}(*{})", _allow_pipe_inlining=True).pass_args(
+            func, args
+        )
     if kwargs:
-        return InlineExpr("{}(**{})").pass_args(func, kwargs)
-    return InlineExpr("{}()").pass_args(func)
+        return InlineExpr("{}(**{})", _allow_pipe_inlining=True).pass_args(
+            func, kwargs
+        )
+    return InlineExpr("{}()", _allow_pipe_inlining=True).pass_args(func)
 
 
 @contextmanager
@@ -3513,6 +3595,87 @@ class PipeConversion(BaseConversion):
             "unexpected label_input type", type(label_arg), label_arg
         )
 
+    def _try_inline(self, what_code, where_code, var_input, function_ctx, ctx):
+        stack = ctx[self.INPUT_ARG_RENAMED_STACK]
+        if not stack or not isinstance(what_code, str):
+            return None
+        renamed = stack[-1]
+        shadowed_outer_nfkc = (
+            frozenset() if renamed else ctx[self.OUTER_PARAM_NFKC]
+        )
+
+        subst_map: Dict[str, str] = {}
+        pure_local_names: Set[str] = set()
+        for def_name, arg_conv in zip(
+            function_ctx.args_as_def_names, function_ctx.args_to_pass
+        ):
+            raw_conv = (
+                arg_conv.conversion
+                if isinstance(arg_conv, NamespaceControlledUnit)
+                else arg_conv
+            )
+            raw_type = type(raw_conv)
+            if raw_type is InputArg:
+                outer_name = raw_conv.gen_code_and_update_ctx(None, ctx)
+                if (
+                    unicodedata.normalize("NFKC", def_name) != def_name
+                    or unicodedata.normalize("NFKC", outer_name) != outer_name
+                ):
+                    return None
+                if def_name != outer_name:
+                    subst_map[def_name] = outer_name
+                pure_local_names.add(def_name)
+            elif (
+                def_name in ("_none", LabelConversion.labels_code_name)
+                and raw_type is EscapedString
+            ):
+                if def_name in shadowed_outer_nfkc:
+                    return None
+                pure_local_names.add(def_name)
+            else:
+                return None
+
+        naive_to_opt = function_ctx.naive_to_optimize
+        if naive_to_opt:
+            for name in naive_to_opt:
+                if (
+                    unicodedata.normalize("NFKC", name) != name
+                    or name in shadowed_outer_nfkc
+                ):
+                    return None
+            pure_local_names.update(naive_to_opt)
+
+        # Exact type checks so custom subclasses cannot bypass inlining guards.
+        what_type = type(self.what)
+        is_bound_local = (
+            what_type is ThisConversion
+            and what_code.isidentifier()
+            and not iskeyword(what_code)
+            and unicodedata.normalize("NFKC", what_code) == what_code
+            and (
+                what_code != "data_"
+                or "data_" in ctx[self.SIGNATURE_PARAM_NAMES]
+            )
+        ) or (
+            what_type is InputArg
+            and unicodedata.normalize("NFKC", what_code) == what_code
+        )
+
+        return try_inline_pipe(
+            what_code=what_code,
+            where_code=where_code,
+            var_input=var_input,
+            is_bound_local=is_bound_local,
+            subst_map=subst_map,
+            pure_local_names=frozenset(pure_local_names),
+            naive_keys=ctx["__naive_values__"],
+            helper_names=ctx["__convtools__code_storage"].converter_names,
+            builtin_names=(
+                NaiveConversion._builtin_dict  # pylint: disable=protected-access
+            ),
+            shadowed_outer_nfkc=shadowed_outer_nfkc,
+        )
+
     def gen_code_and_update_ctx(self, code_input, ctx):
         managers = ctx.get("current_reduce_manager")
         if (
@@ -3539,22 +3702,71 @@ class PipeConversion(BaseConversion):
             with manager.pipe_loop_input(var_pipe, loop_what):
                 return self.where.gen_code_and_update_ctx(what_code, ctx)
 
-        suffix = self.gen_random_suffix(ctx, "pipe")
-        converter_name = f"pipe{suffix}"
+        # Design decision (pipe inlining compatibility boundary):
+        # Single-render AST verification may inline unlabeled pipes outside
+        # ReduceManager / raw InlineExpr scopes, omitting the pipe_* frame
+        # (including its extra reference to the intermediate value observable
+        # via weakref/__del__), folding separately compiled immutable literals,
+        # allowing Python's direct boolean compilation in `if` tests, and
+        # assuming Python builtins are not monkeypatched mid-converter. Normal
+        # Python evaluation count/order, exception boundaries, deferred
+        # closure/generator lifetimes, and Namespace/ColumnScope/ReduceManager
+        # semantics are strictly preserved, falling back to `def pipe*` when
+        # safety is not positively proven.
         var_result = "result_"
         var_input = "input_"
+        outer_naive = ctx[self.NAIVE_TO_WARM_UP]
+        has_labels = bool(self.label_input or self.label_output)
 
-        function_ctx = self.input_args_container.as_function_ctx(ctx)
+        function_ctx = self.input_args_container.as_function_ctx(
+            ctx,
+            optimize_naive=has_labels or outer_naive is not None,
+        )
 
         what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
-        with function_ctx:
-            where_code = self.where.gen_code_and_update_ctx(var_input, ctx)
+
+        if not has_labels:
+            with function_ctx:
+                where_code = self.where.gen_code_and_update_ctx(var_input, ctx)
+
+            if (
+                not managers
+                and not ctx[self.PIPE_INLINING_DISABLED]
+                and not (self.where.contents & self.ContentTypes.REDUCER)
+            ):
+                inlined = self._try_inline(
+                    what_code, where_code, var_input, function_ctx, ctx
+                )
+                if inlined is not None:
+                    if outer_naive is not None and (
+                        function_ctx.naive_to_optimize
+                    ):
+                        outer_naive.update(function_ctx.naive_to_optimize)
+                    return inlined
+
+            suffix = self.gen_random_suffix(ctx, "pipe")
+            converter_name = f"pipe{suffix}"
             function_ctx.add_arg(var_input, EscapedString(what_code))
             code = Code()
             code.add_line(
                 f"def {converter_name}({function_ctx.get_def_all_args_code()}):",
                 1,
             )
+            code.add_line(f"return {where_code}", -1)
+            conversion = function_ctx.gen_conversion(
+                converter_name, code.to_string(0)
+            )
+            return function_ctx.call_with_all_args(
+                conversion
+            ).gen_code_and_update_ctx(None, ctx)
+
+        suffix = self.gen_random_suffix(ctx, "pipe")
+        converter_name = f"pipe{suffix}"
+        with function_ctx:
+            where_code = self.where.gen_code_and_update_ctx(var_input, ctx)
+            function_ctx.add_arg(var_input, EscapedString(what_code))
+            code = Code()
+            code.add_line("def placeholder", 1)
             for labels, source in (
                 (self.label_input, var_input),
                 (self.label_output, var_result),
@@ -3573,6 +3785,10 @@ class PipeConversion(BaseConversion):
                         0,
                     )
             code.add_line(f"return {where_code}", -1)
+            code.lines_info[0] = (
+                0,
+                f"def {converter_name}({function_ctx.get_def_all_args_code()}):",
+            )
 
             conversion = function_ctx.gen_conversion(
                 converter_name, code.to_string(0)

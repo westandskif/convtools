@@ -699,3 +699,595 @@ def test_iter_fusion_preserves_callable_values():
     assert c.iter(c.this + 1).iter(c.this.pipe(str)).as_type(list).execute(
         [1, 2]
     ) == ["2", "3"]
+
+
+def _get_generated_sources(converter):
+    storage = converter.__globals__["__convtools__code_storage"]
+    return {
+        piece.converter_name: "".join(piece.code_parts)
+        for piece in storage.key_to_code_piece.values()
+    }
+
+
+def _gen_reference_converter(conv, monkeypatch, **kwargs):
+    from convtools._base import BaseConversion, PipeConversion
+
+    orig_as_func_ctx = BaseConversion.as_function_ctx
+
+    def _disabled_inline(*_args, **_kwargs):
+        return None
+
+    def _no_pipe_warming(self, ctx, *args, **kw):
+        if kw.get("optimize_naive"):
+            kw["optimize_naive"] = False
+        return orig_as_func_ctx(self, ctx, *args, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(PipeConversion, "_try_inline", _disabled_inline)
+        mp.setattr(BaseConversion, "as_function_ctx", _no_pipe_warming)
+        return conv.gen_converter(**kwargs)
+
+
+def test_pipe_inlining_rule1_equivalence_and_elision(monkeypatch):
+    class Obj:
+        def __init__(self, x):
+            self.x = x
+
+    cases = [
+        (c.item("a").pipe(c.this), {"a": 1}, {}, 1),
+        (c.item("a").pipe(c.item("b")), {"a": {"b": 7}}, {}, 7),
+        (c.item("a").pipe(c.item(slice(0, 2))), {"a": [1, 2, 3]}, {}, [1, 2]),
+        (
+            c.item("a").pipe(c.item(c.input_arg("k"))),
+            {"a": {"z": 9}},
+            {"k": "z"},
+            9,
+        ),
+        (c.item("a").pipe(c.attr("x")), {"a": Obj(5)}, {}, 5),
+        (c.item("a").pipe(-c.this), {"a": 4}, {}, -4),
+        (c.item("a").pipe(c.this + 1), {"a": 4}, {}, 5),
+        (c.item("a").pipe(c.naive(1) + c.this), {"a": 4}, {}, 5),
+        (
+            c.item("a").pipe(c.this + c.input_arg("k")),
+            {"a": 4},
+            {"k": 3},
+            7,
+        ),
+        (c.item("a").pipe(c.this > 0), {"a": 4}, {}, True),
+        (c.item("a").pipe(c.this.is_(None)), {"a": None}, {}, True),
+        (
+            c.item("a").pipe(str.strip).pipe(int),
+            {"a": " 42 "},
+            {},
+            42,
+        ),
+        (
+            c.item("a").pipe(c.this.call_method("strip")),
+            {"a": " hi "},
+            {},
+            "hi",
+        ),
+        (
+            c.item("a").pipe(c.this.call_method("split", ",")),
+            {"a": "a,b"},
+            {},
+            ["a", "b"],
+        ),
+        (
+            c.item("a").pipe(c.item("b", default=0)),
+            {"a": {}},
+            {},
+            0,
+        ),
+        (
+            c.item("a").pipe(c.try_(c.item("b")).except_(KeyError, -1)),
+            {"a": {}},
+            {},
+            -1,
+        ),
+        (
+            c.item("a").pipe(c.list_comp(c.this + 1)),
+            {"a": [1, 2]},
+            {},
+            [2, 3],
+        ),
+        (
+            c.item("a").pipe(c.iter(c.this + c.input_arg("k"))).as_type(list),
+            {"a": [1, 2]},
+            {"k": 10},
+            [11, 12],
+        ),
+        (
+            c.item("a").pipe(c.dict_comp(c.item(0), c.item(1))),
+            {"a": [("k", 1)]},
+            {},
+            {"k": 1},
+        ),
+        (
+            c.list_comp(
+                {
+                    "id": c.item(0).pipe(str),
+                    "val": c.item(1).pipe(str.strip).pipe(int),
+                }
+            ),
+            [(1, " 10 "), (2, " 20 ")],
+            {},
+            [{"id": "1", "val": 10}, {"id": "2", "val": 20}],
+        ),
+    ]
+
+    for conv, data, kwargs, expected in cases:
+        inlined_fn = conv.gen_converter()
+        ref_fn = _gen_reference_converter(conv, monkeypatch)
+        assert inlined_fn(data, **kwargs) == expected
+        assert ref_fn(data, **kwargs) == expected
+        sources = _get_generated_sources(inlined_fn)
+        assert not any(name.startswith("pipe") for name in sources), sources
+
+    # Producer exception must stay outside Try / GetItem default handler.
+    for conv in (
+        c.item("a").pipe(c.item("b", default=0)),
+        c.item("a").pipe(c.try_(c.item("b")).except_(KeyError, -1)),
+    ):
+        with pytest.raises(KeyError):
+            conv.execute({})
+
+    # Outer pipe around labeled inner pipe collapses from 2 pipe helpers to 1.
+    labeled_fn = c.item("a").pipe(c.this.add_label("x")).gen_converter()
+    assert labeled_fn({"a": 5}) == 5
+    labeled_pipes = [
+        n for n in _get_generated_sources(labeled_fn) if n.startswith("pipe")
+    ]
+    assert len(labeled_pipes) == 1
+
+
+def test_pipe_inlining_rule2_and_naive_warming(monkeypatch):
+    cases = [
+        (c.this.and_then(c.this + 1), 0, {}, 0),
+        (c.this.and_then(c.this + 1), 5, {}, 6),
+        (
+            c.list_comp(c.this.and_then(c.this + 1)),
+            [0, 1, 2],
+            {},
+            [0, 2, 3],
+        ),
+        (c.this.pipe(c.this + c.this), 7, {}, 14),
+        (
+            c.this.pipe((c.item("a"), c.item("b"))),
+            {"a": 1, "b": 2},
+            {},
+            (1, 2),
+        ),
+        (
+            c.input_arg("x").pipe(c.this + c.this),
+            None,
+            {"x": 6},
+            12,
+        ),
+        (
+            c.this.pipe(c.this + c.input_arg("k")),
+            3,
+            {"k": 4},
+            7,
+        ),
+        (
+            c.this.pipe(c.list_comp(c.this + 1)),
+            [1, 2],
+            {},
+            [2, 3],
+        ),
+        (
+            c.this.pipe(c.generator_comp(c.this + 1)).as_type(list),
+            [1, 2],
+            {},
+            [2, 3],
+        ),
+        (
+            c.this.pipe(
+                c.inline_expr("[i + {} for i in {}]").pass_args(
+                    c.this.item(0), c.this
+                )
+            ),
+            [10, 20],
+            {},
+            [20, 30],
+        ),
+    ]
+    for conv, data, kwargs, expected in cases:
+        inlined_fn = conv.gen_converter()
+        ref_fn = _gen_reference_converter(conv, monkeypatch)
+        assert inlined_fn(data, **kwargs) == expected
+        assert ref_fn(data, **kwargs) == expected
+        sources = _get_generated_sources(inlined_fn)
+        assert not any(name.startswith("pipe") for name in sources), sources
+
+    # Table.update_all(str.strip) eliminates all pipe helpers and warms strip.
+    from convtools._base import BaseConversion
+    from convtools.contrib.tables import Table
+
+    compiled_table_fns = []
+    orig_gen = BaseConversion.gen_converter
+
+    def _capture_gen(self, *args, **kwargs):
+        fn = orig_gen(self, *args, **kwargs)
+        compiled_table_fns.append(fn)
+        return fn
+
+    with monkeypatch.context() as mp:
+        mp.setattr(BaseConversion, "gen_converter", _capture_gen)
+        table = Table.from_rows([(" a ", " b ")]).update_all(str.strip)
+        assert list(table.into_iter_rows(tuple)) == [("a", "b")]
+
+    assert len(compiled_table_fns) == 1
+    table_sources = _get_generated_sources(compiled_table_fns[0])
+    assert not any(
+        name.startswith("pipe") for name in table_sources
+    ), table_sources
+    table_main = next(iter(table_sources.values()))
+    assert "__naive_values__" in table_main.splitlines()[0]
+
+    strip_fn = (
+        c.iter(c.item("name").pipe(str.strip)).as_type(list).gen_converter()
+    )
+    assert strip_fn([{"name": " hi "}]) == ["hi"]
+    sources = _get_generated_sources(strip_fn)
+    assert not any(name.startswith("pipe") for name in sources), sources
+    main_src = next(iter(sources.values()))
+    assert "__naive_values__" in main_src.splitlines()[0]
+
+    # Custom signature must not gain warmed default kwargs.
+    import inspect
+
+    sig_fn = c.item("name").pipe(str.strip).gen_converter(signature="data_")
+    assert list(inspect.signature(sig_fn).parameters) == ["data_"]
+    assert sig_fn({"name": " hi "}) == "hi"
+
+
+def test_pipe_inlining_soundness_fallbacks():
+    import sys
+    import warnings
+    import weakref
+
+    from convtools._base import LazyEscapedString
+
+    # 1. Deferred closure & generator capture must keep per-iteration binding.
+    fns = c.list_comp(
+        c.this.pipe(c.inline_expr("lambda: {}").pass_args(c.this))
+    ).execute([1, 2, 3])
+    assert [f() for f in fns] == [1, 2, 3]
+
+    gens = c.list_comp(
+        c.this.pipe(c.inline_expr("({} for _ in range(1))").pass_args(c.this))
+    ).execute([1, 2, 3])
+    assert [next(g) for g in gens] == [1, 2, 3]
+
+    # 2. Large Set / Dict displays must keep producer before element hashing.
+    events = []
+
+    class HashTracker:
+        def __hash__(self):
+            events.append("hash")
+            return 42
+
+    def producer():
+        events.append("producer")
+        return 100
+
+    for where in (
+        c.set(c.input_arg("s"), *range(40), c.this),
+        c.dict(
+            (c.input_arg("s"), 0),
+            *((i, 0) for i in range(40)),
+            (c.this, 1),
+        ),
+    ):
+        events.clear()
+        c.call_func(producer).pipe(where).execute(None, s=HashTracker())
+        assert events == ["producer", "hash"]
+
+    # 3. Non-terminal consumer preserves intermediate object lifetime.
+    ref_holder = []
+
+    class Box:
+        x = 42
+
+    def make():
+        obj = Box()
+        ref_holder.append(weakref.ref(obj))
+        return obj
+
+    def alive():
+        return ref_holder[-1]() is not None
+
+    assert c.call_func(make).pipe((c.attr("x"), c.call_func(alive))).execute(
+        None
+    ) == (42, True)
+
+    # 4. Call with *args unpacking preserves producer-before-iter order.
+    events.clear()
+
+    def iter_source():
+        events.append("iter")
+        return iter([1, 2])
+
+    def receiver(*args, k=None):
+        return (args, k)
+
+    c.call_func(producer).pipe(
+        c.inline_expr("{f}(0, *{s}, k={x})").pass_args(
+            f=c.naive(receiver), s=c.call_func(iter_source), x=c.this
+        )
+    ).execute(None)
+    assert events == ["producer", "iter"]
+
+    # 5. Namespace with effectful capture keeps capture-before-producer order.
+    events.clear()
+
+    def mark(tag):
+        events.append(tag)
+        return tag
+
+    res = Namespace(
+        c.call_func(mark, "what").pipe((c.this, LazyEscapedString("q"))),
+        {"q": c.call_func(mark, "capture")},
+    ).execute(None)
+    assert res == ("what", "capture")
+    assert events == ["capture", "what"]
+
+    # 6. InputArg("input_") collision.
+    assert c.list_comp(
+        c.item(0).pipe((c.this, c.input_arg("input_")))
+    ).execute([(1,), (2,)], input_=9) == [(1, 9), (2, 9)]
+    assert (
+        c.item(0).pipe(c.this + c.input_arg("input_")).execute([1], input_=9)
+        == 10
+    )
+
+    # 7. NFKC parameter shadowing & normalization hygiene.
+    assert c.tuple(c.input_arg("ｉｎｔ"), c.item(0).pipe(int)).execute(
+        ["03"], **{"int": str}
+    ) == (str, 3)
+    assert (
+        c.this.pipe(c.this + c.input_arg("ｘ")).execute(5, **{"x": 10}) == 15
+    )
+    assert c.input_arg("ｘ").pipe(
+        c.inline_expr("[{} for x in [1]]").pass_args(c.this)
+    ).execute(None, **{"x": 5}) == [5]
+    assert c.tuple(
+        c.input_arg("__ｓtrip"),
+        c.this.pipe((c.this, c.call_func(str.strip, c.this))),
+    ).execute(" a ", **{"__strip": 1}) == (1, (" a ", "a"))
+
+    # 8. Enclosing user c.inline_expr templates disable inner pipe inlining.
+    assert (
+        c.inline_expr("f'{{{}}}'")
+        .pass_args(c.this.pipe(c.item("x")))
+        .execute({"x": 42})
+        == "42"
+    )
+    assert c.inline_expr("[{} for int in [str]]").pass_args(
+        c.item(0).pipe(int)
+    ).execute(["03"]) == [3]
+
+    # 9. Producer with walrus into comprehension iterable (Python 3.8+).
+    if sys.version_info >= (3, 8):
+        assert c.inline_expr("(tmp := {})").pass_args(c.this).pipe(
+            c.list_comp(c.this)
+        ).execute([1, 2]) == [1, 2]
+
+    # 10. Active ReduceManager preserves group_by key matching & demand check.
+    key = c.item(0).pipe(str)
+    assert c.group_by(key).aggregate(key).execute([(1,), (2,)]) == ["1", "2"]
+
+    events.clear()
+    assert (
+        c.aggregate(
+            c.call_func(mark, c.this).pipe(
+                c.ReduceFuncs.Sum(c.this.pipe(c.naive(1)))
+            )
+        ).execute([12, 32])
+        == 2
+    )
+    assert events == [12, 32]
+
+    # 11. Custom signature="" without data_ still raises NameError.
+    no_data_fn = c.this.pipe(c.if_(False, c.this, 42)).gen_converter(
+        signature=""
+    )
+    with pytest.raises(NameError):
+        no_data_fn()
+
+    # 12. Labeled fallback warms naives used inside label_input / label_output.
+    assert c.this.pipe(
+        c.this,
+        label_input={"x": c.call_func(str.strip, c.this)},
+        label_output={"y": c.call_func(str.upper, c.this)},
+    ).pipe((c.label("x"), c.label("y"))).execute(" ab ") == ("ab", " AB ")
+
+    # 13. Outer parenthesization of raw EscapedString consumers.
+    assert (c.this.pipe(c.escaped_string("input_ + 1")) * 2).execute(3) == 8
+    assert c.call_func(
+        lambda x: x, c.this.pipe(c.escaped_string("1, input_"))
+    ).execute(2) == (1, 2)
+
+    # 14. Constant-foldable producers must not trigger SyntaxWarning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SyntaxWarning)
+        assert c.naive(1).pipe(c.this.is_(None)).execute(None) is False
+        assert (c.naive(1) + 2).pipe(c.this.is_(None)).execute(None) is False
+        assert c.naive(1).pipe(c.this).is_(None).execute(None) is False
+        assert c.naive(1).pipe(c.this + 2).is_(None).execute(None) is False
+        assert c.naive(1).pipe(-c.this).is_(None).execute(None) is False
+        for failing_conv in (
+            c.naive(1).pipe(c.item(0)),
+            c.naive(1).pipe(c.this + 2).item(0),
+            c.naive(1).pipe(-c.this).item(0),
+            c.naive(1).pipe(c.this.not_()).item(0),
+            c.naive("a").pipe(c.this + "b").call(),
+        ):
+            with pytest.raises(TypeError):
+                failing_conv.execute(None)
+
+    # 15. Deep paren nesting declines inlining cleanly (compatible with 3.8+).
+    deep = c.inline_expr("(" * 40 + "{}" + ")" * 40).pass_args(c.this)
+    deep_fn = deep.pipe(deep).gen_converter()
+    assert deep_fn(7) == 7
+    assert any(n.startswith("pipe") for n in _get_generated_sources(deep_fn))
+
+    # 16. Join probe with empty INPUT_ARG_RENAMED_STACK works cleanly.
+    assert c.join(
+        c.item(0),
+        c.item(1),
+        c.LEFT.pipe(int) == c.inline_expr("1").pass_args(c.this),
+    ).as_type(list).execute((["1", "2"], [10])) == [("1", 10)]
+
+    # 17. Custom InputArg subclass is not treated as a pure local capture.
+    from convtools._base import InputArg
+
+    class ReadOnce(InputArg):
+        def gen_code_and_update_ctx(self, code_input, ctx):
+            name = super().gen_code_and_update_ctx(code_input, ctx)
+            return f"next({name})"
+
+    read_x = ReadOnce("x")
+    assert c.this.pipe((c.this, read_x, read_x)).execute(
+        1, x=iter([iter([1, 2]), iter([3, 4])])
+    ) == (1, 1, 2)
+
+    # 18. Warmed naive parameter names avoid __debug__ and NFKC collisions.
+    def debug__(x):
+        return x * 2
+
+    assert c.this.pipe(debug__).execute(3) == 6
+    assert c.this.pipe(
+        (
+            c.this,
+            c.naive(1.5, name_prefix="K"),
+            c.naive(2.5, name_prefix="\u212a"),
+        )
+    ).execute(1) == (1, 1.5, 2.5)
+
+
+def test_ast_try_inline_pipe_edge_cases():
+    from convtools._ast import MAX_INLINE_LEN, try_inline_pipe
+
+    base_kwargs = dict(
+        var_input="input_",
+        is_bound_local=False,
+        subst_map={},
+        pure_local_names=frozenset(),
+        naive_keys=(),
+        helper_names=(),
+        builtin_names=frozenset({"int", "slice"}),
+        shadowed_outer_nfkc=frozenset(),
+    )
+
+    # UTF-8 multi-byte prefix offset accuracy.
+    assert (
+        try_inline_pipe(
+            what_code="data_['a']",
+            where_code="'héllo' + input_",
+            **base_kwargs,
+        )
+        == "('héllo' + data_['a'])"
+    )
+
+    # Direct ast.Slice syntax (not just slice() call).
+    assert (
+        try_inline_pipe(
+            what_code="data_['a']",
+            where_code="input_[0:2]",
+            **base_kwargs,
+        )
+        == "data_['a'][0:2]"
+    )
+
+    # Unary +/- on numeric literal in operand.
+    assert (
+        try_inline_pipe(
+            what_code="data_['a']",
+            where_code="(input_ + -1)",
+            **base_kwargs,
+        )
+        == "(data_['a'] + -1)"
+    )
+
+    # Comment handling: valid inline with # inside string literal vs comment.
+    assert (
+        try_inline_pipe(
+            what_code="data_['#']",
+            where_code="input_['b']",
+            **base_kwargs,
+        )
+        == "((data_['#'])['b'])"
+    )
+    assert (
+        try_inline_pipe(
+            what_code="data_ # comment",
+            where_code="(input_ + 1)",
+            **base_kwargs,
+        )
+        is None
+    )
+
+    # Length cap & invalid syntax fail safe to None.
+    assert (
+        try_inline_pipe(
+            what_code="a" * (MAX_INLINE_LEN + 1),
+            where_code="input_",
+            **base_kwargs,
+        )
+        is None
+    )
+    assert (
+        try_inline_pipe(
+            what_code="not valid python (",
+            where_code="input_",
+            **base_kwargs,
+        )
+        is None
+    )
+
+    # Forbidden expr in producer (yield) fails safe to None.
+    assert (
+        try_inline_pipe(
+            what_code="(yield data_)",
+            where_code="int(input_)",
+            **base_kwargs,
+        )
+        is None
+    )
+
+    # f-string with subst_map fails safe to None.
+    assert (
+        try_inline_pipe(
+            what_code="data_",
+            where_code="f'{_arg}' + input_",
+            var_input="input_",
+            is_bound_local=True,
+            subst_map={"_arg": "arg"},
+            pure_local_names=frozenset({"_arg"}),
+            naive_keys=(),
+            helper_names=(),
+            builtin_names=frozenset(),
+            shadowed_outer_nfkc=frozenset(),
+        )
+        is None
+    )
+
+    # Expanded byte length exceeding MAX_INLINE_LEN fails safe to None.
+    assert (
+        try_inline_pipe(
+            what_code="long_bound_var_name",
+            where_code=" + ".join(["input_"] * 30),
+            var_input="input_",
+            is_bound_local=True,
+            subst_map={},
+            pure_local_names=frozenset(),
+            naive_keys=(),
+            helper_names=(),
+            builtin_names=frozenset(),
+            shadowed_outer_nfkc=frozenset(),
+        )
+        is None
+    )

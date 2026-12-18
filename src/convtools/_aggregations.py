@@ -3,9 +3,13 @@
 import ast
 from collections import defaultdict
 from contextlib import contextmanager
-from itertools import chain
-from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple, Union
 
+from ._ast import DEFERRED_OR_SCOPED_NODES as _DEFERRED_OR_SCOPED_NODES
+from ._ast import INTERPOLATIONS as _INTERPOLATIONS
+from ._ast import free_names as _free_names
+from ._ast import lambda_walrus_names as _lambda_walrus_names
+from ._ast import scoped_children as _scoped_children
 from ._base import (
     BaseConversion,
     ConversionException,
@@ -16,23 +20,6 @@ from ._reducers import (
     WelfordCovarianceAccumulator,
 )
 from ._utils import Code, ast_unparse
-
-_STRING_TEMPLATES = tuple(
-    getattr(ast, name)
-    for name in ("JoinedStr", "TemplateStr")
-    if hasattr(ast, name)
-)
-_INTERPOLATIONS = tuple(
-    getattr(ast, name)
-    for name in ("FormattedValue", "Interpolation")
-    if hasattr(ast, name)
-)
-_NAMED_EXPR = getattr(ast, "NamedExpr", None)
-_DEFERRED_OR_SCOPED_NODES = tuple(
-    getattr(ast, name)
-    for name in ("Lambda", "GeneratorExp", "NamedExpr", "Yield", "YieldFrom")
-    if hasattr(ast, name)
-)
 
 
 def _ast_equal(left: Any, right: Any) -> bool:
@@ -56,51 +43,6 @@ def _ast_equal(left: Any, right: Any) -> bool:
     return True
 
 
-def _lambda_walrus_names(body: ast.AST) -> FrozenSet[str]:
-    """Collect ``NamedExpr`` target names bound in a lambda's scope."""
-    if _NAMED_EXPR is None:
-        return frozenset()
-    names: set = set()
-    stack: List[ast.AST] = [body]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, ast.Lambda):
-            for default in node.args.defaults:
-                stack.append(default)
-            for kw_default in node.args.kw_defaults:
-                if kw_default is not None:
-                    stack.append(kw_default)
-            continue
-        if isinstance(node, _NAMED_EXPR) and isinstance(node.target, ast.Name):
-            names.add(node.target.id)
-        stack.extend(ast.iter_child_nodes(node))
-    return frozenset(names)
-
-
-def _lambda_bound_names(node: ast.Lambda) -> FrozenSet[str]:
-    args = node.args
-    param_names = {
-        arg.arg
-        for arg in chain(
-            getattr(args, "posonlyargs", ()),
-            args.args,
-            args.kwonlyargs,
-            (args.vararg, args.kwarg),
-        )
-        if arg
-    }
-    return frozenset(param_names) | _lambda_walrus_names(node.body)
-
-
-def _comp_bound_names(generators) -> FrozenSet[str]:
-    return frozenset(
-        name.id
-        for gen in generators
-        for name in ast.walk(gen.target)
-        if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
-    )
-
-
 def _make_key_node(
     var_signature: str, index: int, single_key: bool
 ) -> Tuple[ast.expr, str]:
@@ -108,50 +50,6 @@ def _make_key_node(
         return ast.Name(id=var_signature, ctx=ast.Load()), var_signature
     code = f"{var_signature}[{index}]"
     return ast.parse(code, mode="eval").body, code
-
-
-def _scoped_children(
-    node: ast.AST, shadowed: FrozenSet[str]
-) -> Iterator[Tuple[Any, Union[str, int], ast.AST, FrozenSet[str]]]:
-    """Yield ``(parent, field_or_index, child, child_shadowed)`` in lexical scope."""
-    if isinstance(node, ast.Lambda):
-        yield (node, "args", node.args, shadowed)
-        yield (node, "body", node.body, shadowed | _lambda_bound_names(node))
-        return
-    if isinstance(
-        node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-    ):
-        generators = node.generators
-        inner = shadowed | _comp_bound_names(generators)
-        # only the first iter is evaluated in the enclosing scope
-        yield (generators[0], "iter", generators[0].iter, shadowed)
-        for i, gen in enumerate(generators):
-            yield (gen, "target", gen.target, inner)
-            if i:
-                yield (gen, "iter", gen.iter, inner)
-            for j, if_ in enumerate(gen.ifs):
-                yield (gen.ifs, j, if_, inner)
-        if isinstance(node, ast.DictComp):
-            yield (node, "key", node.key, inner)
-            yield (node, "value", node.value, inner)
-        else:
-            yield (node, "elt", node.elt, inner)
-        return
-    if isinstance(node, _STRING_TEMPLATES):
-        # literal segments are not expressions; only interpolated values are
-        for part in node.values:
-            if isinstance(part, _INTERPOLATIONS):
-                yield (part, "value", part.value, shadowed)
-                if part.format_spec is not None:
-                    yield (part, "format_spec", part.format_spec, shadowed)
-        return
-    for field, value in ast.iter_fields(node):
-        if isinstance(value, ast.AST):
-            yield (node, field, value, shadowed)
-        elif isinstance(value, list):
-            for i, child in enumerate(value):
-                if isinstance(child, ast.AST):
-                    yield (value, i, child, shadowed)
 
 
 def _replace_keys(
@@ -258,23 +156,6 @@ def _needs_group_scope(tree: ast.AST) -> bool:
     return any(
         isinstance(node, _DEFERRED_OR_SCOPED_NODES) for node in ast.walk(tree)
     )
-
-
-def _free_names(tree: ast.AST) -> FrozenSet[str]:
-    """Iterative scope-aware collection of free names read in ``tree``."""
-    free: set = set()
-    stack: List[Tuple[ast.AST, FrozenSet[str]]] = [(tree, frozenset())]
-    while stack:
-        node, shadowed = stack.pop()
-        if isinstance(node, ast.Name):
-            if node.id not in shadowed:
-                free.add(node.id)
-        else:
-            for _, _, child, child_shadowed in _scoped_children(
-                node, shadowed
-            ):
-                stack.append((child, child_shadowed))
-    return frozenset(free)
 
 
 def _code_reads_name(code: str, name: str, mode: str) -> bool:
