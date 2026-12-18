@@ -325,7 +325,17 @@ class AppliedWindow(BaseConversion):
         self._label_next = self.gen_random_name("next_", ctx)
         labels[self._label_next] = CallFunc(count).attr("__next__")
 
-        if self.frame_mode == FrameMode.RANGE:
+        # Design decision: offset-free GROUPS (including zero offsets
+        # normalized to CURRENT ROW in __init__) is identical to RANGE on all
+        # four remaining boundary combinations. Keep self.frame_mode and
+        # __init__ validation untouched; reuse only the frame generator
+        # (internal helper names become iter_range_frames_* and deduplicate
+        # with equivalent RANGE finders in CodeStorage).
+        if self.frame_mode == FrameMode.RANGE or (
+            self.frame_mode == FrameMode.GROUPS
+            and self.frame_start.offset is None
+            and self.frame_end.offset is None
+        ):
             frames_finder, frame_conv, name_to_index = (
                 self._gen_range_frames_finder(ctx)
             )
@@ -488,12 +498,45 @@ class AppliedWindow(BaseConversion):
 
         return extra_results_code, frame_conv, name_to_index
 
+    def _can_skip_frame_scan(self) -> bool:
+        # Design decision: keep Grouper/Namespace/FrameData/peer-group scopes
+        # intact (bypassing Grouper breaks per-row closure capture and label
+        # scoping) and only substitute `()` for the unused frame iterable when
+        # ContentTypes proves no reducer or input read. Raw escaped_string /
+        # inline_expr referencing internal `data_` without `c.this` is not a
+        # public API. Restricting to NO_OTHERS and offset-free bounds leaves
+        # all exclusion and offset evaluation paths untouched.
+        return (
+            not (
+                self.reducer.conversion.contents
+                & (
+                    BaseConversion.ContentTypes.REDUCER
+                    | BaseConversion.ContentTypes.FUNCTION_OF_INPUT
+                )
+            )
+            and self.frame_exclusion == FrameExclusion.NO_OTHERS
+            and self.frame_start.offset is None
+            and self.frame_end.offset is None
+        )
+
     def _init_peer_groups_code(self, ctx):
         code = Code()
         code.add_line("def placeholder", 1)
         code.add_line("data_len_ = len(data_)", 0)
 
         code.add_line("if data_:", 1)
+        if (
+            self._can_skip_frame_scan()
+            and self.order_by is None
+            and self.partition_by is None
+        ):
+            # Design decision: the unpartitioned unordered path passes `list`
+            # subclasses directly without copying, so guard empty-frame
+            # substitution with `type(data_) is list` to preserve custom
+            # __iter__/__getitem__ traversal traces. `function_ctx` renames all
+            # InputArgs inside `iter_*_frames`, so bare `type`/`list` cannot be
+            # shadowed by input args or custom signature params.
+            code.add_line("is_exact_list_ = type(data_) is list", 0)
         code.add_line("groups_ = []", 0)
         code.add_line("append_ = groups_.append", 0)
         code.add_line("prev_index = 0", 0)
@@ -557,10 +600,16 @@ class AppliedWindow(BaseConversion):
             "end": frame_end_code,
         }
         if self.frame_exclusion == FrameExclusion.NO_OTHERS:
-            code.add_line(
-                "yield {0}{1}".format(whole.format(**fmt), extra_results_code),
-                0,
-            )
+            if self._can_skip_frame_scan():
+                if self.order_by is None and self.partition_by is None:
+                    frame_code = "(() if is_exact_list_ else {0})".format(
+                        whole.format(**fmt)
+                    )
+                else:
+                    frame_code = "()"
+            else:
+                frame_code = whole.format(**fmt)
+            code.add_line(f"yield {frame_code}{extra_results_code}", 0)
         elif self.frame_exclusion == FrameExclusion.CURRENT_ROW:
             code.add_line(
                 (

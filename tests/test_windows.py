@@ -2,10 +2,13 @@ import sqlite3
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
+from unittest.mock import Mock
 
 import pytest
 
 from convtools import conversion as c
+from convtools._base import ConversionException
+from convtools._utils import iter_windows
 from convtools._window import iter_frame
 
 from .utils import get_code_str
@@ -1608,3 +1611,584 @@ def test_window_order_by_none_hint_binds_once():
     assert "is None, ReversedOrdering(data_" not in code
     assert "v0 = " in code
     assert spec.execute(data) == [3, 1, 2]
+
+
+def test_window_zero_reducer_skips_frame_scan():
+    data = [
+        {"p": "a", "k": 2, "v": 10},
+        {"p": "b", "k": 1, "v": 20},
+        {"p": "a", "k": 1, "v": 30},
+        {"p": "a", "k": 1, "v": 40},
+        {"p": "b", "k": 2, "v": 50},
+    ]
+
+    wf = c.WindowFuncs
+    expr = (
+        wf.RowIndex(),
+        wf.Row().item("v"),
+        wf.RowPreceding(1, default={"v": -1}).item("v"),
+        wf.RowFollowing(1, default={"v": -1}).item("v"),
+        wf.PeerGroupIndex(),
+        wf.PeerGroupFirstRow().item("v"),
+        wf.PeerGroupLastRow().item("v"),
+    )
+
+    expected_by_over = {
+        (False, False): [
+            (0, 10, -1, 20, 0, 10, 50),
+            (1, 20, 10, 30, 0, 10, 50),
+            (2, 30, 20, 40, 0, 10, 50),
+            (3, 40, 30, 50, 0, 10, 50),
+            (4, 50, 40, -1, 0, 10, 50),
+        ],
+        (True, False): [
+            (0, 10, -1, 30, 0, 10, 40),
+            (0, 20, -1, 50, 0, 20, 50),
+            (1, 30, 10, 40, 0, 10, 40),
+            (2, 40, 30, -1, 0, 10, 40),
+            (1, 50, 20, -1, 0, 20, 50),
+        ],
+        (False, True): [
+            (3, 10, 40, 50, 1, 10, 50),
+            (0, 20, -1, 30, 0, 20, 40),
+            (1, 30, 20, 40, 0, 20, 40),
+            (2, 40, 30, 10, 0, 20, 40),
+            (4, 50, 10, -1, 1, 10, 50),
+        ],
+        (True, True): [
+            (2, 10, 40, -1, 1, 10, 10),
+            (0, 20, -1, 50, 0, 20, 20),
+            (0, 30, -1, 40, 0, 30, 40),
+            (1, 40, 30, 10, 0, 30, 40),
+            (1, 50, 20, -1, 1, 50, 50),
+        ],
+    }
+
+    # All partition_by / order_by combinations and empty input
+    for mode in ("RANGE", "ROWS", "GROUPS"):
+        for (use_p, use_o), expected in expected_by_over.items():
+            over_kwargs = {}
+            if use_p:
+                over_kwargs["partition_by"] = c.item("p")
+            if use_o:
+                over_kwargs["order_by"] = c.item("k")
+            spec = c.this.window(expr).over(frame_mode=mode, **over_kwargs)
+            conv = spec.gen_converter()
+            assert conv([]) == []
+            assert conv(data) == expected
+            if over_kwargs:
+                code = get_code_str(conv)
+                assert "yield ()," in code
+                assert "itertools_islice(" not in code
+                assert "iter_frame(" not in code
+
+        # Constant reducer (empty name_to_index -> yields bare `()`)
+        const_spec = c.this.window(c.naive(42)).over(
+            frame_mode=mode, order_by=c.item("k")
+        )
+        const_conv = const_spec.gen_converter()
+        assert const_conv(data) == [42] * len(data)
+        assert const_conv([]) == []
+        assert "yield ()" in get_code_str(const_conv)
+        assert "itertools_islice(" not in get_code_str(const_conv)
+
+    # Deferred closure capture relies on Grouper binding per-row FrameData
+    closures = (
+        c.this.window(
+            c.inline_expr("lambda: ({}, {})").pass_args(
+                wf.RowIndex(), wf.Row().item("v")
+            )
+        )
+        .over(order_by=c.item("k"))
+        .execute(data)
+    )
+    assert [fn() for fn in closures] == [
+        (3, 10),
+        (0, 20),
+        (1, 30),
+        (2, 40),
+        (4, 50),
+    ]
+
+    # Labels outside and inside window expression
+    labeled = (
+        c.this.add_label({"n": c.this.pipe(len)})
+        .window(
+            wf.RowIndex().pipe(
+                (c.label("idx"), c.label("n")), label_input="idx"
+            )
+        )
+        .over(order_by=c.item("k"))
+        .execute(data)
+    )
+    assert labeled == [(3, 5), (0, 5), (1, 5), (2, 5), (4, 5)]
+
+    # Builtin shadowing via InputArg and custom signature on unpartitioned
+    # unordered path (which checks `type(data_) is list`)
+    shadowed_arg = (
+        c.this.window(
+            (wf.RowIndex(), c.input_arg("type"), c.input_arg("list"))
+        )
+        .over()
+        .gen_converter()
+    )
+    assert shadowed_arg([10, 20], type="t", list="l") == [
+        (0, "t", "l"),
+        (1, "t", "l"),
+    ]
+    shadowed_sig = (
+        c.this.window(wf.RowIndex())
+        .over()
+        .gen_converter(signature="data_, type=None, list=None")
+    )
+    assert shadowed_sig([10, 20], type="t", list="l") == [0, 1]
+
+
+def test_window_zero_reducer_list_subclass_preserves_traversal():
+    class TraceList(list):
+        def __init__(self, items):
+            super().__init__(items)
+            self.iter_calls = 0
+            self.getitem_calls = 0
+
+        def __iter__(self):
+            self.iter_calls += 1
+            return super().__iter__()
+
+        def __getitem__(self, idx):
+            self.getitem_calls += 1
+            return super().__getitem__(idx)
+
+    # Unpartitioned unordered UNBOUNDED PRECEDING: exact list skips islice,
+    # while list subclass preserves __iter__ traversal via islice
+    conv_unbounded = (
+        c.this.window(c.WindowFuncs.RowIndex())
+        .over(
+            frame_mode="RANGE",
+            frame_start="UNBOUNDED PRECEDING",
+            frame_end="CURRENT ROW",
+        )
+        .gen_converter()
+    )
+    spy_islice = Mock(wraps=conv_unbounded.__globals__["itertools_islice"])
+    conv_unbounded.__globals__["itertools_islice"] = spy_islice
+    assert conv_unbounded([10, 20, 30]) == [0, 1, 2]
+    assert spy_islice.call_count == 0
+    tl_unbounded = TraceList([10, 20, 30])
+    assert conv_unbounded(tl_unbounded) == [0, 1, 2]
+    assert spy_islice.call_count == 3
+    assert tl_unbounded.iter_calls == 3
+
+    # Unpartitioned unordered CURRENT ROW: exact list skips iter_frame,
+    # while list subclass preserves __getitem__ traversal via iter_frame
+    conv_current = (
+        c.this.window(c.WindowFuncs.RowIndex())
+        .over(
+            frame_mode="ROWS",
+            frame_start="CURRENT ROW",
+            frame_end="UNBOUNDED FOLLOWING",
+        )
+        .gen_converter()
+    )
+    spy_iter_frame = Mock(wraps=conv_current.__globals__["iter_frame"])
+    conv_current.__globals__["iter_frame"] = spy_iter_frame
+    assert conv_current([10, 20, 30]) == [0, 1, 2]
+    assert spy_iter_frame.call_count == 0
+    tl_current = TraceList([10, 20, 30])
+    assert conv_current(tl_current) == [0, 1, 2]
+    assert spy_iter_frame.call_count == 3
+    assert tl_current.getitem_calls == 6  # 3 + 2 + 1
+
+    # Ordered path materializes an internal exact list and matches values
+    tl_ordered = TraceList([30, 10, 20])
+    assert c.this.window(c.WindowFuncs.RowIndex()).over(
+        order_by=c.this
+    ).execute(tl_ordered) == [2, 0, 1]
+
+
+def test_window_zero_reducer_non_eligible_guards():
+    data = [10, 20, 30]
+
+    # REDUCER=1, FUNCTION_OF_INPUT=0
+    assert c.this.window(c.ReduceFuncs.Count()).over().execute(data) == [
+        3,
+        3,
+        3,
+    ]
+    assert c.this.window(
+        c.WindowFuncs.RowIndex().pipe(c.ReduceFuncs.Sum(c.this))
+    ).over().execute(data) == [0, 3, 6]
+    assert c.this.window(
+        c.WindowFuncs.RowPreceding(1, default=c.ReduceFuncs.First(c.this))
+    ).over(order_by=c.this).execute(data) == [10, 10, 20]
+
+    # Non-NO_OTHERS exclusions stay on frame-iterator path
+    for excl in ("CURRENT ROW", "GROUP", "TIES"):
+        conv = (
+            c.this.window(c.WindowFuncs.RowIndex())
+            .over(order_by=c.this, frame_exclusion=excl)
+            .gen_converter()
+        )
+        assert conv(data) == [0, 1, 2]
+        assert "itertools_islice(" in get_code_str(conv)
+
+    # Numeric RANGE offsets keep offset evaluation / errors intact
+    with pytest.raises(TypeError):
+        c.this.window(c.WindowFuncs.RowIndex()).over(
+            order_by=c.this,
+            frame_mode="RANGE",
+            frame_start=(1, "PRECEDING"),
+        ).execute(["a", "b"])
+
+    # Bare c.this / default=c.this preserve compile-time rejection
+    with pytest.raises(ConversionException):
+        c.this.window(c.this).over().gen_converter()
+    with pytest.raises(ConversionException):
+        c.this.window(
+            c.WindowFuncs.RowPreceding(1, default=c.this)
+        ).over().gen_converter()
+
+
+def test_window_groups_offset_free_matches_range():
+    nan = float("nan")
+    datasets = [
+        [],
+        [{"p": 1, "k": 1, "v": 10}],
+        [
+            {"p": 1, "k": 1, "v": 1},
+            {"p": 1, "k": 1, "v": 2},
+            {"p": 1, "k": 2, "v": 4},
+            {"p": 2, "k": 1, "v": 8},
+            {"p": 2, "k": 2, "v": 16},
+            {"p": 2, "k": 2, "v": 32},
+        ],
+        [
+            {"p": 1, "k": 1.0, "v": 1},
+            {"p": 1, "k": nan, "v": 2},
+            {"p": 1, "k": nan, "v": 3},
+            {"p": 1, "k": 2.0, "v": 4},
+        ],
+    ]
+    bounds = [
+        ("UNBOUNDED PRECEDING", "CURRENT ROW"),
+        ("UNBOUNDED PRECEDING", "UNBOUNDED FOLLOWING"),
+        ("CURRENT ROW", "CURRENT ROW"),
+        ("CURRENT ROW", "UNBOUNDED FOLLOWING"),
+        ((0, "PRECEDING"), (0, "FOLLOWING")),
+        ((0, "FOLLOWING"), "CURRENT ROW"),
+        ("CURRENT ROW", (0, "PRECEDING")),
+    ]
+    expr = (
+        c.ReduceFuncs.Array(c.item("v")),
+        c.WindowFuncs.PeerGroupIndex(),
+        c.WindowFuncs.PeerGroupFirstRowIndex(),
+        c.WindowFuncs.PeerGroupLastRowIndex(),
+    )
+
+    for start, end in bounds:
+        for excl in ("NO OTHERS", "CURRENT ROW", "GROUP", "TIES"):
+            for over_kwargs in (
+                {},
+                {"partition_by": c.item("p")},
+                {"order_by": c.item("k")},
+                {"partition_by": c.item("p"), "order_by": c.item("k")},
+            ):
+                groups_conv = (
+                    c.this.window(expr)
+                    .over(
+                        frame_mode="GROUPS",
+                        frame_start=start,
+                        frame_end=end,
+                        frame_exclusion=excl,
+                        **over_kwargs,
+                    )
+                    .gen_converter()
+                )
+                range_start = (
+                    "CURRENT ROW" if isinstance(start, tuple) else start
+                )
+                range_end = "CURRENT ROW" if isinstance(end, tuple) else end
+                range_conv = (
+                    c.this.window(expr)
+                    .over(
+                        frame_mode="RANGE",
+                        frame_start=range_start,
+                        frame_end=range_end,
+                        frame_exclusion=excl,
+                        **over_kwargs,
+                    )
+                    .gen_converter()
+                )
+                for ds in datasets:
+                    assert groups_conv(ds) == range_conv(ds)
+
+    # Stateful comparison trace matches RANGE identically
+    class CmpKey:
+        def __init__(self, val, log):
+            self.val = val
+            self.log = log
+
+        def __lt__(self, other):
+            self.log.append(("lt", self.val, other.val))
+            return self.val < other.val
+
+        def __ne__(self, other):
+            self.log.append(("ne", self.val, other.val))
+            return self.val != other.val
+
+    log_g, log_r = [], []
+    res_g = (
+        c.this.window(c.ReduceFuncs.Count())
+        .over(
+            order_by=c.this,
+            frame_mode="GROUPS",
+            frame_start="CURRENT ROW",
+            frame_end="CURRENT ROW",
+        )
+        .execute([CmpKey(v, log_g) for v in (3, 1, 2, 1, 3)])
+    )
+    res_r = (
+        c.this.window(c.ReduceFuncs.Count())
+        .over(
+            order_by=c.this,
+            frame_mode="RANGE",
+            frame_start="CURRENT ROW",
+            frame_end="CURRENT ROW",
+        )
+        .execute([CmpKey(v, log_r) for v in (3, 1, 2, 1, 3)])
+    )
+    assert res_g == res_r == [2, 2, 1, 2, 2]
+    assert log_g == log_r
+
+    # One-sided numeric GROUPS offsets remain on _gen_groups_frames_finder
+    assert c.this.window(c.ReduceFuncs.Array(c.this)).over(
+        order_by=c.this,
+        frame_mode="GROUPS",
+        frame_start="UNBOUNDED PRECEDING",
+        frame_end=(1, "FOLLOWING"),
+    ).execute([1, 1, 2, 3]) == [
+        [1, 1, 2],
+        [1, 1, 2],
+        [1, 1, 2, 3],
+        [1, 1, 2, 3],
+    ]
+    assert c.this.window(c.ReduceFuncs.Array(c.this)).over(
+        order_by=c.this,
+        frame_mode="GROUPS",
+        frame_start="CURRENT ROW",
+        frame_end=(1, "FOLLOWING"),
+    ).execute([1, 1, 2, 3]) == [[1, 1, 2], [1, 1, 2], [2, 3], [3]]
+    assert c.this.window(c.ReduceFuncs.Array(c.this)).over(
+        order_by=c.this,
+        frame_mode="GROUPS",
+        frame_start=(1, "PRECEDING"),
+        frame_end="CURRENT ROW",
+    ).execute([1, 1, 2, 3]) == [[1, 1], [1, 1], [1, 1, 2], [2, 3]]
+    assert c.this.window(c.ReduceFuncs.Array(c.this)).over(
+        order_by=c.this,
+        frame_mode="GROUPS",
+        frame_start=(1, "PRECEDING"),
+        frame_end="UNBOUNDED FOLLOWING",
+    ).execute([1, 1, 2, 3]) == [
+        [1, 1, 2, 3],
+        [1, 1, 2, 3],
+        [1, 1, 2, 3],
+        [2, 3],
+    ]
+
+
+def test_iter_windows_unit_step_invariants():
+    def ref_iter_windows(items, width, step):
+        data = list(items)
+        if not data:
+            return []
+        out = []
+        n = len(data)
+        for idx in range(0, n + width - 1):
+            if idx % step == 0:
+                start = max(0, idx - width + 1)
+                end = min(n, idx + 1)
+                out.append(tuple(data[start:end]))
+        return out
+
+    for n in (0, 1, 2, 3, 5):
+        for width in (1, 2, 3, 4):
+            for step in (1, 2, 3):
+                assert list(iter_windows(range(n), width, step)) == (
+                    ref_iter_windows(range(n), width, step)
+                )
+
+    # bool args stay on general path and match reference
+    for n in (0, 1, 2, 4):
+        for width, step in ((True, True), (True, 1), (2, True)):
+            assert list(iter_windows(range(n), width, step)) == (
+                ref_iter_windows(range(n), int(width), int(step))
+            )
+
+    # int subclasses keep __rmod__, __radd__, __rsub__ hooks and do not
+    # trigger extra __eq__ from unit_step short-circuiting
+    class TrackInt(int):
+        def __new__(cls, val, log):
+            obj = super().__new__(cls, val)
+            obj.log = log
+            return obj
+
+        def __eq__(self, other):
+            self.log.append(("eq", int(self), other))
+            return super().__eq__(other)
+
+        def __rmod__(self, other):
+            self.log.append(("rmod", other, int(self)))
+            return other % int(self)
+
+        def __radd__(self, other):
+            self.log.append(("radd", other, int(self)))
+            return other + int(self)
+
+        def __rsub__(self, other):
+            self.log.append(("rsub", other, int(self)))
+            return other - int(self)
+
+    # Exercise each exact-int guard independently with N > width
+    log_w = []
+    assert list(iter_windows(range(4), TrackInt(2, log_w), 1)) == [
+        (0,),
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3,),
+    ]
+    assert ("radd", 4, 2) in log_w
+    assert ("rsub", 4, 2) in log_w
+    assert all(entry[0] != "eq" for entry in log_w)
+
+    log_s = []
+    assert list(iter_windows(range(4), 2, TrackInt(1, log_s))) == [
+        (0,),
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3,),
+    ]
+    assert [entry for entry in log_s if entry[0] == "rmod"] == [
+        ("rmod", i, 1) for i in range(5)
+    ]
+    assert all(entry[0] != "eq" for entry in log_s)
+
+    # Eager ValueError vs lazy deque/iterator TypeError timing
+    with pytest.raises(ValueError):
+        iter_windows(123, 0, 1)  # type: ignore[arg-type]
+
+    gen_bad_iter = iter_windows(123, 2, 1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        next(gen_bad_iter)
+
+    gen_float_w = iter_windows([1, 2], 2.0, 1)
+    with pytest.raises(TypeError):
+        next(gen_float_w)
+
+
+def test_window_and_iter_windows_generated_expr_equality():
+    # CodeStorage.add_sources: unordered offset-free GROUPS and RANGE share
+    # identical frame-finder bodies and deduplicate cleanly
+    dedup_conv = c.tuple(
+        c.this.window(c.ReduceFuncs.Sum(c.this)).over(
+            frame_mode="RANGE",
+            frame_start="CURRENT ROW",
+            frame_end="CURRENT ROW",
+        ),
+        c.this.window(c.ReduceFuncs.Sum(c.this)).over(
+            frame_mode="GROUPS",
+            frame_start="CURRENT ROW",
+            frame_end="CURRENT ROW",
+        ),
+    ).gen_converter()
+    assert dedup_conv([1, 2, 3]) == ([6, 6, 6], [6, 6, 6])
+    frame_finders = [
+        name
+        for name in dedup_conv.__globals__
+        if "iter_range_frames" in name or "iter_groups_frames" in name
+    ]
+    assert len(frame_finders) == 1
+
+    # Ordered GROUPS + RANGE, zero-reducer + reducer, and distinct ROWS frames
+    # all coexist cleanly in one converter without false CodeStorage collisions
+    coexist_conv = c.tuple(
+        c.this.window(c.ReduceFuncs.Sum(c.this)).over(
+            order_by=c.this,
+            frame_mode="RANGE",
+            frame_start="CURRENT ROW",
+            frame_end="CURRENT ROW",
+        ),
+        c.this.window(c.ReduceFuncs.Sum(c.this)).over(
+            order_by=c.this,
+            frame_mode="GROUPS",
+            frame_start="CURRENT ROW",
+            frame_end="CURRENT ROW",
+        ),
+        c.this.window(c.WindowFuncs.RowIndex()).over(
+            order_by=c.this,
+            frame_mode="ROWS",
+            frame_start="UNBOUNDED PRECEDING",
+            frame_end="CURRENT ROW",
+        ),
+        c.this.window(c.ReduceFuncs.Array(c.this)).over(
+            order_by=c.this,
+            frame_mode="ROWS",
+            frame_start="UNBOUNDED PRECEDING",
+            frame_end="CURRENT ROW",
+        ),
+        c.this.window(c.ReduceFuncs.Array(c.this)).over(
+            order_by=c.this,
+            frame_mode="ROWS",
+            frame_start="CURRENT ROW",
+            frame_end="UNBOUNDED FOLLOWING",
+        ),
+    ).gen_converter()
+    assert coexist_conv([2, 1, 2]) == (
+        [4, 1, 4],
+        [4, 1, 4],
+        [1, 0, 2],
+        [[1, 2], [1], [1, 2, 2]],
+        [[2, 2], [1, 2, 2], [2]],
+    )
+
+    # _replace_keys: positive sharing with tuple-cast iter_windows
+    iw_key = c.iter_windows(2).as_type(tuple)
+    assert c.group_by(iw_key).aggregate(iw_key).execute([[1, 2], [1, 2]]) == [
+        ((1,), (1, 2), (2,))
+    ]
+
+    # _replace_keys: baseline parity for AppliedWindow (fresh helper/label
+    # names prevent merging separate window compilations)
+    win_key = c.this.window(c.WindowFuncs.RowIndex()).over().as_type(tuple)
+    with pytest.raises(ConversionException):
+        c.group_by(win_key).aggregate(win_key).gen_converter()
+
+    # IterUnique with iter_windows (one-shot iterators prove element==by_
+    # evaluates once) and cross-mode GROUPS/RANGE window keys
+    iw_unique_conv = (
+        c.this.iter_unique(c.iter_windows(2).as_type(tuple))
+        .as_type(list)
+        .gen_converter()
+    )
+    assert iw_unique_conv([iter([1, 2]), iter([1, 2]), iter([2, 1])]) == [
+        ((1,), (1, 2), (2,)),
+        ((2,), (2, 1), (1,)),
+    ]
+    assert c.this.iter_unique(by_=c.iter_windows(2).as_type(tuple)).as_type(
+        list
+    ).execute([[1, 2], [1, 2], [2, 1]]) == [[1, 2], [2, 1]]
+    assert c.this.iter_unique(
+        element_conv=c.this.window(c.ReduceFuncs.Sum(c.this))
+        .over(
+            order_by=c.this,
+            frame_mode="GROUPS",
+            frame_start="CURRENT ROW",
+            frame_end="CURRENT ROW",
+        )
+        .as_type(tuple),
+        by_=c.this.window(c.WindowFuncs.RowIndex())
+        .over(order_by=c.this, frame_mode="RANGE")
+        .as_type(tuple),
+    ).as_type(list).execute([[2, 1], [5, 3], [1, 2]]) == [(2, 1), (1, 2)]

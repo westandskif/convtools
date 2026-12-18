@@ -389,22 +389,35 @@ def iter_windows(collection: Iterator[T], width, step):
     if width < 1 or step < 1:
         raise ValueError("width and step have to be positive ints")
 
+    # Design decision: gate the unit-step fast path on exact `int` for both
+    # width and step (short-circuiting before `step == 1`) so bool and int
+    # subclasses with custom __eq__/__rmod__/__radd__/__rsub__ stay on the
+    # general path, while eager ValueError and lazy deque/iterator error timing
+    # remain unchanged.
+    unit_step = type(width) is int and type(step) is int and step == 1
+
     def _iter_windows() -> Generator[Tuple[T, ...], None, None]:
         window: "deque[T]" = deque(maxlen=width)
         window_append = window.append
 
-        index = 0
-        for index, obj in enumerate(collection):
-            window_append(obj)
-            if index % step == 0:
+        if unit_step:
+            for obj in collection:
+                window_append(obj)
                 yield tuple(window)
+            n = len(window)
+        else:
+            index = 0
+            for index, obj in enumerate(collection):
+                window_append(obj)
+                if index % step == 0:
+                    yield tuple(window)
+            n = index + 1
 
         if window:
-            n = index + 1
             for p in range(n, n + width - 1):
                 if p - width >= 0:
                     window.popleft()
-                if p % step == 0:
+                if unit_step or p % step == 0:
                     yield tuple(window)
 
     return _iter_windows()
