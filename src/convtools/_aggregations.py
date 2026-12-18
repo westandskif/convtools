@@ -3,16 +3,19 @@
 import ast
 from collections import defaultdict
 from contextlib import contextmanager
+from functools import wraps
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple, Union
 
 from ._ast import DEFERRED_OR_SCOPED_NODES as _DEFERRED_OR_SCOPED_NODES
 from ._ast import INTERPOLATIONS as _INTERPOLATIONS
+from ._ast import code_reads_name as _code_reads_name
 from ._ast import free_names as _free_names
 from ._ast import lambda_walrus_names as _lambda_walrus_names
 from ._ast import scoped_children as _scoped_children
 from ._base import (
     BaseConversion,
     ConversionException,
+    NaiveConversion,
     This,
 )
 from ._reducers import (
@@ -57,11 +60,13 @@ def _replace_keys(
     key_trees: List[ast.expr],
     var_signature: str,
     single_key: bool,
-) -> Tuple[ast.expr, bool, List[Tuple[ast.expr, str]]]:
+) -> Tuple[ast.expr, List[Tuple[ast.expr, str]], List[Any]]:
     """Iteratively replace subtrees equal to a group_by key with signature ref.
 
     Scope-aware: inside a lambda / comprehension, a key whose free names the
-    binder rebinds is not that key. Returns ``(new_tree, changed, spans)``.
+    binder rebinds is not that key. Returns ``(new_tree, spans,
+    tstring_interps)`` where ``tstring_interps`` lists affected Python 3.14+
+    ``Interpolation`` nodes innermost-first.
     """
     by_type: Dict[type, List[Tuple[int, ast.expr, FrozenSet[str]]]] = {}
     for i, key_tree in enumerate(key_trees):
@@ -113,14 +118,32 @@ def _replace_keys(
 
         stack.extend(_scoped_children(node, shadowed))
 
+    affected_interps: List[Any] = []
     if inserted_ids and tstring_interps:  # pragma: no cover
-        # 3.14 unparses an Interpolation from part.str when non-None;
-        # clearing it makes ast.unparse render part.value directly.
-        for part in tstring_interps:
+        # Innermost-first so nested t-strings see rewritten inner part.str.
+        for part in reversed(tstring_interps):
             if any(id(n) in inserted_ids for n in ast.walk(part.value)):
-                part.str = None
+                affected_interps.append(part)
 
-    return root.body, bool(replaced), replaced
+    return root.body, replaced, affected_interps
+
+
+def _refresh_tstring_interps(
+    affected_interps: List[Any],
+) -> None:  # pragma: no cover
+    """Update Python 3.14+ ``Interpolation.str`` from rewritten values.
+
+    CPython 3.14.0 crashes on ``part.str = None`` inside ``ast.unparse``, so
+    keep ``part.str`` populated innermost-first, parenthesizing ``Lambda`` and
+    ``IfExp`` (matching CPython's ``_Precedence.TEST.next()`` interpolation
+    precedence so embedded ``lambda``/``:`` cannot cause ``SyntaxError``). Any
+    ``RecursionError`` propagates to the caller's span-splicing fallback.
+    """
+    for part in affected_interps:
+        expr_str = ast_unparse(part.value).strip()
+        if isinstance(part.value, (ast.Lambda, ast.IfExp)):
+            expr_str = f"({expr_str})"
+        part.str = expr_str
 
 
 def _splice_replaced_spans(
@@ -136,7 +159,7 @@ def _splice_replaced_spans(
     for node, rep_code in replaced:
         end_lineno = getattr(node, "end_lineno", None)
         end_col_offset = getattr(node, "end_col_offset", None)
-        if end_lineno is None or end_col_offset is None:
+        if end_lineno is None or end_col_offset is None:  # pragma: no cover
             raise RecursionError("cannot splice spans without end offsets")
         start = line_offsets[node.lineno - 1] + node.col_offset
         end = line_offsets[end_lineno - 1] + end_col_offset
@@ -156,16 +179,6 @@ def _needs_group_scope(tree: ast.AST) -> bool:
     return any(
         isinstance(node, _DEFERRED_OR_SCOPED_NODES) for node in ast.walk(tree)
     )
-
-
-def _code_reads_name(code: str, name: str, mode: str) -> bool:
-    if name not in code:
-        return False
-    try:
-        tree = ast.parse(code, mode=mode)
-    except RecursionError:
-        return True
-    return name in _free_names(tree)
 
 
 class _LoopPipeBinding:
@@ -382,6 +395,18 @@ class GroupBy:
         return Grouper(self.by, reducer)
 
 
+def _delegate_lazy_iter_method(name: str):
+    base_method = getattr(BaseConversion, name)
+
+    @wraps(base_method)
+    def method(self, *args, **kwargs):
+        return base_method(
+            self.to_iter() if self.by else self, *args, **kwargs
+        )
+
+    return method
+
+
 class Grouper(BaseConversion):
     """Fully initialized GroupBy conversion."""
 
@@ -390,13 +415,38 @@ class Grouper(BaseConversion):
         | BaseConversion.ContentTypes.NONE_USAGE
     )
 
-    def __init__(self, by, reducer):
+    def __init__(self, by, reducer, *, as_iter: bool = False):
         super().__init__()
         self.by = [self.ensure_conversion(by_) for by_ in by]
         self.reducer = self.ensure_conversion(reducer)
+        self.as_iter = as_iter
         self.contents = self.contents & ~self.ContentTypes.REDUCER
-        if self.by:
+        if self.by and not self.as_iter:
             self.base_type_to_cast = list
+
+    def to_iter(self):
+        if self.by:
+            return (
+                self
+                if self.as_iter
+                else Grouper(self.by, self.reducer, as_iter=True)
+            )
+        return super().to_iter()
+
+    def as_type(self, callable_):
+        if self.by and not self.as_iter:
+            if NaiveConversion.get_value(callable_) is list:
+                return self
+            return BaseConversion.as_type(self.to_iter(), callable_)
+        return super().as_type(callable_)
+
+    iter = _delegate_lazy_iter_method("iter")
+    iter_unique = _delegate_lazy_iter_method("iter_unique")
+    iter_mut = _delegate_lazy_iter_method("iter_mut")
+    iter_windows = _delegate_lazy_iter_method("iter_windows")
+    flatten = _delegate_lazy_iter_method("flatten")
+    take_while = _delegate_lazy_iter_method("take_while")
+    drop_while = _delegate_lazy_iter_method("drop_while")
 
     def gen_code_and_update_ctx(self, code_input, ctx) -> str:
         ctx["defaultdict"] = defaultdict
@@ -433,14 +483,18 @@ class Grouper(BaseConversion):
                 ]
 
                 result_tree = ast.parse(code_agg_result, mode="eval").body
-                changed = False
                 replaced: List[Tuple[ast.expr, str]] = []
+                affected_interps: List[Any] = []
                 if self.by:
                     key_trees = [
                         ast.parse(code_by, mode="eval").body
                         for code_by in code_signatures
                     ]
-                    result_tree, changed, replaced = _replace_keys(
+                    (
+                        result_tree,
+                        replaced,
+                        affected_interps,
+                    ) = _replace_keys(
                         result_tree,
                         key_trees,
                         var_signature,
@@ -453,8 +507,10 @@ class Grouper(BaseConversion):
                         code_agg_result,
                     )
                 if self.by:
-                    if changed:
+                    if replaced:
                         try:
+                            if affected_interps:  # pragma: no cover
+                                _refresh_tstring_interps(affected_interps)
                             result_code = ast_unparse(result_tree).strip()
                         except RecursionError:
                             result_code = _splice_replaced_spans(
@@ -478,13 +534,24 @@ class Grouper(BaseConversion):
                         # Give closures/walrus their own bindings for this
                         # group's loop variables, even if consumed after the
                         # loop finishes.
+                        group_expr = (
+                            f"(lambda {group_args}: ({result_code}))"
+                            f"({group_args})"
+                        )
+                    else:
+                        group_expr = f"({result_code})"
+                    # Design decision: as_iter=True still runs the grouping
+                    # loop eagerly at call time, returning a generator
+                    # expression so downstream iterator consumers stream
+                    # per-group outputs and labels lazily without reviving
+                    # GeneratorItem/Namespace fusion. sort/tap stay on list.
+                    if self.as_iter:
                         code_agg_result = (
-                            f"[(lambda {group_args}: ({result_code}))"
-                            f"({group_args}) for {group_args} in {iter_src}]"
+                            f"({group_expr} for {group_args} in {iter_src})"
                         )
                     else:
                         code_agg_result = (
-                            f"[({result_code}) for {group_args} in {iter_src}]"
+                            f"[{group_expr} for {group_args} in {iter_src}]"
                         )
 
                 reduce_manager.check_labels()

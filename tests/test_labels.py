@@ -142,7 +142,8 @@ def test_reducer_label_scope():
             }
         ).gen_converter()
 
-    with pytest.raises(c.ConversionException, match=scope_msg):
+    cumulative_msg = "cannot be used inside reducers"
+    with pytest.raises(c.ConversionException, match=cumulative_msg):
         c.aggregate(
             {
                 "a": R.Sum(
@@ -154,7 +155,7 @@ def test_reducer_label_scope():
             }
         ).gen_converter()
 
-    with pytest.raises(c.ConversionException, match=scope_msg):
+    with pytest.raises(c.ConversionException, match=cumulative_msg):
         c.aggregate(
             {
                 "a": R.Sum(c.this.cumulative_reset("lbl")),

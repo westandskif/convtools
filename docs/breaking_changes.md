@@ -40,6 +40,31 @@ internal accumulators are private) will raise `ValueError` instead of emitting
 * `Variance`
 
 
+## Unreleased
+
+- `aggregate` and `group_by` now scan the full input in declaration order,
+  without cross-reducer expression sharing or `First` early-exit. Non-piped
+  reducer operands may be evaluated more than once per row; pipe an expression
+  into a reducer or pre-project with `c.iter(...).pipe(c.aggregate(...))` when
+  single evaluation matters, and limit unbounded iterables before aggregating.
+- `c.cumulative` and `c.cumulative_reset` now raise `ConversionException` at
+  compile time when used inside reducer arguments; pre-compute running values
+  with `c.iter(...).pipe(c.aggregate(...))`.
+- Bare outer reducers inside comprehension bodies (`iter`, `list_comp`,
+  `set_comp`, `tuple_comp`, `dict_comp`, `filter`) now raise
+  `ConversionException` at compile time.
+- Removed `NOT_NONE` hints, heuristic weight-based pipe inlining, pipe
+  identity shortcuts, and pipe operator/method pushdown (unlabeled pipes now
+  use AST-verified single-render inlining when safe).
+- `Sum` and `SumOrNone` now always use `+` (even with `initial=list`, making
+  repeated list concatenation O(n^2)).
+- Nested aggregations compile independently; reusing one as both a `group_by`
+  key and an output expression can raise `ConversionException` (pre-compute in
+  `c.iter(...)` instead).
+- `c.input_arg(...)` now NFKC-normalizes parameter names and rejects names
+  whose normalized form is a Python keyword, reserved name, or `__debug__`.
+
+
 ## 1.18.1 (2026-11-10)
 
 - `c.this.desc(*, none_last=None, none_first=None)` now accepts keyword

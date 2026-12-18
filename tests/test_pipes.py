@@ -1,3 +1,4 @@
+import warnings
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -1291,3 +1292,94 @@ def test_ast_try_inline_pipe_edge_cases():
         )
         is None
     )
+
+    # Non-NFKC identifier in raw source fails byte-span check safely.
+    assert (
+        try_inline_pipe(
+            what_code="data_",
+            where_code="ｉｎｐｕｔ_ + 1",
+            var_input="input_",
+            is_bound_local=True,
+            subst_map={},
+            pure_local_names=frozenset(),
+            naive_keys=(),
+            helper_names=(),
+            builtin_names=frozenset(),
+            shadowed_outer_nfkc=frozenset(),
+        )
+        is None
+    )
+
+    # Forbidden expression in where_code fails safe in walk.
+    assert (
+        try_inline_pipe(
+            what_code="data_",
+            where_code="(yield input_)",
+            var_input="input_",
+            is_bound_local=True,
+            subst_map={},
+            pure_local_names=frozenset(),
+            naive_keys=(),
+            helper_names=(),
+            builtin_names=frozenset(),
+            shadowed_outer_nfkc=frozenset(),
+        )
+        is None
+    )
+
+
+def test_pipe_inlining_debug_and_nfkc_boundaries():
+    # __debug__ is constant-folded by CPython; never inline into literal
+    # operations that would introduce a SyntaxWarning on Python 3.8+.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SyntaxWarning)
+        fn = c.inline_expr("__debug__").pipe(c.item(0)).gen_converter()
+    with pytest.raises(TypeError):
+        fn(None)
+
+    # NFKC normalization at InputArg boundary & gen_random_suffix/delegate.
+    for bad in ("_ｎｏｎｅ", "ｄａｔａ_", "ｄｅｆ", "__ｄｅｂｕｇ__"):
+        with pytest.raises(ValueError):
+            c.input_arg(bad)
+
+    assert c.tuple(
+        c.input_arg("ｉｎｔ"),
+        c.call_func(int, c.item(0)),
+    ).execute(["03"], **{"int": str}) == (str, 3)
+
+    fn_sig = c.tuple(c.this, c.input_arg("ｉｎｔ")).gen_converter(
+        signature="data_, ｉｎｔ"
+    )
+    assert fn_sig(1, 2) == (1, 2)
+
+    bold_pipe = "\U0001d429\U0001d422\U0001d429\U0001d41e_"  # NFKC -> "pipe_"
+    fn_pipe = c.this.pipe(
+        c.this + c.input_arg(bold_pipe), label_output="lbl"
+    ).gen_converter()
+    assert fn_pipe(10, pipe_=5) == 15
+
+    # Rule-1 and walk edge cases: non-string __naive_values__ key, chained
+    # comparisons, shadowed subst_map replacement, and shadowed outer name.
+    assert (
+        c.item("a")
+        .pipe(c.inline_expr("0 < {} < 10").pass_args(c.this))
+        .execute({"a": 5})
+        is True
+    )
+    assert (
+        c.item("a")
+        .pipe(c.inline_expr("__naive_values__[0] + {}").pass_args(c.this))
+        .gen_converter()
+        is not None
+    )
+    fn_shadow_subst = c.this.pipe(
+        c.inline_expr("[{} + {} for x in [1]]").pass_args(
+            c.this, c.input_arg("x")
+        )
+    ).gen_converter(signature="data_, x")
+    assert fn_shadow_subst(10, 5) == [15]
+    fn_shadow_outer = c.this.pipe(
+        c.inline_expr("x + {}").pass_args(c.this)
+    ).gen_converter(signature="data_, x")
+    with pytest.raises(NameError):
+        fn_shadow_outer(10, 5)

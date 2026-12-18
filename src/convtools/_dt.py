@@ -913,7 +913,7 @@ class DatetimeFormat(BaseConversion):
             code.add_line(assignment_code, 0)
 
         f_string_code = "".join(result) % code_params.get_format_args()
-        code.add_line(f'return f"{f_string_code}"', 0)
+        code.add_line(f'return f"""{f_string_code}"""', 0)
         return code
 
     def gen_code_and_update_ctx(self, code_input, ctx):

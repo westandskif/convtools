@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from operator import attrgetter, index, itemgetter
 from typing import Any, Callable, List, Optional, Tuple
 
-from ._aggregations import _code_reads_name
+from ._ast import code_reads_name as _code_reads_name
 from ._base import (
     BaseConversion,
     EscapedString,

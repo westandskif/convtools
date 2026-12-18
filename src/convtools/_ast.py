@@ -86,7 +86,7 @@ MAX_PAREN_DEPTH = 64
 
 def lambda_walrus_names(body: ast.AST) -> FrozenSet[str]:
     """Collect ``NamedExpr`` target names bound in a lambda's scope."""
-    if NAMED_EXPR is None:
+    if NAMED_EXPR is None:  # pragma: no cover
         return frozenset()
     names: set = set()
     stack: List[ast.AST] = [body]
@@ -188,6 +188,17 @@ def free_names(tree: ast.AST) -> FrozenSet[str]:
     return frozenset(free)
 
 
+def code_reads_name(code: str, name: str, mode: str) -> bool:
+    """Return True if ``code`` reads ``name`` as a free variable."""
+    if name not in code:
+        return False
+    try:
+        tree = ast.parse(code, mode=mode)
+    except RecursionError:
+        return True
+    return name in free_names(tree)
+
+
 def _max_nesting_depth(code: str) -> int:
     depth = 0
     max_depth = 0
@@ -195,17 +206,14 @@ def _max_nesting_depth(code: str) -> int:
         if ch in "([{":
             depth += 1
             max_depth = max(max_depth, depth)
-        elif ch in ")]}":
-            if depth:
-                depth -= 1
+        elif ch in ")]}" and depth:
+            depth -= 1
     return max_depth
 
 
 def _is_balanced_outer_parens(code: str) -> bool:
     if len(code) < 2 or code[0] != "(" or code[-1] != ")":
         return False
-    if code == "()":
-        return True
     try:
         ast.parse(code[1:-1], mode="eval")
     except (SyntaxError, RecursionError):
@@ -220,8 +228,12 @@ def _has_forbidden_expr(tree: ast.AST) -> bool:
 
 
 def _has_runtime_node(tree: ast.AST) -> bool:
+    # Exclude __debug__, which CPython constant-folds to True/False before
+    # emitting literal SyntaxWarnings on Python 3.8+ (matching _reducers.py).
     return any(
-        isinstance(node, _RUNTIME_VALUE_NODES) for node in ast.walk(tree)
+        isinstance(node, _RUNTIME_VALUE_NODES)
+        and not (isinstance(node, ast.Name) and node.id == "__debug__")
+        for node in ast.walk(tree)
     )
 
 
@@ -338,7 +350,7 @@ def _is_pure_slice(
             or _is_pure_operand(part, pure_local_names, naive_keys)
             for part in (inner.lower, inner.upper, inner.step)
         )
-    if (
+    return (
         isinstance(inner, ast.Call)
         and isinstance(inner.func, ast.Name)
         and isinstance(inner.func.ctx, ast.Load)
@@ -349,9 +361,7 @@ def _is_pure_slice(
             and _is_pure_operand(arg, pure_local_names, naive_keys)
             for arg in inner.args
         )
-    ):
-        return True
-    return False
+    )
 
 
 def _matches_rule1(
@@ -500,10 +510,9 @@ def _collect_and_validate_walk(
             node, shadowed
         ):
             child_deferred = in_deferred
-            if isinstance(node, ast.Lambda) and field == "body":
-                child_deferred = True
-            elif isinstance(node, ast.GeneratorExp) and not (
-                parent is node.generators[0] and field == "iter"
+            if (isinstance(node, ast.Lambda) and field == "body") or (
+                isinstance(node, ast.GeneratorExp)
+                and not (parent is node.generators[0] and field == "iter")
             ):
                 child_deferred = True
             stack.append(
@@ -530,16 +539,14 @@ def _splice_name_spans(
     for node, replacement in spans:
         expected_bytes = node.id.encode("utf-8")
         start = line_offsets[node.lineno - 1] + node.col_offset
-        end = start + len(expected_bytes)
-        if code_bytes[start:end] != expected_bytes:
-            return None
         end_lineno = getattr(node, "end_lineno", None)
         end_col_offset = getattr(node, "end_col_offset", None)
-        if (
-            end_lineno is not None
-            and end_col_offset is not None
-            and end != line_offsets[end_lineno - 1] + end_col_offset
-        ):
+        end = (
+            line_offsets[end_lineno - 1] + end_col_offset
+            if end_lineno is not None and end_col_offset is not None
+            else start + len(expected_bytes)
+        )
+        if code_bytes[start:end] != expected_bytes:
             return None
         rep_bytes = (
             what_rep_bytes

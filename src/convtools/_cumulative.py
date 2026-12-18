@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from ._base import (
     BaseConversion,
+    ConversionException,
     EscapedString,
     If,
     LabelConversion,
@@ -13,6 +14,22 @@ from ._base import (
     Namespace,
     PipeConversion,
 )
+
+
+def _check_not_in_reducer(ctx):
+    # Design decision: c.cumulative and c.cumulative_reset track running state
+    # in a single _labels slot across evaluations, which conflicts with
+    # per-group state and repeated non-piped reducer operand evaluation.
+    # Pre-compute cumulative values before aggregating via
+    # c.iter(...).pipe(c.aggregate(...)).
+    if any(
+        manager.scope_label_writes is not None
+        for manager in ctx.get("current_reduce_manager", ())
+    ):
+        raise ConversionException(
+            "c.cumulative and c.cumulative_reset cannot be used inside "
+            "reducers; pre-compute with c.iter(...).pipe(c.aggregate(...))"
+        )
 
 
 class CumulativeReset(BaseConversion):
@@ -36,9 +53,7 @@ class CumulativeReset(BaseConversion):
         self.contents |= BaseConversion.ContentTypes.NEW_LABEL
 
     def gen_code_and_update_ctx(self, code_input, ctx):
-        managers = ctx.get("current_reduce_manager")
-        if managers:
-            managers[-1].note_label_write(self.label_name)
+        _check_not_in_reducer(ctx)
         return (
             f"(_labels.pop({repr(self.label_name)}, None), "
             f"{self.parent.gen_code_and_update_ctx(code_input, ctx)})[1]"
@@ -95,6 +110,7 @@ class Cumulative(BaseConversion):
         self.contents |= BaseConversion.ContentTypes.NEW_LABEL
 
     def gen_code_and_update_ctx(self, code_input, ctx):
+        _check_not_in_reducer(ctx)
         return PipeConversion(
             self.parent,
             If(

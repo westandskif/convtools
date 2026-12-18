@@ -2624,6 +2624,32 @@ def test_group_by_deep_expressions_and_key_equality_edge_cases():
             )
             .execute([{"k": 1}, {"k": 2}])
         ] == [1, 2]
+        assert [
+            t.interpolations[0].value.interpolations[0].value
+            for t in c.group_by(c.item("k"))
+            .aggregate(
+                c.inline_expr("t\"{{t'{{{x}}}'}}\"").pass_args(x=c.item("k"))
+            )
+            .execute([{"k": 1}, {"k": 2}])
+        ] == [1, 2]
+        assert [
+            (t.interpolations[0].value, t.interpolations[0].expression)
+            for t in c.group_by(c.item("k"))
+            .aggregate(
+                c.inline_expr('t"{{(w := {x})}}"').pass_args(x=c.item("k"))
+            )
+            .execute([{"k": 1}, {"k": 2}])
+        ] == [(1, "(w := signature_)"), (2, "(w := signature_)")]
+        assert [
+            t.interpolations[0].value
+            for t in c.group_by(c.item("k"))
+            .aggregate(
+                c.inline_expr(
+                    't"{{(1 if {x} else (lambda: {x}))}}"'
+                ).pass_args(x=c.item("k"))
+            )
+            .execute([{"k": 1}, {"k": 2}])
+        ] == [1, 1]
 
     # F-string format_spec is never replaced as a whole node even when matching a key.
     assert c.group_by(c.inline_expr("f'.2f'")).aggregate(
@@ -2751,3 +2777,188 @@ def test_unweighted_average_and_dict_key_first_and_zero_reducer_paths():
     it = iter([1, 2, 3])
     assert c.aggregate(42).execute(it) == 42
     assert list(it) == []
+
+    # Duplicate group_by keys deduplicate in key replacement; lambda kw_defaults
+    # (including None entries and walrus) are traversed safely.
+    assert c.group_by(c.item("a"), c.item("a")).aggregate(
+        (c.item("a"), R.Count())
+    ).execute([{"a": 1}, {"a": 1}, {"a": 2}]) == [(1, 2), (2, 1)]
+    if sys.version_info >= (3, 8):
+        fns = (
+            c.group_by(c.item("a"))
+            .aggregate(
+                c.inline_expr(
+                    "(lambda *, a, b=(w := {x}): (a, b, w))"
+                ).pass_args(x=c.item("a"))
+            )
+            .execute([{"a": 1}, {"a": 2}])
+        )
+        assert [fn(a=9) for fn in fns] == [(9, 1, 1), (9, 2, 2)]
+
+
+def test_grouper_lazy_iteration_and_materialization():
+    R = c.ReduceFuncs
+
+    # Per-group labels stream in lockstep with downstream .iter().
+    assert list(
+        c.group_by(c.this)
+        .aggregate(c.this.add_label("k"))
+        .iter((c.this, c.label("k")))
+        .execute([1, 2])
+    ) == [(1, 1), (2, 2)]
+
+    # .to_iter() and .take_while() evaluate group outputs lazily.
+    it = (
+        c.group_by(c.this)
+        .aggregate(c.naive(1) / c.this)
+        .to_iter()
+        .execute([1, 0])
+    )
+    assert next(it) == 1.0
+    assert list(
+        c.group_by(c.this)
+        .aggregate(c.naive(1) / c.this)
+        .take_while(c.this > 0.6)
+        .execute([1, 2, 0])
+    ) == [1.0]
+
+    # .to_iter().to_iter() is idempotent; .filter() preserves list on Grouper
+    # and stays lazy after .to_iter().
+    g = c.group_by(c.this).aggregate(c.this)
+    g_iter = g.to_iter()
+    assert g_iter.to_iter() is g_iter
+    assert g.filter(c.this > 1).execute([1, 2, 3]) == [2, 3]
+    filtered_it = g.to_iter().filter(c.this > 1).execute([1, 2, 3])
+    assert not isinstance(filtered_it, list)
+    assert list(filtered_it) == [2, 3]
+
+    # .as_type(list) returns self; other casts stream from the generator.
+    assert g.as_type(list) is g
+    assert g.as_type(tuple).execute([1, 2, 1]) == (1, 2)
+    assert c.group_by(c.this).aggregate((c.this, R.Count())).as_type(
+        dict
+    ).execute([1, 2, 1]) == {1: 2, 2: 1}
+    assert c.aggregate(R.Array(c.this)).as_type(tuple).execute([1, 2]) == (
+        1,
+        2,
+    )
+    assert list(c.aggregate(R.Array(c.this)).to_iter().execute([1, 2])) == [
+        1,
+        2,
+    ]
+    assert list(
+        c.aggregate(R.Array(c.this)).iter(c.this * 2).execute([1, 2])
+    ) == [2, 4]
+
+    # Other lazy iterator methods stream from Grouper without materializing.
+    assert list(
+        c.group_by(c.this)
+        .aggregate([c.this, c.this])
+        .flatten()
+        .execute([1, 2])
+    ) == [1, 1, 2, 2]
+    assert list(
+        c.group_by(c.this)
+        .aggregate(c.this)
+        .drop_while(c.this < 2)
+        .execute([1, 2, 3])
+    ) == [2, 3]
+    assert list(
+        c.group_by(c.this)
+        .aggregate({"v": c.this})
+        .iter_mut(c.Mut.set_item("v", c.item("v") * 10))
+        .execute([1, 2])
+    ) == [{"v": 10}, {"v": 20}]
+    assert list(
+        c.group_by(c.this).aggregate(c.this).iter_windows(2).execute([1, 2, 3])
+    ) == [(1,), (1, 2), (2, 3), (3,)]
+    assert list(
+        c.group_by(c.this)
+        .aggregate(c.this % 2)
+        .iter_unique()
+        .execute([1, 2, 3])
+    ) == [1, 0]
+
+    # drop_while consumes through the first retained group (and stops before
+    # later error groups); delayed closures still see shared _labels state.
+    dw_it = (
+        c.group_by(c.this)
+        .aggregate(c.naive(1) / c.this)
+        .drop_while(c.this > 0.6)
+        .execute([1, 2, 0])
+    )
+    assert next(dw_it) == 0.5
+    delayed_label_fns = (
+        c.group_by(c.this)
+        .aggregate(c.this.add_label("k"))
+        .iter(c.inline_expr("lambda: {}").pass_args(c.label("k")))
+        .as_type(list)
+        .execute([1, 2])
+    )
+    assert [fn() for fn in delayed_label_fns] == [2, 2]
+
+    # sort(reverse=...) and tap() keep receiving a concrete list.
+    assert c.group_by(c.this).aggregate(c.this).sort(
+        reverse=c.this.len() > 1
+    ).execute([1, 2, 3]) == [3, 2, 1]
+    assert c.group_by(c.this).aggregate(c.this).tap(
+        c.Mut.custom(c.this.call_method("reverse"))
+    ).execute([1, 2, 3]) == [3, 2, 1]
+
+
+def test_cumulative_disallowed_inside_reducers():
+    R = c.ReduceFuncs
+    running = c.cumulative(c.this, c.this + c.PREV)
+    reset = c.cumulative_reset("run")
+
+    for bad_conv in (
+        c.aggregate(R.Sum(running)),
+        c.aggregate((R.Array(running), R.Last(running))),
+        c.aggregate(R.Sum(c.this, where=running > 0)),
+        c.aggregate(R.Sum(c.this, initial=running)),
+        c.aggregate(R.Sum(c.this, default=running)),
+        c.aggregate(R.ArraySorted(c.this, key=running)),
+        c.aggregate(R.Sum(reset)),
+        c.aggregate(
+            R.Array(
+                c.aggregate(R.Sum(c.this).cumulative(c.this, c.this + c.PREV))
+            )
+        ),
+        c.aggregate(
+            R.Array(c.aggregate(R.Sum(c.this).cumulative_reset("run")))
+        ),
+    ):
+        with pytest.raises(
+            c.ConversionException, match="cannot be used inside reducers"
+        ):
+            bad_conv.gen_converter()
+
+    # Pre-computing before aggregate and post-loop group_by outputs still work.
+    assert c.iter(running).pipe(
+        c.aggregate((R.Array(c.this), R.Last(c.this)))
+    ).execute([1, 2, 3]) == ([1, 3, 6], 6)
+    assert c.group_by(c.item("k")).aggregate(
+        {
+            "k": c.item("k"),
+            "run": R.Sum(c.item("v")).cumulative(c.this, c.this + c.PREV),
+        }
+    ).execute(
+        [{"k": "a", "v": 1}, {"k": "a", "v": 2}, {"k": "b", "v": 4}]
+    ) == [
+        {"k": "a", "run": 3},
+        {"k": "b", "run": 7},
+    ]
+
+
+def test_ast_and_reducer_recursion_fallbacks(monkeypatch):
+    import ast as ast_mod
+
+    from convtools._ast import code_reads_name
+    from convtools._reducers import _has_runtime_name
+
+    def _raise_recursion(*args, **kwargs):
+        raise RecursionError("boom")
+
+    monkeypatch.setattr(ast_mod, "parse", _raise_recursion)
+    assert code_reads_name("x + 1", "x", "eval") is True
+    assert _has_runtime_name("x + 1") is False

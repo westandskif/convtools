@@ -18,7 +18,13 @@ windows, see [Window functions](./window_funcs.md).
 
 The syntax to define aggregations is as follows:
 
- * `c.group_by(key1, key2, ...).aggregate(result)` returns list of results
+ * `c.group_by(key1, key2, ...).aggregate(result)` returns a list of results.
+   Chaining iterator methods (`.to_iter()`, `.iter(...)`, `.take_while(...)`,
+   `.drop_while(...)`, `.flatten()`, `.iter_mut(...)`, `.iter_windows(...)`,
+   `.iter_unique()`, or `.to_iter().filter(...)`) streams per-group outputs
+   lazily as an iterator; `.filter(...)` and `.as_type(...)` also stream from
+   that generator to avoid an intermediate list while still materializing the
+   final collection (`.as_type(list)` returns the list directly).
  * `c.aggregate(result)` returns the result
 
 where `result` is any conversion (_`dict`, `c.call_func`, whatever_) made up
@@ -188,9 +194,11 @@ Notes:
    `n` (positive int), second is the value conversion.
  * note 6: `DictFirstN(n, key, value)` / `DictLastN(n, key, value)` — first
    positional arg is `n` (positive int); key and value are row conversions.
- * note 7: `Average(value, weight)` sums `value * weight` and divides by
-   the sum of the weights. The default weight is `1`. A row with a `None`
-   value or weight is skipped. A zero total weight returns `default`.
+ * note 7: `Average(value)` accumulates values and counts directly without
+   multiplying by `1`; `Average(value, weight)` sums `value * weight` and
+   divides by the sum of the weights (including when `weight=1` is passed
+   explicitly). A row with a `None` value or weight is skipped. A zero total
+   weight returns `default`.
  * note 8: `Sum` and `DictSum` treat every falsy value as `0`. This includes
    empty lists. `Sum` and `SumOrNone` use `+` even with `initial=list`, so
    repeated list concatenation takes quadratic time. For lists per key, use
@@ -214,9 +222,16 @@ can lose precision when an integer origin is rounded on float subtraction.
 
 ## Advanced: execution order, operand evaluation, and label scoping
 
-* **Input consumption**. Both `aggregate` and `group_by` read the full input.
-  `First` keeps the first matching value and still checks `where=` on later
-  rows. Limit an infinite stream before passing it to either operation.
+* **Input consumption and lazy grouped output**. Both `aggregate` and
+  `group_by` read the full input before producing results. `First` keeps the
+  first matching value and still checks `where=` on later rows; limit an
+  infinite stream before passing it to either operation. Chaining iterator
+  methods (`.to_iter()`, `.iter(...)`, `.take_while(...)`, etc.) onto
+  `group_by(...).aggregate(...)` still consumes the input rows eagerly at call
+  time, then evaluates each group's output expression lazily as the returned
+  iterator advances (`drop_while` consumes through the first retained group,
+  and delayed closures reading `c.label(...)` still observe shared label
+  state).
 * **Evaluation order**. Reducers run in declaration order for each row.
   Each occurrence accumulates independently.
   - A **piped input** consumed by one or more reducers is bound once per row
@@ -249,10 +264,12 @@ can lose precision when an integer origin is rounded on float subtraction.
   `c.item("key")` in both the grouping and the output.
 * **Label scoping inside reducers:** A label written inside a reducer argument
   (`where`, a value expression, `initial`, or `default`; via `add_label`,
-  `label_input`, `label_output`, or `c.cumulative` / `c.cumulative_reset`) is
-  visible only within that same argument. Reading it from another argument of
-  the reducer, a sibling reducer, the aggregate output, or `group_by` keys
-  raises `ConversionException` at compile time. For a last value use
+  `label_input`, or `label_output`) is visible only within that same argument.
+  Reading it from another argument of the reducer, a sibling reducer, the
+  aggregate output, or `group_by` keys raises `ConversionException` at compile
+  time. Using `c.cumulative` or `c.cumulative_reset` inside reducer arguments
+  also raises `ConversionException` at compile time; pre-compute running values
+  with `c.iter(...).pipe(c.aggregate(...))` instead. For a last value use
   `c.ReduceFuncs.Last`; to reuse an expensive row calculation across reducers,
   pre-project with `c.iter(...).pipe(c.aggregate(...))`. (This check is per
   aggregate: reads inside a nested aggregate, or after the aggregate via

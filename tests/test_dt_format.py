@@ -101,6 +101,25 @@ def test_datetime_format_literal_escapes():
         expected = dt.strftime(fmt)
         assert result == expected, repr(fmt)
 
+    # Explicit signature disables naive warming (__naive_values__["_v"] uses
+    # double quotes inside the generated f-string).
+    for fmt in ("%B", '"%B"', "'''%B'''", '"""%B"""', '%B"'):
+        fn = c.format_dt(fmt).gen_converter(signature="data_")
+        assert fn(dt) == dt.strftime(fmt), repr(fmt)
+
+    # Nested inside raw double-quoted f-strings (Python <3.12) and reducers,
+    # PipeConversion keeps double-quoted __naive_values__ / literals isolated.
+    for fmt in ("%Y-%m-%d", "%Z"):
+        v = c.inline_expr('f"{{{}}}"').pass_args(c.format_dt(fmt))
+        assert c.aggregate(c.ReduceFuncs.First(v)).execute(
+            [dt.date()]
+        ) == dt.date().strftime(fmt)
+    v_parse = c.inline_expr('f"{{{}}}"').pass_args(c.datetime_parse("%Y-%j"))
+    assert (
+        c.aggregate(c.ReduceFuncs.First(v_parse)).execute(["2024-002"])
+        == "2024-01-02 00:00:00"
+    )
+
 
 def test_datetime_format_exceptions():
     for bad_fmt in (123,):

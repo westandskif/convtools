@@ -2,8 +2,10 @@
 
 **Changed**
 
-- Removed pipe inlining, identity shortcuts, and operator and method pushdown.
-  Ordinary pipes call a helper, including pipes starting with `c.this`.
+- Removed heuristic weight-based pipe inlining, identity shortcuts, and
+  operator and method pushdown. Unlabeled pipes outside aggregations and raw
+  `c.inline_expr(...)` templates now use AST-verified single-render inlining
+  when safe and fall back to calling a helper otherwise.
 - `aggregate` and `group_by` now scan the full input in declaration order.
   Each reducer occurrence gets its own accumulator. `First` continues checking
   `where` after finding a match. Limit unbounded inputs before aggregating.
@@ -22,14 +24,27 @@
   `value` even when it calls `len`.
 - Nested aggregations compile independently. Reusing one as both a grouping
   key and an output expression can raise `ConversionException`.
+- `c.cumulative` and `c.cumulative_reset` can no longer be used inside
+  reducer arguments (raising `ConversionException` at compile time);
+  pre-compute cumulative values via `c.iter(...).pipe(c.aggregate(...))`.
 - `Sum` and `SumOrNone` use `+` even with a factory initializer. Repeated list
   concatenation with `initial=list` now takes quadratic time.
-- `Average` applies each weight, including constants and the default of one.
-  Values must support multiplication by that weight. Sorted reducers sort
-  their own values when producing the result.
+- Omitted `Average` weights accumulate `[sum, count]` directly without
+  multiplying by `1`; explicitly passing `weight=` (including `weight=1`)
+  applies `value * weight`. Sorted reducers sort their own values when
+  producing the result.
 
 **Bugfix**
 
+- `group_by` key replacement inside Python 3.14 t-string interpolations now
+  keeps `Interpolation.str` valid on Python 3.14.0 as well as nested
+  t-strings and `lambda` / walrus interpolations.
+- `c.input_arg` and generated helper names now normalize Unicode identifiers
+  via NFKC consistently, preventing fullwidth parameter names from shadowing
+  reserved names, generated helpers, or builtins.
+- `c.format_dt` with an explicit `signature=` no longer fails with
+  `SyntaxError` on Python `<3.12` when formatting locale tokens (`%a`, `%A`,
+  `%b`, `%B`, `%p`).
 - Nested pipes in `Table.update_all` can read the row through `c.col`.
 - `Average` evaluates `default=` in the outer aggregation scope. Generated
   helpers receive the label dictionary and missing-value sentinel when needed.

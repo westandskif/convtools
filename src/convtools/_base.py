@@ -323,6 +323,7 @@ class BaseConversion(Generic[CT]):
         generated_names = ctx[self.GENERATED_NAMES]
         reserved = ctx[self.INPUT_ARG_RENAME_MAP]
         signature_names = ctx[self.SIGNATURE_PARAM_NAMES]
+        outer_param_nfkc = ctx[self.OUTER_PARAM_NFKC]
         for _ in range(10):
             suffix = self.gen_random_name("_", ctx)
             composed = tuple(f"{prefix}{suffix}" for prefix in global_prefixes)
@@ -330,6 +331,7 @@ class BaseConversion(Generic[CT]):
                 name in generated_names
                 or name in reserved
                 or name in signature_names
+                or unicodedata.normalize("NFKC", name) in outer_param_nfkc
                 for name in composed
             ):
                 continue
@@ -661,7 +663,7 @@ class BaseConversion(Generic[CT]):
 
             delegate = any(
                 hasattr(builtins, name) or name in self.FIXED_CTX_NAMES
-                for name in outer_param_names
+                for name in ctx[self.OUTER_PARAM_NFKC]
             )
 
             if signature is not None:
@@ -1774,13 +1776,21 @@ class InputArg(BaseConversion):
 
     def __init__(self, name: str):
         super().__init__()
+        if not name.isidentifier():
+            raise ValueError(f"invalid input arg name {name!r}")
+        # Design decision: NFKC-normalize and reject reserved/keyword/__debug__
+        # names at parameter boundaries (InputArg.__init__, ast.parse-backed
+        # _signature_param_names, gen_random_name/suffix, gen_converter) so
+        # downstream codegen (e.g. PipeConversion._try_inline) can rely on
+        # normalized parameter names without re-checking.
+        normalized = unicodedata.normalize("NFKC", name)
         if (
-            not name.isidentifier()
-            or iskeyword(name)
-            or name in self.RESERVED_NAMES
+            iskeyword(normalized)
+            or normalized in self.RESERVED_NAMES
+            or normalized == "__debug__"
         ):
             raise ValueError(f"invalid input arg name {name!r}")
-        self.name = name
+        self.name = normalized
 
     def gen_code_and_update_ctx(self, code_input, ctx):
         stack = ctx.get(BaseConversion.INPUT_ARG_RENAMED_STACK)
@@ -3617,11 +3627,6 @@ class PipeConversion(BaseConversion):
             raw_type = type(raw_conv)
             if raw_type is InputArg:
                 outer_name = raw_conv.gen_code_and_update_ctx(None, ctx)
-                if (
-                    unicodedata.normalize("NFKC", def_name) != def_name
-                    or unicodedata.normalize("NFKC", outer_name) != outer_name
-                ):
-                    return None
                 if def_name != outer_name:
                     subst_map[def_name] = outer_name
                 pure_local_names.add(def_name)
@@ -3629,20 +3634,12 @@ class PipeConversion(BaseConversion):
                 def_name in ("_none", LabelConversion.labels_code_name)
                 and raw_type is EscapedString
             ):
-                if def_name in shadowed_outer_nfkc:
-                    return None
                 pure_local_names.add(def_name)
             else:
                 return None
 
         naive_to_opt = function_ctx.naive_to_optimize
         if naive_to_opt:
-            for name in naive_to_opt:
-                if (
-                    unicodedata.normalize("NFKC", name) != name
-                    or name in shadowed_outer_nfkc
-                ):
-                    return None
             pure_local_names.update(naive_to_opt)
 
         # Exact type checks so custom subclasses cannot bypass inlining guards.
@@ -3656,10 +3653,7 @@ class PipeConversion(BaseConversion):
                 what_code != "data_"
                 or "data_" in ctx[self.SIGNATURE_PARAM_NAMES]
             )
-        ) or (
-            what_type is InputArg
-            and unicodedata.normalize("NFKC", what_code) == what_code
-        )
+        ) or what_type is InputArg
 
         return try_inline_pipe(
             what_code=what_code,
@@ -3675,6 +3669,18 @@ class PipeConversion(BaseConversion):
             ),
             shadowed_outer_nfkc=shadowed_outer_nfkc,
         )
+
+    def to_code(self, code_input, ctx):
+        # Let top-level unlabeled This.pipe(...) (e.g. c.datetime_parse /
+        # c.format_dt) emit direct body code via where.to_code while keeping
+        # PipeConversion's helper isolation when nested in f-strings/reducers.
+        if (
+            type(self.what) is ThisConversion
+            and not self.label_input
+            and not self.label_output
+        ):
+            return self.where.to_code(code_input, ctx)
+        return None
 
     def gen_code_and_update_ctx(self, code_input, ctx):
         managers = ctx.get("current_reduce_manager")
