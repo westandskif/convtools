@@ -294,7 +294,6 @@ class BaseConversion(Generic[CT]):
         generated_names = ctx[self.GENERATED_NAMES]
         reserved = ctx[self.INPUT_ARG_RENAME_MAP]
         signature_names = ctx[self.SIGNATURE_PARAM_NAMES]
-        outer_param_nfkc = ctx[self.OUTER_PARAM_NFKC]
         name = unicodedata.normalize(
             "NFKC", prefix if prefix.startswith("_") else f"_{prefix}"
         )
@@ -309,7 +308,6 @@ class BaseConversion(Generic[CT]):
                 name not in generated_names
                 and name not in reserved
                 and name not in signature_names
-                and name not in outer_param_nfkc
                 and name not in self.FIXED_CTX_NAMES
                 and name != "__debug__"
                 and not iskeyword(name)
@@ -323,7 +321,6 @@ class BaseConversion(Generic[CT]):
         generated_names = ctx[self.GENERATED_NAMES]
         reserved = ctx[self.INPUT_ARG_RENAME_MAP]
         signature_names = ctx[self.SIGNATURE_PARAM_NAMES]
-        outer_param_nfkc = ctx[self.OUTER_PARAM_NFKC]
         for _ in range(10):
             suffix = self.gen_random_name("_", ctx)
             composed = tuple(f"{prefix}{suffix}" for prefix in global_prefixes)
@@ -331,7 +328,6 @@ class BaseConversion(Generic[CT]):
                 name in generated_names
                 or name in reserved
                 or name in signature_names
-                or unicodedata.normalize("NFKC", name) in outer_param_nfkc
                 for name in composed
             ):
                 continue
@@ -494,7 +490,6 @@ class BaseConversion(Generic[CT]):
     INPUT_ARG_RENAME_MAP = "_input_arg_rename_map"
     INPUT_ARG_RENAMED_STACK = "_input_arg_renamed_stack"
     SIGNATURE_PARAM_NAMES = "_signature_param_names"
-    OUTER_PARAM_NFKC = "_outer_param_nfkc"
     PIPE_INLINING_DISABLED = "_pipe_inlining_disabled"
     # Any literal key written into ctx must be listed here, including names
     # generated code assigns at run time; names produced by gen_random_name
@@ -513,7 +508,6 @@ class BaseConversion(Generic[CT]):
             INPUT_ARG_RENAME_MAP,
             INPUT_ARG_RENAMED_STACK,
             SIGNATURE_PARAM_NAMES,
-            OUTER_PARAM_NFKC,
             PIPE_INLINING_DISABLED,
             "__convtools__code_storage",
             "__exceptions_to_dump_sources",
@@ -554,7 +548,6 @@ class BaseConversion(Generic[CT]):
         ctx[cls.INPUT_ARG_RENAME_MAP] = {}
         ctx[cls.INPUT_ARG_RENAMED_STACK] = []
         ctx[cls.SIGNATURE_PARAM_NAMES] = set()
-        ctx[cls.OUTER_PARAM_NFKC] = frozenset()
         ctx[cls.PIPE_INLINING_DISABLED] = 0
         ctx["__convtools__code_storage"] = CodeStorage()
         ctx["__exceptions_to_dump_sources"] = cls.exceptions_to_dump_sources
@@ -651,11 +644,6 @@ class BaseConversion(Generic[CT]):
                             'c.input_arg("cls") requires '
                             "gen_converter(class_method=True)"
                         )
-            outer_param_names = set(input_arg_rename_map) | signature_names
-            ctx[self.OUTER_PARAM_NFKC] = frozenset(
-                unicodedata.normalize("NFKC", name)
-                for name in outer_param_names
-            )
             for name in input_arg_rename_map:
                 input_arg_rename_map[name] = self.gen_random_name(
                     f"_input_arg_{name}", ctx
@@ -663,7 +651,7 @@ class BaseConversion(Generic[CT]):
 
             delegate = any(
                 hasattr(builtins, name) or name in self.FIXED_CTX_NAMES
-                for name in ctx[self.OUTER_PARAM_NFKC]
+                for name in chain(input_arg_rename_map, signature_names)
             )
 
             if signature is not None:
@@ -777,7 +765,6 @@ class BaseConversion(Generic[CT]):
             del ctx[self.INPUT_ARG_RENAME_MAP]
             del ctx[self.INPUT_ARG_RENAMED_STACK]
             del ctx[self.SIGNATURE_PARAM_NAMES]
-            del ctx[self.OUTER_PARAM_NFKC]
             del ctx[self.PIPE_INLINING_DISABLED]
 
             if debug or (self.contents & self.ContentTypes.BREAKPOINT):
@@ -1778,11 +1765,11 @@ class InputArg(BaseConversion):
         super().__init__()
         if not name.isidentifier():
             raise ValueError(f"invalid input arg name {name!r}")
-        # Design decision: NFKC-normalize and reject reserved/keyword/__debug__
-        # names at parameter boundaries (InputArg.__init__, ast.parse-backed
-        # _signature_param_names, gen_random_name/suffix, gen_converter) so
-        # downstream codegen (e.g. PipeConversion._try_inline) can rely on
-        # normalized parameter names without re-checking.
+        # Design decision: NFKC-normalize at the true identifier boundaries
+        # (InputArg.__init__, gen_random_name, and ast.parse in
+        # _signature_param_names / _ast.py) and reject reserved/keyword/
+        # __debug__ names here so downstream codegen compares normalized names
+        # directly without re-normalizing or keeping a separate NFKC set.
         normalized = unicodedata.normalize("NFKC", name)
         if (
             iskeyword(normalized)
@@ -3610,8 +3597,11 @@ class PipeConversion(BaseConversion):
         if not stack or not isinstance(what_code, str):
             return None
         renamed = stack[-1]
-        shadowed_outer_nfkc = (
-            frozenset() if renamed else ctx[self.OUTER_PARAM_NFKC]
+        shadowed_outer_names = (
+            frozenset()
+            if renamed
+            else frozenset(ctx[self.INPUT_ARG_RENAME_MAP])
+            | ctx[self.SIGNATURE_PARAM_NAMES]
         )
 
         subst_map: Dict[str, str] = {}
@@ -3646,9 +3636,6 @@ class PipeConversion(BaseConversion):
         what_type = type(self.what)
         is_bound_local = (
             what_type is ThisConversion
-            and what_code.isidentifier()
-            and not iskeyword(what_code)
-            and unicodedata.normalize("NFKC", what_code) == what_code
             and (
                 what_code != "data_"
                 or "data_" in ctx[self.SIGNATURE_PARAM_NAMES]
@@ -3667,7 +3654,7 @@ class PipeConversion(BaseConversion):
             builtin_names=(
                 NaiveConversion._builtin_dict  # pylint: disable=protected-access
             ),
-            shadowed_outer_nfkc=shadowed_outer_nfkc,
+            shadowed_outer_names=shadowed_outer_names,
         )
 
     def to_code(self, code_input, ctx):

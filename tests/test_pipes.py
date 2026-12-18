@@ -1180,7 +1180,7 @@ def test_ast_try_inline_pipe_edge_cases():
         naive_keys=(),
         helper_names=(),
         builtin_names=frozenset({"int", "slice"}),
-        shadowed_outer_nfkc=frozenset(),
+        shadowed_outer_names=frozenset(),
     )
 
     # UTF-8 multi-byte prefix offset accuracy.
@@ -1271,7 +1271,7 @@ def test_ast_try_inline_pipe_edge_cases():
             naive_keys=(),
             helper_names=(),
             builtin_names=frozenset(),
-            shadowed_outer_nfkc=frozenset(),
+            shadowed_outer_names=frozenset(),
         )
         is None
     )
@@ -1288,7 +1288,7 @@ def test_ast_try_inline_pipe_edge_cases():
             naive_keys=(),
             helper_names=(),
             builtin_names=frozenset(),
-            shadowed_outer_nfkc=frozenset(),
+            shadowed_outer_names=frozenset(),
         )
         is None
     )
@@ -1305,7 +1305,7 @@ def test_ast_try_inline_pipe_edge_cases():
             naive_keys=(),
             helper_names=(),
             builtin_names=frozenset(),
-            shadowed_outer_nfkc=frozenset(),
+            shadowed_outer_names=frozenset(),
         )
         is None
     )
@@ -1322,7 +1322,7 @@ def test_ast_try_inline_pipe_edge_cases():
             naive_keys=(),
             helper_names=(),
             builtin_names=frozenset(),
-            shadowed_outer_nfkc=frozenset(),
+            shadowed_outer_names=frozenset(),
         )
         is None
     )
@@ -1337,7 +1337,7 @@ def test_pipe_inlining_debug_and_nfkc_boundaries():
     with pytest.raises(TypeError):
         fn(None)
 
-    # NFKC normalization at InputArg boundary & gen_random_suffix/delegate.
+    # NFKC normalization at InputArg boundary & suffix/delegate collision checks.
     for bad in ("_ｎｏｎｅ", "ｄａｔａ_", "ｄｅｆ", "__ｄｅｂｕｇ__"):
         with pytest.raises(ValueError):
             c.input_arg(bad)

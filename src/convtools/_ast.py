@@ -2,7 +2,6 @@
 
 import ast
 import sys
-import unicodedata
 from itertools import chain
 from typing import (
     Any,
@@ -454,9 +453,9 @@ def _matches_rule1(
 def _collect_and_validate_walk(
     root: ast.AST,
     var_input: str,
-    what_nfkc: Optional[str],
+    what_name: Optional[str],
     subst_map: Dict[str, str],
-    shadowed_outer_nfkc: FrozenSet[str],
+    shadowed_outer_names: FrozenSet[str],
 ) -> Optional[Tuple[List[Tuple[ast.Name, Optional[str]]], int]]:
     """Validate hygiene and collect ``ast.Name`` spans to replace.
 
@@ -485,7 +484,7 @@ def _collect_and_validate_walk(
                     or in_string_template
                 ):
                     return None
-                if shadowed and (what_nfkc is None or what_nfkc in shadowed):
+                if shadowed and (what_name is None or what_name in shadowed):
                     return None
                 spans.append((node, None))
                 var_input_count += 1
@@ -493,13 +492,10 @@ def _collect_and_validate_walk(
                 if not isinstance(node.ctx, ast.Load) or in_string_template:
                     return None
                 replacement = subst_map[name]
-                if unicodedata.normalize("NFKC", replacement) in shadowed:
+                if replacement in shadowed:
                     return None
                 spans.append((node, replacement))
-            elif (
-                shadowed_outer_nfkc
-                and unicodedata.normalize("NFKC", name) in shadowed_outer_nfkc
-            ):
+            elif name in shadowed_outer_names:
                 return None
             continue
 
@@ -577,7 +573,7 @@ def try_inline_pipe(
     naive_keys: Container[str],
     helper_names: Container[str],
     builtin_names: Container[str],
-    shadowed_outer_nfkc: FrozenSet[str],
+    shadowed_outer_names: FrozenSet[str],
 ) -> Optional[str]:
     """Return an inlined expression for ``what.pipe(where)`` or ``None``."""
     if (
@@ -612,20 +608,25 @@ def try_inline_pipe(
         walk_result = _collect_and_validate_walk(
             where_tree,
             var_input=var_input,
-            what_nfkc=None,
+            what_name=None,
             subst_map=subst_map,
-            shadowed_outer_nfkc=shadowed_outer_nfkc,
+            shadowed_outer_names=shadowed_outer_names,
         )
         if walk_result is not None and walk_result[1] == 1:
             spans = walk_result[0]
 
-    if spans is None and is_bound_local:
+    if (
+        spans is None
+        and is_bound_local
+        and isinstance(what_tree, ast.Name)
+        and what_tree.id == what_code
+    ):
         walk_result = _collect_and_validate_walk(
             where_tree,
             var_input=var_input,
-            what_nfkc=unicodedata.normalize("NFKC", what_code),
+            what_name=what_tree.id,
             subst_map=subst_map,
-            shadowed_outer_nfkc=shadowed_outer_nfkc,
+            shadowed_outer_names=shadowed_outer_names,
         )
         if walk_result is not None and walk_result[1] >= 1:
             spans = walk_result[0]
