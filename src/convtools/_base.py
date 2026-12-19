@@ -310,6 +310,7 @@ class BaseConversion(Generic[CT]):
                 and name not in signature_names
                 and name not in self.FIXED_CTX_NAMES
                 and name != "__debug__"
+                and not hasattr(builtins, name)
                 and not iskeyword(name)
             ):
                 generated_names.add(name)
@@ -348,11 +349,22 @@ class BaseConversion(Generic[CT]):
         ``ctx["__naive_values__"]`` retains it afterwards), so ``id`` reuse
         cannot alias two values.
         """
+        # Design decision: keep the raw prefix in the (prefix, id) cache key
+        # and sanitize only non-identifier candidates passed to gen_random_name
+        # so distinct prefixes (e.g. "a b" vs "ab") never alias into false
+        # merges in _replace_keys / IterUnique, while valid Unicode identifiers
+        # still flow through gen_random_name's NFKC collision check.
         prefixed_hash_to_name = ctx[self.PREFIXED_HASH_TO_NAME]
         prefixed_hash = (prefix, id(item_to_hash))
         if prefixed_hash in prefixed_hash_to_name:
             return prefixed_hash_to_name[prefixed_hash]
-        name = self.gen_random_name(prefix, ctx)
+        candidate = prefix if prefix.startswith("_") else f"_{prefix}"
+        name_prefix = (
+            prefix
+            if candidate.isidentifier()
+            else (var_name_from_string(prefix) or "v")
+        )
+        name = self.gen_random_name(name_prefix, ctx)
         prefixed_hash_to_name[prefixed_hash] = name
         return name
 
@@ -517,6 +529,7 @@ class BaseConversion(Generic[CT]):
             "defaultdict",
             "__deque__",
             "operator_itemgetter",
+            "operator_itemgetter_1",
             "operator_attrgetter",
             "operator_index",
             "operator_is",
@@ -1935,7 +1948,7 @@ class FunctionCtx:
                 self.kwargs_as_def_names,
                 [
                     f"{name}=__naive_values__[{repr(name)}]"
-                    for name in self.naive_to_optimize
+                    for name in sorted(self.naive_to_optimize)
                 ],
             )
         else:

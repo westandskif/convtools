@@ -23,6 +23,8 @@ from convtools._reducers import (
     SumReducer,
 )
 
+from .utils import get_code_str
+
 
 @pytest.fixture
 def dict_series():
@@ -2962,3 +2964,516 @@ def test_ast_and_reducer_recursion_fallbacks(monkeypatch):
     monkeypatch.setattr(ast_mod, "parse", _raise_recursion)
     assert code_reads_name("x + 1", "x", "eval") is True
     assert _has_runtime_name("x + 1") is False
+
+
+def test_grouper_naive_warming_and_gen_name_sanitization(monkeypatch):
+    from convtools import _aggregations
+
+    R = c.ReduceFuncs
+
+    def add_one(x):
+        return x + 1
+
+    # Invalid/non-identifier prefixes work at top level and inside Grouper.
+    for prefix in ("a b", "!!!", "123", 'a"b', ""):
+        assert (
+            c.naive(add_one, name_prefix=prefix).call(c.this).execute(4) == 5
+        )
+        assert (
+            c.aggregate(
+                R.Max(c.naive(add_one, name_prefix=prefix).call(c.this))
+            ).execute([1, 4, 2])
+            == 5
+        )
+        assert c.group_by(c.this % 2).aggregate(
+            R.Max(c.naive(add_one, name_prefix=prefix).call(c.this))
+        ).execute([1, 2, 3, 4]) == [4, 5]
+
+    # Raw prefix stays in gen_name cache key: "a b" and "ab" do not alias in
+    # _replace_keys, while matching "a b" and "a b" still deduplicate.
+    calls = 0
+
+    def tick():
+        nonlocal calls
+        calls += 1
+        return 7
+
+    def expr0(prefix):
+        return c.naive(tick, name_prefix=prefix).call()
+
+    assert c.group_by(c.this, expr0("a b")).aggregate(
+        (c.this, expr0("ab"))
+    ).execute([1, 2]) == [(1, 7), (2, 7)]
+    assert calls == 4
+
+    calls = 0
+    assert c.group_by(c.this, expr0("a b")).aggregate(
+        (c.this, expr0("a b"))
+    ).execute([1, 2]) == [(1, 7), (2, 7)]
+    assert calls == 2
+
+    # Row-dependent "a b" vs "ab" must not falsely merge in _replace_keys.
+    with pytest.raises(c.ConversionException):
+        c.group_by(c.naive(add_one, name_prefix="a b").call(c.this)).aggregate(
+            c.naive(add_one, name_prefix="ab").call(c.this)
+        ).gen_converter()
+
+    # IterUnique expression equality: distinct prefixes do not falsely merge,
+    # identical prefixes still share `by_`.
+    iu_calls = 0
+
+    def tracked(x):
+        nonlocal iu_calls
+        iu_calls += 1
+        return x
+
+    assert c.iter_unique(
+        c.naive(tracked, name_prefix="a b").call(c.this),
+        by_=c.naive(tracked, name_prefix="ab").call(c.this),
+    ).as_type(list).execute([1, 1, 2]) == [1, 2]
+    assert iu_calls == 5  # 3 by_ calls + 2 yielded element calls
+
+    iu_calls = 0
+    assert c.iter_unique(
+        c.naive(tracked, name_prefix="a b").call(c.this),
+        by_=c.naive(tracked, name_prefix="a b").call(c.this),
+    ).as_type(list).execute([1, 1, 2]) == [1, 2]
+    assert iu_calls == 3
+
+    # CodeStorage.add_sources: identical "a b" pipe helpers deduplicate,
+    # "a b" vs "ab" stay distinct, and multi-naive helpers emit sorted warmed
+    # parameters so deduplication is independent of evaluation order.
+    pipe_ab_prefix = c.this.pipe(
+        c.naive(add_one, name_prefix="a b").call(c.this)
+    )
+    pipe_ab_prefix2 = c.this.pipe(
+        c.naive(add_one, name_prefix="a b").call(c.this)
+    )
+    pipe_compact_prefix = c.this.pipe(
+        c.naive(add_one, name_prefix="ab").call(c.this)
+    )
+    assert c.group_by(pipe_ab_prefix).aggregate(
+        (pipe_ab_prefix2, R.Count())
+    ).execute([1, 1, 2]) == [(2, 2), (3, 1)]
+    with pytest.raises(c.ConversionException):
+        c.group_by(pipe_ab_prefix).aggregate(
+            pipe_compact_prefix
+        ).gen_converter()
+
+    val_a = object()
+    val_b = object()
+
+    def pair_id(x, y):
+        return (x is val_a, y is val_b)
+
+    pipe_ab = c.this.pipe(
+        c.inline_expr("({fn}({a}, {b}), {x})").pass_args(
+            fn=c.naive(pair_id),
+            a=c.naive(val_a, name_prefix="alpha"),
+            b=c.naive(val_b, name_prefix="beta"),
+            x=c.this,
+        )
+    )
+    pipe_ba = c.this.pipe(
+        c.inline_expr("({fn}({a}, {b}), {x})").pass_args(
+            b=c.naive(val_b, name_prefix="beta"),
+            a=c.naive(val_a, name_prefix="alpha"),
+            fn=c.naive(pair_id),
+            x=c.this,
+        )
+    )
+    multi_pipe_conv = (
+        c.group_by(pipe_ab).aggregate((pipe_ba, R.Count())).gen_converter()
+    )
+    assert multi_pipe_conv([1, 1, 2]) == [
+        (((True, True), 1), 2),
+        (((True, True), 2), 1),
+    ]
+    if sys.version_info >= (3, 7):
+        multi_pipe_code = get_code_str(multi_pipe_conv)
+        assert (
+            "__alpha=__naive_values__['__alpha'], "
+            "__beta=__naive_values__['__beta'], "
+            "__pair_id=__naive_values__['__pair_id']"
+        ) in multi_pipe_code
+
+    # Builtin-name exclusion in gen_random_name prevents shadowing __import__
+    # or __build_class__ and falsely merging with c.naive(__import__).
+    sentinel = object()
+    assert c.group_by(c.naive(sentinel, name_prefix="import__")).aggregate(
+        c.naive(__import__)
+    ).execute([1]) == [__import__]
+    assert c.group_by(
+        c.naive(sentinel, name_prefix="build_class__")
+    ).aggregate(c.naive(__build_class__)).execute([1]) == [__build_class__]
+
+    # Warmed params work with as_iter=True, deferred closures, and explicit
+    # signature collisions.
+    conv_iter = (
+        c.group_by(c.this)
+        .aggregate(
+            c.inline_expr("lambda: {fn}({k})").pass_args(
+                fn=c.naive(add_one, name_prefix="foo"), k=c.this
+            )
+        )
+        .to_iter()
+        .gen_converter(signature="data_, __foo")
+    )
+    fns = list(conv_iter([1, 2], 999))
+    assert [fn() for fn in fns] == [2, 3]
+
+    # On Python 3.7+, Grouper warms naive values; 260 distinct naive objects
+    # compile and run both on 3.7+ and under the simulated 3.6 fallback.
+    many_objs = [object() for _ in range(260)]
+    many_conv = c.aggregate(tuple(R.First(c.naive(obj)) for obj in many_objs))
+    assert many_conv.execute([1]) == tuple(many_objs)
+
+    warmed_code = get_code_str(
+        c.aggregate(R.Max(c.naive(add_one, name_prefix="fn").call(c.this)))
+    )
+    if sys.version_info >= (3, 7):
+        assert "__fn=__naive_values__" in warmed_code
+    else:  # pragma: no cover
+        assert "__fn=__naive_values__" not in warmed_code
+
+    monkeypatch.setattr(_aggregations, "PY_VERSION", (3, 6))
+    assert many_conv.execute([1]) == tuple(many_objs)
+    py36_code = get_code_str(
+        c.aggregate(R.Max(c.naive(add_one, name_prefix="fn").call(c.this)))
+    )
+    assert "__fn=__naive_values__" not in py36_code
+
+
+def test_count_reducer_zero_init_slot():
+    from convtools._reducers import CountReducer
+
+    R = c.ReduceFuncs
+
+    # Ordinary ungrouped and grouped Count() / Count(expr)
+    for data in (
+        [],
+        [{"k": "a", "v": None}],
+        [{"k": "a", "v": 1}, {"k": "a", "v": None}, {"k": "b", "v": 2}],
+    ):
+        assert c.aggregate(R.Count()).execute(data) == len(data)
+        assert c.aggregate(R.Count(c.item("v"))).execute(data) == sum(
+            1 for r in data if r["v"] is not None
+        )
+        assert c.aggregate(
+            R.Count(c.item("v"), where=c.item("k") == "a")
+        ).execute(data) == sum(
+            1 for r in data if r["k"] == "a" and r["v"] is not None
+        )
+
+    rows = [
+        {"k": "a", "v": None},
+        {"k": "a", "v": None},
+        {"k": "b", "v": 10},
+        {"k": "b", "v": 20},
+    ]
+    assert c.group_by(c.item("k")).aggregate(
+        (
+            c.item("k"),
+            R.Count(),
+            R.Count(c.item("v")),
+            R.Count(
+                c.item("v"),
+                where=c.and_(c.item("v").is_not(None), c.item("v") > 15),
+            ),
+            R.Sum(c.item("v")),
+        )
+    ).execute(rows) == [
+        ("a", 2, 0, 0, 0),
+        ("b", 2, 2, 1, 30),
+    ]
+
+    # Constant-folded Count operands (`None` and non-None literals)
+    assert c.aggregate(R.Count(c.naive(None))).execute([1, 2, 3]) == 0
+    assert c.aggregate(R.Count(c.naive(1))).execute([1, 2, 3]) == 3
+    assert c.aggregate(R.Count(c.naive(1))).execute([]) == 0
+
+    # Reducer-feeding pipe and label-scope isolation
+    assert c.aggregate(c.item("v").pipe(R.Count(c.this))).execute(rows) == 2
+    with pytest.raises(c.ConversionException, match="same argument"):
+        c.aggregate(
+            (R.Count(c.this.add_label("x")), c.label("x"))
+        ).gen_converter()
+
+    # Custom/typed defaults, explicit initial, subclasses, and instance
+    # overrides stay off the direct-init shortcut and preserve exact values.
+    for custom_default in (None, 0.0, False, 0):
+        res = c.aggregate(R.Count(default=custom_default)).execute([])
+        assert res == custom_default and type(res) is type(custom_default)
+        grp_res = (
+            c.group_by(c.item("k"))
+            .aggregate(R.Count(c.item("v"), default=custom_default))
+            .execute([{"k": "a", "v": None}])
+        )
+        assert grp_res == [custom_default] and type(grp_res[0]) is type(
+            custom_default
+        )
+
+    default_calls = 0
+
+    def make_default():
+        nonlocal default_calls
+        default_calls += 1
+        return -1
+
+    assert c.aggregate(R.Count(default=make_default)).execute([1]) == 1
+    assert default_calls == 0
+    assert c.aggregate(R.Count(default=make_default)).execute([]) == -1
+    assert default_calls == 1
+
+    assert c.aggregate(R.Count(initial=10)).execute([1, 2]) == 12
+    assert c.aggregate(R.Count(initial=10)).execute([]) == 10
+
+    class DoubleCount(CountReducer):
+        prepare_first_lines = ("%(result)s = 2",)
+        reduce_lines = ("%(result)s += 2",)
+
+    assert c.aggregate(DoubleCount()).execute([1, 2, 3]) == 6
+
+    inst_post = R.Count()
+    inst_post.post_conversion = c.this + 10
+    assert c.aggregate(inst_post).execute([1, 2]) == 12
+    assert c.aggregate(inst_post).execute([]) == 0
+
+    inst_first = R.Count()
+    inst_first.prepare_first_lines = ("%(result)s = 5",)
+    assert c.aggregate(inst_first).execute([1, 2]) == 6
+
+    # Ordinary Count emits zero-init without per-row `is _none` branch.
+    assert "is _none" not in get_code_str(c.aggregate(R.Count()))
+    assert "is _none" not in get_code_str(
+        c.group_by(c.item("k")).aggregate(R.Count())
+    )
+    assert "is _none" in get_code_str(c.aggregate(R.Count(default=None)))
+
+
+def test_array_reducer_ungrouped_empty_list_init():
+    from convtools._aggregations import ReduceManager
+    from convtools._reducers import ArrayReducer
+
+    R = c.ReduceFuncs
+
+    # Empty, falsy 1-element ([None], [False], [0], [""]), and multi-element
+    assert c.aggregate(R.Array(c.this)).execute([]) is None
+    for single in (None, False, 0, ""):
+        assert c.aggregate(R.Array(c.this)).execute([single]) == [single]
+    assert c.aggregate(R.Array(c.this)).execute([1, 2, 3]) == [1, 2, 3]
+    assert (
+        c.aggregate(R.Array(c.this, where=c.this > 10)).execute([1, 2]) is None
+    )
+
+    # Multiple ungrouped Array reducers in one aggregate must never alias.
+    a, b = c.aggregate((R.Array(c.item(0)), R.Array(c.item(1)))).execute(
+        [(1, 10), (2, 20)]
+    )
+    assert a == [1, 2] and b == [10, 20] and a is not b
+    a2, b2 = c.aggregate(
+        (R.Array(c.item(0), default=list), R.Array(c.item(1), default=list))
+    ).execute([])
+    assert a2 == [] and b2 == [] and a2 is not b2
+
+    # Callable default is strictly lazy (not called when >= 1 row accepted,
+    # even if the accepted element is None or False).
+    default_calls = 0
+
+    def make_empty():
+        nonlocal default_calls
+        default_calls += 1
+        return ["fallback"]
+
+    conv_lazy = c.aggregate(
+        R.Array(c.this, default=make_empty)
+    ).gen_converter()
+    assert conv_lazy([None]) == [None]
+    assert conv_lazy([False]) == [False]
+    assert default_calls == 0
+    assert conv_lazy([]) == ["fallback"]
+    assert default_calls == 1
+
+    # Default referencing an outer label / input_arg
+    assert c.this.add_label("outer_fallback").pipe(
+        c.aggregate(
+            R.Array(
+                c.this,
+                where=c.this > 10,
+                default=c.label("outer_fallback"),
+            )
+        )
+    ).execute([1, 2, 3]) == [1, 2, 3]
+
+    # Single-use self-returning iterator: __iter__ called exactly once (guards
+    # CPython 3.13+ ListComp double-__iter__ hazard).
+    class Once:
+        def __init__(self, items):
+            self._it = iter(items)
+            self.iter_calls = 0
+
+        def __iter__(self):
+            self.iter_calls += 1
+            if self.iter_calls > 1:
+                raise RuntimeError("iterated twice")
+            return self
+
+        def __next__(self):
+            return next(self._it)
+
+    once = Once([10, 20, 30])
+    assert c.aggregate(R.Array(c.this)).execute(once) == [10, 20, 30]
+    assert once.iter_calls == 1
+
+    # Mixed multi-reducer ungrouped aggregate
+    assert c.aggregate(
+        (R.Array(c.this), R.Count(), R.Sum(c.this), R.Max(c.this))
+    ).execute([3, 1, 2]) == ([3, 1, 2], 3, 6, 3)
+
+    # Grouped Array must stay independent per group (never shared via copy).
+    grouped_arrays = (
+        c.group_by(c.item(0))
+        .aggregate(R.Array(c.item(1)))
+        .execute([("a", 1), ("b", 2), ("a", 3)])
+    )
+    assert grouped_arrays == [[1, 3], [2]]
+    assert grouped_arrays[0] is not grouped_arrays[1]
+
+    # Guard against accidental mutable seed in grouped ReduceManager
+    mgr = ReduceManager("row", "agg_data", "_s", grouped=True)
+    with pytest.raises(AssertionError, match="immutable seeds"):
+        mgr.next_slot("[]")
+
+    # Subclass, explicit initial, deprecated multi-expr, instance overrides,
+    # label scopes, and cumulative rejection.
+    class CustomArray(ArrayReducer):
+        prepare_first_lines = ("%(result)s = ['first', %(value0)s]",)
+
+    assert c.aggregate(CustomArray(c.this)).execute([1, 2]) == ["first", 1, 2]
+    assert c.aggregate(R.Array(c.this, initial=list)).execute([1, 2]) == [1, 2]
+    assert c.aggregate(R.Array(c.this, initial=list)).execute([]) == []
+
+    with pytest.warns(DeprecationWarning, match="more than 1 expression"):
+        arr_2 = R.Array(c.item(0), c.item(1))
+    assert c.aggregate(arr_2).execute([(1, 2)]) == [1]
+
+    inst_arr = R.Array(c.this)
+    inst_arr.prepare_first_lines = ("%(result)s = ['inst', %(value0)s]",)
+    assert c.aggregate(inst_arr).execute([1, 2]) == ["inst", 1, 2]
+
+    with pytest.raises(c.ConversionException, match="same argument"):
+        c.aggregate(
+            (R.Array(c.this.add_label("x")), c.label("x"))
+        ).gen_converter()
+
+    with pytest.raises(
+        c.ConversionException, match="cannot be used inside reducers"
+    ):
+        c.aggregate(
+            R.Array(c.cumulative(c.this, c.this + c.PREV))
+        ).gen_converter()
+
+    assert "is _none" not in get_code_str(c.aggregate(R.Array(c.this)))
+
+
+def test_frequency_reducers_prebuilt_itemgetter_and_topk1():
+    from convtools._reducers import TopReducer
+
+    R = c.ReduceFuncs
+
+    # Ties preserve first-encountered order; non-orderable keys and NaN keys
+    # work without comparing or re-hashing keys.
+    o1, o2, o3 = object(), object(), object()
+    nan1, nan2 = float("nan"), float("nan")
+
+    for data, expected_mode, expected_top1, expected_top2 in (
+        (["b", "a", "b", "a", "c"], "b", ["b"], ["b", "a"]),
+        ([o2, o1, o2, o1, o3], o2, [o2], [o2, o1]),
+        ([1 + 2j, 3 + 4j, 3 + 4j], 3 + 4j, [3 + 4j], [3 + 4j, 1 + 2j]),
+        ([1, "a", "a", 1], 1, [1], [1, "a"]),
+        ([None, "x", None, "y", "y"], "y", ["y"], ["y", "x"]),
+        ([None, None], None, None, None),
+        ([], None, None, None),
+    ):
+        assert c.aggregate(R.Mode(c.this)).execute(data) == expected_mode
+        assert c.aggregate(R.TopK(1, c.this)).execute(data) == expected_top1
+        assert c.aggregate(R.TopK(2, c.this)).execute(data) == expected_top2
+
+    # NaN key identity is preserved (first NaN wins tie)
+    nan_mode = c.aggregate(R.Mode(c.this)).execute([nan1, nan2])
+    nan_top1 = c.aggregate(R.TopK(1, c.this)).execute([nan1, nan2])
+    assert nan_mode is nan1
+    assert len(nan_top1) == 1 and nan_top1[0] is nan1
+
+    # Custom default and where=
+    assert (
+        c.aggregate(
+            R.TopK(1, c.this, where=c.this > 10, default="empty")
+        ).execute([1, 2])
+        == "empty"
+    )
+    assert (
+        c.aggregate(
+            R.Mode(c.this, where=c.this > 10, default="empty")
+        ).execute([1, 2])
+        == "empty"
+    )
+
+    # Many small groups in group_by
+    small_groups = [(i % 20, v) for i in range(60) for v in ("x", "y", "y")]
+    grouped_res = (
+        c.group_by(c.item(0))
+        .aggregate((c.item(0), R.Mode(c.item(1)), R.TopK(1, c.item(1))))
+        .execute(small_groups)
+    )
+    assert grouped_res == [(i, "y", ["y"]) for i in range(20)]
+
+    # Exact-int guard on TopK(1): bool, int subclass, and TopReducer subclass
+    # stay on sorted(...)[:k] while returning the same result.
+    class MyInt(int):
+        pass
+
+    class CustomTop(TopReducer):
+        pass
+
+    for reducer in (
+        R.TopK(True, c.this),
+        R.TopK(MyInt(1), c.this),
+        CustomTop(1, c.this),
+    ):
+        assert c.aggregate(reducer).execute(["a", "b", "b"]) == ["b"]
+        code_str = get_code_str(c.aggregate(reducer))
+        assert "sorted(" in code_str
+        assert "operator_itemgetter_1" in code_str
+        assert "operator_itemgetter(1)" not in code_str
+
+    # Codegen checks: prebuilt operator_itemgetter_1 & linear max for TopK(1)
+    mode_code = get_code_str(c.aggregate(R.Mode(c.this)))
+    assert "operator_itemgetter_1" in mode_code
+    assert "operator_itemgetter(1)" not in mode_code
+
+    top1_code = get_code_str(c.aggregate(R.TopK(1, c.this)))
+    assert "operator_itemgetter_1" in top1_code
+    assert "operator_itemgetter(1)" not in top1_code
+    assert "max(" in top1_code and "sorted(" not in top1_code
+
+    top2_code = get_code_str(c.aggregate(R.TopK(2, c.this)))
+    assert "operator_itemgetter_1" in top2_code
+    assert "sorted(" in top2_code
+
+    # InputArg / signature shadowing checks
+    assert c.aggregate((R.TopK(1, c.this), c.input_arg("max"))).execute(
+        [1, 2, 2], max=99
+    ) == ([2], 99)
+    assert c.aggregate(R.TopK(1, c.this)).gen_converter(
+        signature="data_, max"
+    )([1, 2, 2], 99) == [2]
+    assert c.aggregate(
+        (R.Mode(c.this), c.input_arg("operator_itemgetter_1"))
+    ).execute([1, 1], operator_itemgetter_1=7) == (1, 7)
+    with pytest.raises(
+        c.ConversionException, match="signature parameter shadows"
+    ):
+        c.aggregate(R.Mode(c.this)).gen_converter(
+            signature="data_, operator_itemgetter_1"
+        )

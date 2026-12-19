@@ -7,7 +7,7 @@ from collections import deque
 from decimal import Decimal
 from fractions import Fraction
 from math import ceil, isinf
-from operator import is_
+from operator import is_, itemgetter
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -40,6 +40,9 @@ from ._utils import Code
 
 if TYPE_CHECKING:
     from ._aggregations import ReduceManager
+
+
+_ITEMGETTER_1 = itemgetter(1)
 
 
 def _has_runtime_name(code: str) -> bool:
@@ -213,11 +216,34 @@ class BaseReducer(BaseConversion):
             line % args for line in self.get_option("reduce_lines", ctx)
         )
 
+    _DIRECT_INIT_OVERRIDE_ATTRS = (
+        "prepare_first_lines",
+        "reduce_lines",
+        "post_conversion",
+    )
+
+    def _direct_init_code(self, manager: "ReduceManager") -> Optional[str]:
+        return None
+
+    def _gen_direct_result_code(
+        self, slot: str, manager: "ReduceManager", ctx
+    ) -> str:
+        raise NotImplementedError
+
     def gen_code_and_update_ctx(self, code_input, ctx) -> str:
         manager = self._get_reduce_manager(ctx)
         row = manager.loop_input
         not_none = self.get_option("works_with_not_none_only", ctx)
-        slot = manager.next_slot()
+        init_code = (
+            None
+            if any(
+                attr in vars(self) for attr in self._DIRECT_INIT_OVERRIDE_ATTRS
+            )
+            else self._direct_init_code(manager)
+        )
+        slot = manager.next_slot(
+            init_code if init_code is not None else "_none"
+        )
         code = Code()
         args = {"result": slot, "row": row}
         if not isinstance(self.where, _None):
@@ -240,7 +266,10 @@ class BaseReducer(BaseConversion):
                     code.add_line(f"if {check}:", 1)
 
         reduce_lines = self._render_reduce_lines(args, ctx)
-        if self.internals_are_public and not isinstance(self.initial, _None):
+        if init_code is not None:
+            for line in reduce_lines:
+                code.add_line(line, 0)
+        elif self.internals_are_public and not isinstance(self.initial, _None):
             code.add_line(f"if {slot} is _none:", 1)
             with manager.label_scope():
                 initial = self.initial.gen_code_and_update_ctx(row, ctx)
@@ -263,6 +292,8 @@ class BaseReducer(BaseConversion):
                         code.add_line(line, 0)
         manager.emit_reducer_code(code)
 
+        if init_code is not None:
+            return self._gen_direct_result_code(slot, manager, ctx)
         default_code = self._compile_default(manager, ctx)
         return self._gen_result_code(slot, default_code, ctx)
 
@@ -406,6 +437,26 @@ class CountReducer(OptionalExpressionReducer):
 
     works_with_not_none_only = (True,)
 
+    # Design decision: ordinary Count always holds a library-created exact int
+    # starting at 0 (immutable, safe in grouped defaultdict([...].copy) and
+    # matching CountReducer.default), so we skip the per-row `is _none` branch
+    # and return the slot directly post-loop. Identity-checking `self.default`
+    # preserves custom/typed defaults (e.g. False, 0.0, None), while exact-type
+    # and `vars(self)` checks protect subclasses and instance overrides.
+    def _direct_init_code(self, manager: "ReduceManager") -> Optional[str]:
+        if (
+            type(self) is CountReducer
+            and self.initial is _none
+            and self.default is CountReducer.default
+        ):
+            return "0"
+        return None
+
+    def _gen_direct_result_code(
+        self, slot: str, manager: "ReduceManager", ctx
+    ) -> str:
+        return slot
+
 
 class CountDistinctReducer(SingleExpressionReducer):
     default = NaiveConversion(0)
@@ -526,6 +577,27 @@ class ArrayReducer(SingleExpressionReducer):
     works_with_not_none_only = (False,)
     prepare_first_lines = ("%(result)s = [%(value0)s]",)
     reduce_lines = ("%(result)s.append(%(value0)s)",)
+
+    # Design decision: strictly ungrouped ordinary Array pre-allocates `[]`
+    # (never in grouped mode, where list.copy() would alias the list across
+    # groups) and checks truthiness post-loop (exact bijection with `_none`,
+    # keeping single-__iter__ semantics on Python 3.13+ vs ListComp). CPython's
+    # `[].append(x)` capacity over-allocation vs `[x]` is not a contract.
+    def _direct_init_code(self, manager: "ReduceManager") -> Optional[str]:
+        if (
+            not manager.grouped
+            and type(self) is ArrayReducer
+            and self.initial is _none
+            and len(self.expressions) == 1
+        ):
+            return "[]"
+        return None
+
+    def _gen_direct_result_code(
+        self, slot: str, manager: "ReduceManager", ctx
+    ) -> str:
+        default_code = self._compile_default(manager, ctx)
+        return f"({slot} if {slot} else {default_code})"
 
 
 def _safe_sqrt(x):
@@ -1205,11 +1277,18 @@ class TopReducer(_FrequencyReducer):
         super().__init__(key_conv, *args, **kwargs)
 
     def post_conversion(self, ctx):
-        from operator import itemgetter
-
-        ctx["operator_itemgetter"] = itemgetter
+        ctx["operator_itemgetter_1"] = _ITEMGETTER_1
+        # Design decision: exact-int TopK(1) uses linear `max` instead of
+        # `sorted(...)[:1]`, preserving exact insertion-order tie-breaking
+        # without comparing or hashing keys (bool/int subclasses stay on
+        # sorted). Raw c.inline_expr may not shadow Python builtins used by
+        # built-in reducers (matching PipeConversion and ModeReducer).
+        if type(self) is TopReducer and type(self.k) is int and self.k == 1:
+            return InlineExpr(
+                "[max({data}.items(), key=operator_itemgetter_1)[0]]"
+            ).pass_args(data=This)
         return InlineExpr(
-            "[k for k, v in sorted({data}.items(), key=operator_itemgetter(1), reverse=True)[:{k}]]"
+            "[k for k, v in sorted({data}.items(), key=operator_itemgetter_1, reverse=True)[:{k}]]"
         ).pass_args(data=This, k=self.k)
 
 
@@ -1218,11 +1297,9 @@ class ModeReducer(_FrequencyReducer):
         super().__init__(conv, *args, **kwargs)
 
     def post_conversion(self, ctx):
-        from operator import itemgetter
-
-        ctx["operator_itemgetter"] = itemgetter
+        ctx["operator_itemgetter_1"] = _ITEMGETTER_1
         return InlineExpr(
-            "max({data}.items(), key=operator_itemgetter(1))[0]"
+            "max({data}.items(), key=operator_itemgetter_1)[0]"
         ).pass_args(data=This)
 
 

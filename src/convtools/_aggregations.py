@@ -22,7 +22,7 @@ from ._reducers import (
     WelfordAccumulator,
     WelfordCovarianceAccumulator,
 )
-from ._utils import Code, ast_unparse
+from ._utils import PY_VERSION, Code, ast_unparse
 
 
 def _ast_equal(left: Any, right: Any) -> bool:
@@ -214,8 +214,7 @@ class ReduceManager:
         self.var_agg_data = var_agg_data
         self.suffix = suffix
         self.grouped = grouped
-        self.n_reducers = 0
-        self.slots: List[str] = []
+        self.slots: List[Tuple[str, str]] = []
         self.reducer_code = Code()
         self.label_writes = set()
         self.label_external_reads = set()
@@ -224,15 +223,19 @@ class ReduceManager:
         self.accepts_reducers = False
         self._pipe_binding: Optional[_LoopPipeBinding] = None
 
-    def next_slot(self) -> str:
-        idx = self.n_reducers
-        self.n_reducers += 1
+    def next_slot(self, init_code: str = "_none") -> str:
+        if self.grouped and init_code not in ("_none", "0"):
+            raise AssertionError(
+                "grouped reducer slots only support immutable seeds",
+                init_code,
+            )
+        idx = len(self.slots)
         slot = (
             f"{self.var_agg_data}[{idx}]"
             if self.grouped
             else f"agg_data_{idx}{self.suffix}"
         )
-        self.slots.append(slot)
+        self.slots.append((slot, init_code))
         return slot
 
     @property
@@ -343,9 +346,15 @@ class ReduceManager:
                 if len(signatures) == 1
                 else ", ".join(signatures)
             )
-            if self.n_reducers:
+            if self.slots:
+                if all(init_code == "_none" for _, init_code in self.slots):
+                    init_expr = f"([_none] * {len(self.slots)})"
+                else:
+                    init_expr = (
+                        f"[{', '.join(init for _, init in self.slots)}]"
+                    )
                 code.add_line(
-                    f"{groups} = defaultdict(([_none] * {self.n_reducers}).copy)",
+                    f"{groups} = defaultdict({init_expr}.copy)",
                     0,
                 )
                 code.add_line(f"for {self.var_row} in data_:", 1)
@@ -359,9 +368,18 @@ class ReduceManager:
             code.incr_indent_level(-1)
         else:
             if self.slots:
-                code.add_line(f"{' = '.join(self.slots)} = _none", 0)
+                none_slots = []
+                for slot, init_code in self.slots:
+                    if init_code == "_none":
+                        none_slots.append(slot)
+                    else:
+                        # Non-_none slots may be mutable (e.g. `[]`); emit
+                        # separate statements so slots never alias.
+                        code.add_line(f"{slot} = {init_code}", 0)
+                if none_slots:
+                    code.add_line(f"{' = '.join(none_slots)} = _none", 0)
             code.add_line(f"for {self.var_row} in data_:", 1)
-            if self.n_reducers:
+            if self.slots:
                 code.add_code(self.reducer_code)
             else:
                 code.add_line("pass", 0)
@@ -453,7 +471,13 @@ class Grouper(BaseConversion):
         ctx["WelfordAccumulator"] = WelfordAccumulator
         ctx["WelfordCovarianceAccumulator"] = WelfordCovarianceAccumulator
 
-        function_ctx = self.as_function_ctx(ctx)
+        # Design decision: warm naive values as local defaults on Python 3.7+
+        # (Python 3.6 enforces a 255-argument syntax limit). Raw InlineExpr
+        # debug f-strings inside Grouper therefore observe `__name` instead of
+        # `__naive_values__["_name"]`, matching top-level and other helpers.
+        function_ctx = self.as_function_ctx(
+            ctx, optimize_naive=PY_VERSION >= (3, 7)
+        )
         function_ctx.add_arg("data_", This())
 
         prefix = "group_by" if self.by else "aggregate"
@@ -519,7 +543,7 @@ class Grouper(BaseConversion):
                     else:
                         result_code = code_agg_result
 
-                    has_reducers = reduce_manager.n_reducers > 0
+                    has_reducers = bool(reduce_manager.slots)
                     group_args = (
                         f"{var_signature}, {var_agg_data}"
                         if has_reducers
