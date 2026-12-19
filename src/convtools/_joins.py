@@ -374,36 +374,49 @@ class JoinConversion(BaseConversion):
             0,
         )
         code.add_line("del right_", 0)
+        code.add_line("hash_to_right_items_get = hash_to_right_items.get", 0)
         if join_conditions.full_join:
             initial_right = "right_enumerated_"
         else:
             initial_right = "(item for items in hash_to_right_items.values() for item in items)"
 
-        c_left_key = EscapedString("left_key")
-        c_hash_to_right_items = EscapedString("hash_to_right_items")
         inner_loop_filter = self._build_inner_loop_filter(join_conditions)
 
+        # Design decision: probe hash_to_right_items once via hoisted dict.get
+        # (probing count for stateful __hash__/__eq__ is not part of Python's
+        # dict contract, matching _aggregations.py). Because DictArray buckets
+        # are always non-empty lists, `if right_items:` skips filter pipe and
+        # generator creation on misses while retaining the pipe wrapper so
+        # deferred closures in inner_loop_filter still bind left_item per row.
         def emit_lookup():
             code.add_line(
                 "left_key = %s"
                 % c_left_key_to_hash.gen_code_and_update_ctx("left_item", ctx),
                 0,
             )
-            code.add_line(
-                "right_items = %s"
-                % If(
-                    c_left_key.in_(c_hash_to_right_items),
-                    c_hash_to_right_items.item(c_left_key).pipe(
-                        This.filter(inner_loop_filter)
-                        if inner_loop_filter
-                        else This
-                    ),
-                    Tuple_(),
+            if inner_loop_filter:
+                code.add_line(
+                    "right_items = hash_to_right_items_get(left_key, ())",
+                    0,
                 )
-                .pipe(iter if join_conditions.left_join else This)
-                .gen_code_and_update_ctx(None, ctx),
-                0,
-            )
+                code.add_line("if right_items:", 1)
+                code.add_line(
+                    "right_items = %s"
+                    % EscapedString("right_items")
+                    .pipe(This.filter(inner_loop_filter))
+                    .gen_code_and_update_ctx(None, ctx),
+                    -1,
+                )
+                if join_conditions.left_join:
+                    code.add_line("else:", 1)
+                    code.add_line("right_items = iter(())", -1)
+            else:
+                lookup = (
+                    "iter(hash_to_right_items_get(left_key, ()))"
+                    if join_conditions.left_join
+                    else "hash_to_right_items_get(left_key, ())"
+                )
+                code.add_line(f"right_items = {lookup}", 0)
 
         self._for_each_left_item(code, ctx, join_conditions, emit_lookup)
         return initial_right

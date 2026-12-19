@@ -1338,3 +1338,163 @@ def test_join_deeply_nested_and():
         .execute(([1, 2], [2, 3]))
     )
     assert result == [(2, 2)]
+
+
+def test_hash_join_single_lookup_get_semantics_and_codegen():
+    # Single and composite keys across all join modes, with/without filters
+    left_rows = [
+        {"k1": 1, "k2": "a", "v": 1, "keep": True},
+        {"k1": 1, "k2": "a", "v": 10, "keep": True},
+        {"k1": 2, "k2": "b", "v": 5, "keep": False},
+        {"k1": 3, "k2": "c", "v": 2, "keep": True},
+    ]
+    right_rows = [
+        {"k1": 1, "k2": "a", "v": 2, "keep": True},
+        {"k1": 1, "k2": "a", "v": 5, "keep": True},
+        {"k1": 2, "k2": "b", "v": 9, "keep": True},
+        {"k1": 4, "k2": "d", "v": 8, "keep": False},
+        {"k1": 5, "k2": "e", "v": 8, "keep": True},
+    ]
+
+    for how in ("inner", "left", "right", "full"):
+        for use_left_filter in (False, True):
+            for use_right_filter in (False, True):
+                for use_inner_filter in (False, True):
+                    parts = [
+                        c.LEFT.item("k1") == c.RIGHT.item("k1"),
+                        c.LEFT.item("k2") == c.RIGHT.item("k2"),
+                    ]
+                    if use_left_filter:
+                        parts.append(c.LEFT.item("keep"))
+                    if use_right_filter:
+                        parts.append(c.RIGHT.item("keep"))
+                    if use_inner_filter:
+                        parts.append(c.LEFT.item("v") < c.RIGHT.item("v"))
+                    cond = c.and_(*parts)
+                    conv = c.join(c.item(0), c.item(1), cond, how=how).as_type(
+                        list
+                    )
+                    code = get_code_str(conv)
+                    assert (
+                        "hash_to_right_items_get = hash_to_right_items.get"
+                        in code
+                    )
+                    assert "in hash_to_right_items" not in code
+                    if use_inner_filter:
+                        assert "if right_items:" in code
+
+                    # Reference via nested-loop (prevent hash join via OR)
+                    ref_cond = c.or_(cond, False)
+                    expected = (
+                        c.join(c.item(0), c.item(1), ref_cond, how=how)
+                        .as_type(list)
+                        .execute((left_rows, right_rows))
+                    )
+                    assert conv.execute((left_rows, right_rows)) == expected
+                    assert conv.execute(([], right_rows)) == (
+                        c.join(c.item(0), c.item(1), ref_cond, how=how)
+                        .as_type(list)
+                        .execute(([], right_rows))
+                    )
+                    assert conv.execute((left_rows, [])) == (
+                        c.join(c.item(0), c.item(1), ref_cond, how=how)
+                        .as_type(list)
+                        .execute((left_rows, []))
+                    )
+
+    # NaN keys: identical NaN object matches; distinct NaN does not
+    nan1 = float("nan")
+    nan2 = float("nan")
+    assert c.join(
+        c.item(0), c.item(1), c.LEFT == c.RIGHT, how="inner"
+    ).as_type(list).execute(([nan1, nan2], [nan1])) == [(nan1, nan1)]
+
+    # Degenerate BaseConversion._none rows remain handled identically
+    none_sentinel = c.BaseConversion._none
+    for how in ("inner", "left", "right", "full"):
+        cond = c.LEFT == c.RIGHT
+        data = ([none_sentinel, "x"], [none_sentinel, "y"])
+        expected = (
+            c.join(c.item(0), c.item(1), c.or_(cond, False), how=how)
+            .as_type(list)
+            .execute(data)
+        )
+        assert (
+            c.join(c.item(0), c.item(1), cond, how=how)
+            .as_type(list)
+            .execute(data)
+            == expected
+        )
+
+    # Deferred closures inside inner_loop_filter still capture left_item per row
+    for how in ("inner", "left", "right", "full"):
+        saved = []
+
+        def save(gen, out=saved):
+            out.append(gen)
+            return True
+
+        if how == "right":
+            cond = (c.LEFT.item(0) == c.RIGHT.item(0)) & c.call_func(
+                save, c.LEFT.iter(c.RIGHT)
+            )
+            data = ([(1,)], [(1, "a"), (1, "b")])
+        else:
+            cond = (c.LEFT.item(0) == c.RIGHT.item(0)) & c.call_func(
+                save, c.RIGHT.iter(c.LEFT)
+            )
+            data = ([(1, "a"), (1, "b")], [(1,)])
+        result = (
+            c.join(c.item(0), c.item(1), cond, how=how)
+            .as_type(list)
+            .execute(data)
+        )
+        assert len(result) == 2
+        assert [list(g) for g in saved] == [[(1, "a")], [(1, "b")]]
+
+    # DictArray build loop guards remain enforced
+    with pytest.raises(c.ConversionException):
+        c.join(
+            c.item(0),
+            c.item(1),
+            c.LEFT == c.RIGHT.pipe(c.cumulative(c.this, c.this + c.PREV)),
+        ).gen_converter()
+
+    with pytest.raises(c.ConversionException):
+        c.join(
+            c.item(0),
+            c.item(1),
+            c.and_(
+                c.RIGHT.pipe(c.this > 0, label_input="r_lbl"),
+                c.LEFT == (c.RIGHT + c.label("r_lbl")),
+            ),
+        ).gen_converter()
+
+    # Baseline parity with group_by / iter_unique
+    rows = [
+        {"g": 1, "a": [1, 2], "b": [2, 3]},
+        {"g": 1, "a": [2, 4], "b": [2, 5]},
+    ]
+    grouped = (
+        c.group_by(c.item("g"))
+        .aggregate(
+            (
+                c.item("g"),
+                c.ReduceFuncs.Array(
+                    c.join(
+                        c.item("a"), c.item("b"), c.LEFT == c.RIGHT
+                    ).as_type(list)
+                ),
+            )
+        )
+        .execute(rows)
+    )
+    assert grouped == [(1, [[(2, 2)], [(2, 2)]])]
+    uniq = (
+        c.iter_unique(
+            c.join(c.item("a"), c.item("b"), c.LEFT == c.RIGHT).as_type(tuple)
+        )
+        .as_type(list)
+        .execute(rows)
+    )
+    assert uniq == [((2, 2),)]

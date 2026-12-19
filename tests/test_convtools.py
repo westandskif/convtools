@@ -1,4 +1,5 @@
 import math
+import sys
 from collections import deque, namedtuple
 from datetime import date
 from decimal import Decimal
@@ -510,11 +511,21 @@ def test_item_attr_input_arg_escaped_string_default_fast_path():
     item_input_arg = c.item("a", default=c.input_arg("d"))
     item_escaped = c.item("a", default=c.escaped_string("123"))
     attr_input_arg = c.attr("a", default=c.input_arg("d"))
+    attr_escaped = c.attr("a", default=c.escaped_string("123"))
+    attr_deep_input_arg = c.attr("a", "b", default=c.input_arg("d"))
+
+    for conv in (attr_input_arg, attr_escaped):
+        code = get_code_str(conv)
+        assert "convtools_getattr" in code
+        assert "attr_or_default" not in code
+        assert "get_attr_deep_default_simple" not in code
+        assert conv.hardcoded_version is not None
+
     if GetItem.getter_default_simple is not None:
         for conv, getter_name in (
             (item_input_arg, "get_item_deep_default_simple"),
             (item_escaped, "get_item_deep_default_simple"),
-            (attr_input_arg, "get_attr_deep_default_simple"),
+            (attr_deep_input_arg, "get_attr_deep_default_simple"),
         ):
             code = get_code_str(conv)
             assert getter_name in code
@@ -522,7 +533,7 @@ def test_item_attr_input_arg_escaped_string_default_fast_path():
             assert "attr_or_default" not in code
         assert item_input_arg.hardcoded_version is not None
         assert item_escaped.hardcoded_version is not None
-        assert attr_input_arg.hardcoded_version is not None
+        assert attr_deep_input_arg.hardcoded_version is not None
 
     converter = item_input_arg.gen_converter()
     assert converter({"a": 1}, d=99) == 1
@@ -537,6 +548,15 @@ def test_item_attr_input_arg_escaped_string_default_fast_path():
     converter = attr_input_arg.gen_converter()
     assert converter(SimpleNamespace(a=1), d=99) == 1
     assert converter(SimpleNamespace(), d=99) == 99
+    assert converter(object(), d=99) == 99
+
+    converter = attr_escaped.gen_converter()
+    assert converter(SimpleNamespace(a=1)) == 1
+    assert converter(SimpleNamespace()) == 123
+
+    converter = attr_deep_input_arg.gen_converter()
+    assert converter(SimpleNamespace(a=SimpleNamespace(b=1)), d=99) == 1
+    assert converter(SimpleNamespace(a=SimpleNamespace()), d=99) == 99
     assert converter(object(), d=99) == 99
 
     assert c.iter(c.item("a", default=c.input_arg("d"))).as_type(list).execute(
@@ -616,6 +636,12 @@ def test_item_attr_hardcoded_version_single_codegen(monkeypatch):
         monkeypatch.setattr(base, "gen_code_and_update_ctx", spy)
         assert base.item("y", default=0).execute({"x": {"y": 5}}) == 5
         assert spy.call_count == 1
+
+    base = c.item("x")
+    spy = Mock(wraps=base.gen_code_and_update_ctx)
+    monkeypatch.setattr(base, "gen_code_and_update_ctx", spy)
+    assert base.attr("y", default=0).execute({"x": SimpleNamespace(y=5)}) == 5
+    assert spy.call_count == 1
 
 
 def test_item():
@@ -1873,3 +1899,238 @@ def test_item_default_and_index_with_helper_conversions():
     )
     assert disp_index(None, k="a") == 10
     assert disp_index(None, k="missing") == -1
+
+
+def test_getattr_single_index_builtin_fast_path(monkeypatch):
+    # Works identically with and without C getters
+    monkeypatch.setattr(GetAttr, "getter_default_simple", None)
+    monkeypatch.setattr(GetAttr, "getter_default_callable", None)
+
+    conv = c.attr("a", default=5)
+    assert "convtools_getattr(" in get_code_str(conv)
+    assert conv.execute(SimpleNamespace(a=1)) == 1
+    assert conv.execute(SimpleNamespace(a=None)) is None
+    assert conv.execute(SimpleNamespace()) == 5
+    assert c.attr("__class__", default=5).execute(None) is type(None)
+    assert c.attr("missing", default=5).execute(None) == 5
+
+    # Properties, descriptors, __getattr__, __getattribute__
+    class Descr:
+        def __get__(self, obj, objtype=None):
+            if obj is None:
+                return self
+            if obj.flag:
+                return 77
+            raise AttributeError("from descriptor")
+
+    class RichObj:
+        d = Descr()
+
+        def __init__(self, flag=True):
+            self.flag = flag
+
+        @property
+        def attr_err(self):
+            raise AttributeError("missing prop")
+
+        @property
+        def val_err(self):
+            raise ValueError("bad prop")
+
+        def __getattr__(self, name):
+            if name == "dyn":
+                return 99
+            raise AttributeError(name)
+
+    class CustomGetAttribute:
+        def __getattribute__(self, name):
+            if name == "ok":
+                return "yes"
+            raise AttributeError(name)
+
+    assert c.attr("d", default=-1).execute(RichObj(True)) == 77
+    assert c.attr("d", default=-1).execute(RichObj(False)) == -1
+    assert c.attr("attr_err", default=-1).execute(RichObj()) == -1
+    with pytest.raises(ValueError, match="bad prop"):
+        c.attr("val_err", default=-1).execute(RichObj())
+    assert c.attr("dyn", default=-1).execute(RichObj()) == 99
+    assert c.attr("absent", default=-1).execute(RichObj()) == -1
+    assert c.attr("ok", default=-1).execute(CustomGetAttribute()) == "yes"
+    assert c.attr("nope", default=-1).execute(CustomGetAttribute()) == -1
+
+    # Non-identifier, %, {, and long (>=128) static str attr names
+    long_name = "x" * 140
+    for attr_name in ("not ident", "a%b", "a{b}", long_name):
+        obj = SimpleNamespace()
+        setattr(obj, attr_name, 123)
+        attr_conv = c.attr(attr_name, default=-1)
+        assert "convtools_getattr(" in get_code_str(attr_conv)
+        assert attr_conv.execute(obj) == 123
+        assert attr_conv.execute(SimpleNamespace()) == -1
+
+    # Plain callable default vs Call factory (lazy)
+    assert c.attr("missing", default=int).execute(SimpleNamespace()) is int
+    assert "convtools_getattr(" in get_code_str(c.attr("a", default=int))
+
+    calls = 0
+
+    def factory():
+        nonlocal calls
+        calls += 1
+        return []
+
+    factory_conv = c.attr("a", default=c.call_func(factory))
+    assert "convtools_getattr(" not in get_code_str(factory_conv)
+    assert factory_conv.execute(SimpleNamespace(a=10)) == 10
+    assert calls == 0
+    assert factory_conv.execute(SimpleNamespace()) == []
+    assert calls == 1
+
+    # self_conv expression & left-to-right evaluation order
+    order = []
+
+    def get_receiver(x):
+        order.append("recv")
+        return x
+
+    def get_default():
+        order.append("default")
+        return 0
+
+    order_conv = c.call_func(get_receiver, c.this).attr(
+        "a", default=c.escaped_string("get_default()")
+    )
+    fn = order_conv.gen_converter(signature="data_, get_default")
+    assert fn(SimpleNamespace(a=1), get_default) == 1
+    assert order == ["recv", "default"]
+
+    # Non-matching guards must NOT use convtools_getattr
+    class StrSub(str):
+        pass
+
+    class GetAttrSub(GetAttr):
+        pass
+
+    for non_fast in (
+        c.attr("a", "b", default=0),
+        c.attr(c.item("k"), default=0),
+        c.attr(StrSub("a"), default=0),
+        c.attr(c.escaped_string("'a'"), default=0),
+        GetAttrSub("a", default=0),
+        c.attr("a", default=c.label("prev")),
+    ):
+        assert "convtools_getattr(" not in get_code_str(non_fast)
+
+    assert GetAttrSub("a", default=0).execute(SimpleNamespace(a=7)) == 7
+    assert c.attr(StrSub("a"), default=0).execute(SimpleNamespace(a=7)) == 7
+    with pytest.raises(TypeError):
+        c.attr(123, default=0).execute(SimpleNamespace())
+
+    # Enclosing getter exception parity (LOOKUP_USAGE preserved via hardcoded Call)
+    class KeyErrProp:
+        @property
+        def a(self):
+            raise KeyError("from property")
+
+    enclosing = c.item(
+        c.input_arg("obj").attr("a", default="x"), default="fallback"
+    ).gen_converter()
+    with pytest.raises(KeyError, match="from property"):
+        enclosing({"x": 1}, obj=KeyErrProp())
+
+    # Shadowing & FIXED_CTX_NAMES boundaries
+    assert (
+        c.attr("a", default=c.input_arg("convtools_getattr")).execute(
+            SimpleNamespace(), convtools_getattr=42
+        )
+        == 42
+    )
+    assert (
+        c.attr("a", default=c.input_arg("getattr")).execute(
+            SimpleNamespace(), getattr=43
+        )
+        == 43
+    )
+    assert (
+        c.attr("a", default=5).gen_converter(signature="data_, getattr")(
+            SimpleNamespace(), lambda *args: 999
+        )
+        == 5
+    )
+    with pytest.raises(
+        c.ConversionException, match="signature parameter shadows"
+    ):
+        c.attr("a", default=5).gen_converter(
+            signature="data_, convtools_getattr"
+        )
+    if sys.version_info >= (3, 8):
+        assert c.list(
+            c.inline_expr("(getattr := 1)"), c.attr("a", default=5)
+        ).execute(SimpleNamespace()) == [1, 5]
+
+    # Generated-expression equality: _replace_keys, IterUnique, CodeStorage
+    class CountingRow:
+        def __init__(self, val):
+            self._val = val
+            self.reads = 0
+
+        @property
+        def a(self):
+            self.reads += 1
+            return self._val
+
+    # No false merge with user c.call_func(getattr, ...) in _replace_keys
+    with pytest.raises(c.ConversionException):
+        c.group_by(c.call_func(getattr, c.this, "a", 5)).aggregate(
+            c.attr("a", default=5)
+        ).gen_converter()
+
+    # Positive deduplication in _replace_keys
+    rows = [CountingRow(1), CountingRow(1)]
+    res = (
+        c.group_by(c.attr("a", default=5))
+        .aggregate((c.attr("a", default=5), c.ReduceFuncs.Count()))
+        .execute(rows)
+    )
+    assert res == [(1, 2)]
+    assert [r.reads for r in rows] == [1, 1]
+
+    # Intentional boundary: EscapedString index stays off convtools_getattr
+    with pytest.raises(c.ConversionException):
+        c.group_by(c.attr(c.escaped_string("'a'"), default=5)).aggregate(
+            c.attr("a", default=5)
+        ).gen_converter()
+
+    # IterUnique: matching c.attr & inlined pipe(c.attr) deduplicate;
+    # c.call_func(getattr, ...) vs c.attr(...) must not falsely merge
+    rows_u1 = [CountingRow(1)]
+    assert c.iter_unique(
+        c.attr("a", default=5), by_=c.attr("a", default=5)
+    ).as_type(list).execute(rows_u1) == [1]
+    assert rows_u1[0].reads == 1
+
+    rows_u2 = [CountingRow(1)]
+    assert c.iter_unique(
+        c.item(0).pipe(c.attr("a", default=5)),
+        by_=c.item(0).attr("a", default=5),
+    ).as_type(list).execute([[rows_u2[0]]]) == [1]
+    assert rows_u2[0].reads == 1
+
+    rows_u3 = [CountingRow(1)]
+    assert c.iter_unique(
+        c.call_func(getattr, c.this, "a", 5),
+        by_=c.attr("a", default=5),
+    ).as_type(list).execute(rows_u3) == [1]
+    assert rows_u3[0].reads == 2
+
+    # CodeStorage.add_sources deduplicates identical helpers using convtools_getattr
+    dedup_conv = c.tuple(
+        c.this.pipe(c.attr("a", default=5), label_input="x"),
+        c.this.pipe(c.attr("a", default=5), label_input="x"),
+    ).gen_converter()
+    assert dedup_conv(SimpleNamespace(a=9)) == (9, 9)
+    storage = dedup_conv.__globals__["__convtools__code_storage"]
+    pipe_helpers = [
+        name for name in storage.converter_names if name.startswith("pipe_")
+    ]
+    assert len(pipe_helpers) == 1

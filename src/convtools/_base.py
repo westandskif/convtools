@@ -540,6 +540,7 @@ class BaseConversion(Generic[CT]):
             "itertools_chain",
             "iter_frame",
             "ExpectException",
+            "convtools_getattr",
         }
     )
 
@@ -2595,6 +2596,22 @@ def _is_plain_python_ident(name):
     )
 
 
+class _BuiltinGetAttr(BaseConversion):
+    """Internal callee binding `convtools_getattr` to builtin `getattr`."""
+
+    self_content_type = (
+        BaseConversion.self_content_type
+        & ~BaseConversion.ContentTypes.FUNCTION_OF_INPUT
+    )
+
+    def gen_code_and_update_ctx(self, code_input, ctx):
+        ctx["convtools_getattr"] = getattr
+        return "convtools_getattr"
+
+
+_CONVTOOLS_GETATTR = _BuiltinGetAttr()
+
+
 class GetAttr(GetItem):
     """Any number of attr lookups.
 
@@ -2609,6 +2626,32 @@ class GetAttr(GetItem):
 
     getter_default_simple = get_attr_deep_default_simple
     getter_default_callable = get_attr_deep_default_callable
+
+    def get_hardcoded_version(self):
+        # Design decision: route exact single-index static-str GetAttr with
+        # simple eager defaults through private ctx alias convtools_getattr
+        # (never bare getattr) to avoid AttributeError allocation on misses
+        # without colliding with user c.call_func(getattr, ...) in
+        # _replace_keys/IterUnique or inline walrus shadowing. Returning a
+        # hardcoded Call preserves _cext's LOOKUP_USAGE / enclosing-getter
+        # semantics and evaluates EscapedString defaults eagerly even without
+        # _cext; non-exact GetAttr subclasses and EscapedString indexes stay on
+        # existing paths and intentionally do not share generated text with it.
+        if (
+            type(self) is GetAttr
+            and len(self.indexes) == 1
+            and isinstance(self.indexes[0], NaiveConversion)
+            and type(self.indexes[0].value) is str
+            and isinstance(
+                self.default, (NaiveConversion, InputArg, EscapedString)
+            )
+        ):
+            return _CONVTOOLS_GETATTR.call(
+                This() if self.self_conv is self._none else self.self_conv,
+                self.indexes[0],
+                self.default,
+            )
+        return super().get_hardcoded_version()
 
     def wrap_path_item(self, code_input, path_item):
         if (

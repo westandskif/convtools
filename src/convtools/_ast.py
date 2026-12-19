@@ -314,6 +314,9 @@ def _is_pure_operand(
     return _is_naive_lookup(node, naive_keys)
 
 
+_INTERNAL_PURE_CALLABLES = frozenset({"convtools_getattr"})
+
+
 def _is_pure_callable(
     node: ast.AST,
     pure_local_names: FrozenSet[str],
@@ -327,6 +330,7 @@ def _is_pure_callable(
             name in pure_local_names
             or name in helper_names
             or name in builtin_names
+            or name in _INTERNAL_PURE_CALLABLES
         )
     return _is_naive_lookup(node, naive_keys)
 
