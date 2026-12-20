@@ -211,14 +211,17 @@ Special parameters:
    the same meaning as in Python's `sorted`.
 
 Statistical reducers follow the usual sample/population edge cases after
-`where` and `None` filtering: `Variance` and `StdDev` return `None` for empty
-input or fewer than two reduced values; `PopulationVariance` and
-`PopulationStdDev` return `None` for empty input and `0` for one reduced value.
-`Variance`, `PopulationVariance`, `StdDev`, `PopulationStdDev`, `Covariance`,
-and `Correlation` collect non-`None` values per group and use 2-pass
-compensated summation (`math.fsum` for floats, exact sums for `int`/`Fraction`
-and finite `Decimal`), matching NumPy and Python's
-`statistics` module (O(N) memory per group, like `Median` and `Percentile`).
+`where` and `None` filtering: empty input returns `default` (`None` by
+default); for fewer than two reduced values, `Variance`, `StdDev`,
+`Covariance`, and `Correlation` return `None`, while `PopulationVariance` and
+`PopulationStdDev` return `0` for one reduced value. `Variance`,
+`PopulationVariance`, `StdDev`, `PopulationStdDev`, `Covariance`, and
+`Correlation` collect non-`None` values per group (O(N) memory per group, like
+`Median` and `Percentile`) and center each series in its native Python domain:
+exact sums for pure `int` and `Fraction`, 2-pass compensated `Decimal`
+arithmetic in the active `decimal` context, and 2-pass `math.fsum` float64 for
+`float` (including `float` mixed with `int` or `Fraction`; mixing `Decimal`
+with `float` or `Fraction` raises `TypeError`).
 
 
 ## Advanced: execution order, operand evaluation, and labels

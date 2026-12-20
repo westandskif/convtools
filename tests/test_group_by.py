@@ -1951,6 +1951,7 @@ def test_grouped_and_ungrouped_reducers_agree(value):
 
 
 def test_two_pass_stats_cancellation_overflow_types_and_fraction_corr():
+    import decimal
     import sys
     from decimal import Decimal, InvalidOperation
     from fractions import Fraction
@@ -2009,7 +2010,7 @@ def test_two_pass_stats_cancellation_overflow_types_and_fraction_corr():
         rel_tol=1e-12,
     )
 
-    # Huge integer cancellation and offsets
+    # Huge integer cancellation, offsets, and cross-scale mixed int/float
     assert cov_f(list(zip([0, 10**100, -(10**100), 1], [0, 0, 0, 1]))) == 0.25
     assert isclose(
         cov_f(list(zip([1, 10**100, -(10**100), 1], [0, 0, 0, 1]))),
@@ -2018,20 +2019,73 @@ def test_two_pass_stats_cancellation_overflow_types_and_fraction_corr():
     )
     assert var_f([10**400, 10**400 + 1, 10**400 + 2]) == 1.0
     assert corr_f([(0, 0), (10**400, 2 * 10**400)]) == 1.0
+    assert isclose(cov_f([(0, 0.0), (10**400, 1e-300)]), 5e99, rel_tol=1e-12)
+    assert cov_f([(0, 0.0), (2, 5e-324)]) == 5e-324
+    mixed_cancel = [
+        (3, 1.1e19),
+        (4, -1e19),
+        (-7, -1e18),
+        (1, 2.0),
+        (-1, -2.0),
+    ]
+    assert isclose(cov_f(mixed_cancel), 1.0, rel_tol=1e-12)
+    assert isclose(
+        cov_f([(y, x) for x, y in mixed_cancel]), 1.0, rel_tol=1e-12
+    )
 
-    # Mixed int + Decimal beyond default 28-digit Decimal precision, 61-digit
-    # Decimal offsets, Decimal opposite-sign cancellation, huge exponents,
-    # Decimal NaN/Inf, int+Fraction, int+float, bool, float Inf.
+    # Decimal obeys active decimal.localcontext() (with CGL compensation),
+    # handles constant >prec-digit values, huge exponents, NaN/Inf, and tight
+    # exponent bounds on mixed (int, Decimal).
     n = 10**30 + 1
     assert var_f([n, Decimal(n + 1), Decimal(n + 2)]) == Decimal(1)
     assert var_f([Decimal(n), Decimal(n + 1), Decimal(n + 2)]) == Decimal(1)
     b = 10**60 + 10**30
-    assert var_f([Decimal(b + i) for i in range(3)]) == Decimal(1)
-    assert var_f([Decimal("1e30"), Decimal("-1e30"), Decimal(1)]) == Decimal(
-        "1E+60"
-    )
+    with decimal.localcontext() as ctx:
+        ctx.prec = 70
+        assert var_f([Decimal(b + i) for i in range(3)]) == Decimal(1)
+    long_dec = Decimal("1.123456789123456789123456789123456789123456")
+    assert var_f([long_dec, long_dec]) == Decimal(0)
+    assert corr_f([(long_dec, Decimal(1)), (long_dec, Decimal(2))]) is None
+    assert corr_f([(Decimal(1), long_dec), (Decimal(2), long_dec)]) is None
     assert cov_f([(1, Decimal(1)), (2, Decimal(2))]) == Decimal("0.5")
+    assert cov_f([(Decimal(1), 1), (Decimal(2), 2)]) == Decimal("0.5")
     assert corr_f([(1, Decimal(1)), (2, Decimal(2))]) == Decimal(1)
+    assert corr_f([(Decimal(0), Decimal(0)), (Decimal(17), Decimal(17))]) == (
+        Decimal(1)
+    )
+    with decimal.localcontext() as ctx:
+        ctx.Emax = 99
+        ctx.Emin = -99
+        assert cov_f([(0, Decimal(0)), (10**50, Decimal("1.2e50"))]) == (
+            Decimal("6E+99")
+        )
+        assert corr_f([(0, Decimal(0)), (10**60, Decimal("1e-50"))]) == (
+            Decimal(1)
+        )
+    with decimal.localcontext() as ctx:
+        ctx.Emax = 2
+        assert cov_f(
+            [(0, Decimal(0)), (600, Decimal("0.003")), (0, Decimal(0))]
+        ) == Decimal("0.6")
+    with decimal.localcontext() as ctx:
+        ctx.Emax = 1
+        assert corr_f(
+            [
+                (Decimal("0.9"), Decimal("0.9")),
+                (Decimal("-0.9"), Decimal("-0.9")),
+            ]
+        ) == Decimal(1)
+    with decimal.localcontext() as ctx:
+        ctx.Emax = 99
+        ctx.Emin = -999
+        assert corr_f(
+            [
+                (Decimal("1e-300"), Decimal("1e-300")),
+                (Decimal("-1e-300"), Decimal("-1e-300")),
+            ]
+        ) == Decimal(1)
+    with pytest.raises(InvalidOperation):
+        var_f([Decimal("Infinity"), Decimal("Infinity")])
     assert cov_f([(1, Fraction(1)), (2, Fraction(2))]) == Fraction(1, 2)
     assert corr_f([(1, Fraction(1)), (2, Fraction(2))]) == 1.0
     assert var_f([Decimal("NaN"), Decimal(2)]).is_nan()
@@ -2044,52 +2098,32 @@ def test_two_pass_stats_cancellation_overflow_types_and_fraction_corr():
     ) == Fraction(1, 4)
     assert isclose(var_f([1, 2, 3.5]), 19.0 / 12.0, rel_tol=1e-14)
     assert var_f([True, False]) == 0.5
-    # Decimal covariance is exact and permutation-invariant even under huge
-    # opposite-sign cancellation.
-    dec_cancel = [
-        (Decimal("1e30"), Decimal(0)),
-        (Decimal("-1e30"), Decimal(0)),
-        (Decimal(1), Decimal(1)),
-    ]
-    assert cov_f(dec_cancel) == Decimal(1) / Decimal(3)
-    assert cov_f([dec_cancel[0], dec_cancel[2], dec_cancel[1]]) == Decimal(
-        1
-    ) / Decimal(3)
-    assert corr_f(dec_cancel) == corr_f(
-        [dec_cancel[0], dec_cancel[2], dec_cancel[1]]
-    )
     assert pvar_f([Decimal("5")]) == Decimal(0)
     assert pvar_f([Decimal("Infinity")]) == Decimal(0)
     assert pvar_f([Fraction(1, 2)]) == Fraction(0)
     assert pvar_f([float("inf")]) == 0.0
 
-    # Mixed int/Fraction > 2**53 with float preserves full precision
+    # Mixing int/Fraction with float uses IEEE-754 float64 (matching float(x))
     m = 2**53
-    assert isclose(var_f([m, m + 2, float(m)]), 4.0 / 3.0, rel_tol=1e-14)
-    assert isclose(var_f([m, float(m), m + 1]), 1.0 / 3.0, rel_tol=1e-14)
-    assert isclose(
-        var_f([Fraction(m), Fraction(m + 1), float(m)]),
-        1.0 / 3.0,
-        rel_tol=1e-14,
+    assert var_f([m, m + 2, float(m)]) == var_f(
+        [float(m), float(m + 2), float(m)]
     )
-    assert isclose(
-        corr_f(
-            [
-                (Fraction(m), Fraction(m)),
-                (Fraction(m + 1), Fraction(m + 1)),
-                (float(m), float(m)),
-            ]
-        ),
-        1.0,
-        rel_tol=1e-14,
-    )
+    assert var_f([m, float(m), m + 1]) == 0.0
+    assert var_f([Fraction(m), Fraction(m + 1), float(m)]) == 0.0
     assert isclose(
         corr_f([(m, 0), (m + 2, 2), (float(m), 0)]), 1.0, rel_tol=1e-14
     )
     assert isnan(var_f([1.0, float("inf")]))
     assert isnan(var_f([float("inf"), float("-inf")]))
     assert isnan(var_f([1e308, 1e308, float("nan")]))
-    assert var_f([1.5e308, -1.5e308, -1.5e308]) == float("inf")
+    extreme_finite = [1.5e308, -1.5e308, -1.5e308]
+    assert var_f(extreme_finite) == float("inf")
+    assert corr_f(list(zip(extreme_finite, extreme_finite))) == 1.0
+    assert isclose(
+        cov_f(list(zip(extreme_finite, [1e-308, 0.0, 0.0]))),
+        1.0,
+        rel_tol=1e-12,
+    )
     assert var_f([1e200, -1e200]) == float("inf")
     assert cov_f([(1e200, 1e200), (-1e200, -1e200)]) == float("inf")
     assert isnan(cov_f([(float("inf"), 2.0), (1.0, 1.0), (2.0, 3.0)]))
@@ -2098,18 +2132,20 @@ def test_two_pass_stats_cancellation_overflow_types_and_fraction_corr():
     assert corr_f([(0.1, 1.0), (0.1, float("inf")), (0.1, 2.0)]) is None
     assert isnan(corr_f([(1.0, 0.0), (2.0, float("nan"))]))
 
-    # Mixed Decimal with float/Fraction/str raises TypeError (no accidental
-    # Fraction coercion), while unsafe Decimal span keeps paired int exact.
+    # Mixed Decimal with float/Fraction/str raises TypeError (including when
+    # one column is constant), while paired int stays exact.
     for bad in (
         [Decimal("1.5"), 2.5],
         [Decimal("1.5"), Fraction(5, 2)],
         [Decimal("1.5"), "2.5"],
         [Decimal("1.5"), float("nan")],
+        [Decimal(1), 1.0],
     ):
         with pytest.raises(TypeError):
             var_f(bad)
     for bad_pairs in (
         [(1.0, Decimal(1)), (2.0, Decimal(2))],
+        [(1.0, Decimal(1)), (1.0, Decimal(2))],
         [(Fraction(1), Decimal(1)), (Fraction(2), Decimal(2))],
         [(Decimal(1), "1"), (Decimal(2), "2")],
     ):
@@ -2121,8 +2157,21 @@ def test_two_pass_stats_cancellation_overflow_types_and_fraction_corr():
         [(Decimal("1e-1001"), 10**30), (Decimal(1), 10**30 + 1)]
     ) == Decimal(1)
 
-    # Representable tiny Fraction correlation (< 1e-162) via ldexp rescaling,
-    # plus zero and negative tiny correlation.
+    # StdDev / PopulationStdDev leave empty-input default= untouched and keep
+    # conv= keyword compatibility.
+    std_def = c.aggregate(
+        c.ReduceFuncs.StdDev(conv=c.this, default=9)
+    ).gen_converter()
+    pstd_def = c.aggregate(
+        c.ReduceFuncs.PopulationStdDev(conv=c.this, default=-1)
+    ).gen_converter()
+    assert std_def([]) == 9
+    assert std_def([5.0]) is None
+    assert pstd_def([]) == -1
+    assert pstd_def([5.0]) == 0.0
+
+    # Representable tiny Fraction correlation (< 1e-162) via scalar max-norm
+    # normalization, plus zero and negative tiny correlation.
     tiny_pairs = [
         (Fraction(1), Fraction(1) + Fraction(1, 10**200)),
         (Fraction(-1), Fraction(1)),

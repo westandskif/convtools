@@ -56,11 +56,12 @@
   key and reducer values when evaluated after iteration advances
 - replaced online Welford accumulators in `Variance`, `PopulationVariance`,
   `StdDev`, `PopulationStdDev`, `Covariance`, and `Correlation` with 2-pass
-  list collection + compensated summation (`math.fsum` for floats, exact sums
-  for `int`/`Fraction` and finite `Decimal`, `math.ldexp`
-  rescaling for `Fraction` correlation, and clamping to `[-1, 1]`), matching
-  NumPy / Python `statistics` accuracy and permutation invariance (at O(N)
-  memory per group)
+  list collection + native-domain compensated summation (exact sums for pure
+  `int` and `Fraction`, 2-pass compensated `Decimal` in the active `decimal`
+  context, `math.fsum` float64 for `float` and mixed `int`/`Fraction` +
+  `float`, and correlation clamping to `[-1, 1]`, at O(N) memory per group),
+  and preserved empty-input `default=` untouched on `StdDev` and
+  `PopulationStdDev`
 - `Table` now preserves `cumulative` and label state across internal row
   chunks instead of resetting at chunk boundaries
 - `Table.pivot` now raises `ValueError` on colliding generated or grouping

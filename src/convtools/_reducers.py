@@ -5,7 +5,7 @@ import warnings
 from collections import deque
 from decimal import Decimal
 from fractions import Fraction
-from math import ceil, fsum, isfinite, ldexp
+from math import ceil, fsum, isfinite
 from operator import is_, itemgetter
 from typing import (
     TYPE_CHECKING,
@@ -697,7 +697,9 @@ class ArrayReducer(SingleExpressionReducer):
 
 
 def _safe_sqrt(x):
-    """Square root that works with both float and Decimal."""
+    """Square root that works with float, Decimal, and None."""
+    if x is None:
+        return None
     if isinstance(x, Decimal):
         return x.sqrt()
     return x**0.5
@@ -719,38 +721,63 @@ def _interpolate(left, right, fraction):
 
 
 # Design decision: Variance, StdDev, Covariance, and Correlation collect
-# non-None values into lists and compute 2-pass statistics (matching NumPy /
-# Python's statistics module, using C math.fsum for floats, exact sums for
-# int/Fraction, and exact Fraction / 2-pass for Decimal). This trades O(1)
-# streaming memory for O(N) memory per group (matching Median / Percentile) in
-# exchange for permutation invariance, no first-element outlier poisoning, and
-# faster C-level list.append loops.
-
-
-def _fraction_to_decimal(val: Fraction) -> Decimal:
-    return Decimal(val.numerator) / Decimal(val.denominator)
+# non-None values into lists (O(N) memory per group, matching Median /
+# Percentile, for C-level list.append loops and permutation invariance on
+# int/Fraction/float and within active precision on Decimal) and center each
+# series independently in its own native Python numeric domain: exact
+# `x * n - sum(xs)` for pure int, active `decimal.getcontext()` 2-pass for
+# Decimal, Fraction for Fraction, and math.fsum float64 when float is mixed
+# with int/Fraction (no Decimal-to-Fraction coercion or int > 2**53
+# float-to-Fraction promotion; Python's operators handle cross-column
+# promotion and TypeErrors).
 
 
 def _float_scale(ds):
     scale = 0
     for d in ds:
-        if not isfinite(d):
+        if not isinstance(d, (int, Fraction)) and not isfinite(d):
             return d
-        ad = abs(d)
-        if ad > scale:
-            scale = ad
+        scale = max(scale, abs(d))
     return scale
 
 
-def _center_float(xs, n, all_int, use_exact):
+def _center_series(xs):
+    n = len(xs)
+    all_int = True
+    all_rat = True
+    has_decimal = False
+    for x in xs:
+        t = type(x)
+        if t is int:
+            continue
+        if t is float:
+            all_int = False
+            all_rat = False
+        elif isinstance(x, int):
+            continue
+        elif isinstance(x, Decimal):
+            has_decimal = True
+            all_int = False
+            all_rat = False
+        elif isinstance(x, Fraction):
+            all_int = False
+        else:
+            all_int = False
+            all_rat = False
     if all_int:
         total = sum(xs)
-        return [(x * n - total) / n for x in xs]
-    if use_exact and all(
-        isinstance(x, (int, Fraction)) or isfinite(x) for x in xs
-    ):
-        mean_f = sum((Fraction(x) for x in xs), Fraction(0)) / n
-        return [float(Fraction(x) - mean_f) for x in xs]
+        return [x * n - total for x in xs], n, "int"
+    if has_decimal:
+        x0 = xs[0]
+        if (isinstance(x0, int) or x0.is_finite()) and all(
+            isinstance(x, (int, Decimal)) and x == x0 for x in xs
+        ):
+            return [Decimal(0)] * n, 1, "decimal"
+        mean = sum(xs, Decimal(0)) / n
+        return [x - mean for x in xs], 1, "decimal"
+    if all_rat:
+        mean = sum(xs, Fraction(0)) / n
+        return [x - mean for x in xs], 1, "fraction"
     try:
         mean = fsum(xs) / n
     except ValueError:
@@ -758,155 +785,79 @@ def _center_float(xs, n, all_int, use_exact):
     except OverflowError:
         scale = _float_scale(xs)
         mean = (
-            (fsum(x / scale for x in xs) / n) * scale
-            if isfinite(scale)
+            (fsum(x / scale for x in xs) / n) * float(scale)
+            if isinstance(scale, (int, Fraction)) or isfinite(scale)
             else scale
         )
-    return [x - mean for x in xs]
+    return [x - mean for x in xs], 1, "float"
 
 
-def _prepare_series(*series):
-    n = len(series[0])
-    has_float = False
-    has_decimal = False
-    has_fraction = False
-    has_other = False
-    per_all_int = []
-    per_exact_float = []
-    per_dec_safe = []
+def _as_decimal_series(ds, q, kind):
+    if kind == "decimal":
+        return ds
+    dq = Decimal(q)
+    return [d / dq for d in ds]
 
-    for xs in series:
-        all_int = True
-        exact_float = False
-        dec_safe = True
-        min_exp = None
-        max_exp = None
-        for x in xs:
-            t = type(x)
-            if t is float:
-                has_float = True
-                all_int = False
-                dec_safe = False
-            elif t is int:
-                if x.bit_length() > 53:
-                    exact_float = True
-            elif isinstance(x, Decimal):
-                has_decimal = True
-                all_int = False
-                if dec_safe:
-                    if x.is_nan() or x.is_infinite():
-                        dec_safe = False
-                    elif x:
-                        exp = x.adjusted()
-                        if min_exp is None or exp < min_exp:
-                            min_exp = exp
-                        if max_exp is None or exp > max_exp:
-                            max_exp = exp
-            elif isinstance(x, Fraction):
-                has_fraction = True
-                all_int = False
-                exact_float = True
-                dec_safe = False
-            else:
-                all_int = False
-                if not isinstance(x, int):
-                    has_other = True
-                    dec_safe = False
-        if dec_safe and min_exp is not None and (max_exp - min_exp) > 1000:
-            dec_safe = False
-        per_all_int.append(all_int)
-        per_exact_float.append(exact_float)
-        per_dec_safe.append(dec_safe)
 
-    if has_decimal:
-        if all(per_dec_safe):
-            centered = []
-            for xs in series:
-                mean_f = sum((Fraction(x) for x in xs), Fraction(0)) / n
-                centered.append([Fraction(x) - mean_f for x in xs])
-            return centered, "decimal_exact"
-        centered = []
-        for xs, safe in zip(series, per_dec_safe):
-            if safe:
-                mean_f = sum((Fraction(x) for x in xs), Fraction(0)) / n
-                centered.append(
-                    [_fraction_to_decimal(Fraction(x) - mean_f) for x in xs]
-                )
-            else:
-                mean = sum(xs, Decimal(0)) / n
-                centered.append([x - mean for x in xs])
-        return centered, "decimal"
+def _norm_decimal(ds):
+    if all(d.is_finite() for d in ds):
+        s = max(abs(d) for d in ds)
+        return [d / s for d in ds] if s else None
+    return ds
 
-    if all(per_all_int):
-        centered = []
-        for xs in series:
-            total = sum(xs)
-            centered.append([x * n - total for x in xs])
-        return centered, "int"
 
-    if has_fraction and not has_float and not has_other:
-        centered = []
-        for xs in series:
-            mean_f = sum(xs, Fraction(0)) / n
-            centered.append([x - mean_f for x in xs])
-        return centered, "fraction"
-
-    return (
-        [
-            _center_float(xs, n, all_int, exact_float)
-            for xs, all_int, exact_float in zip(
-                series, per_all_int, per_exact_float
-            )
-        ],
-        "float",
+def _decimal_dot(dxs, dys, n):
+    is_self = dxs is dys
+    total = sum(
+        (
+            (d * d for d in dxs)
+            if is_self
+            else (dx * dy for dx, dy in zip(dxs, dys))
+        ),
+        Decimal(0),
     )
+    if total.is_finite():
+        sx = sum(dxs, Decimal(0))
+        sy = sx if is_self else sum(dys, Decimal(0))
+        if sx and sy:
+            total -= (sx * sy) / n
+            if is_self and total < 0:  # pragma: no cover
+                return Decimal(0)
+    return total
 
 
 def _corrected_dot(dxs, dys, n):
     # Chan-Golub-LeVeque corrected two-pass dot product: cancels mean-rounding
     # bias (e.g. [1e15, 1e15 + 0.125]) without distorting opposite-sign
-    # outliers.
+    # outliers. Callers only pass bounded finite series (<= 1e150 or [-1, 1]).
     is_self = dxs is dys
-    try:
-        total = fsum(
-            (d * d for d in dxs)
-            if is_self
-            else (dx * dy for dx, dy in zip(dxs, dys))
-        )
-    except ValueError:
-        return float("nan")
-    except OverflowError:
-        total = sum(
-            (d * d for d in dxs)
-            if is_self
-            else (dx * dy for dx, dy in zip(dxs, dys))
-        )
-    try:
-        sx = fsum(dxs)
-        sy = sx if is_self else fsum(dys)
-    except (OverflowError, ValueError):
-        return total
-    if sx and sy and isfinite(total):
+    total = fsum(
+        (d * d for d in dxs)
+        if is_self
+        else (dx * dy for dx, dy in zip(dxs, dys))
+    )
+    sx = fsum(dxs)
+    sy = sx if is_self else fsum(dys)
+    if sx and sy:
         total -= (sx * sy) / n
-        if is_self and total < 0.0:
-            total = 0.0
+        if is_self and total < 0.0:  # pragma: no cover
+            return 0.0
     return total
 
 
-def _ratio_sqrt_corr(c, m2_x, m2_y):
-    # Design decision: rescale exact Fraction r^2 into [0.25, 4.0) before
-    # sqrt + ldexp so representable tiny correlations (< 1e-162) do not
-    # underflow when squaring c.
-    r_sq = (c * c) / (m2_x * m2_y)
-    if not r_sq:
-        return 0.0
-    p, q = r_sq.numerator, r_sq.denominator
-    shift = (q.bit_length() - p.bit_length()) // 2
-    if shift > 0:
-        frac_corr = ldexp(float(Fraction(p << (2 * shift), q)) ** 0.5, -shift)
-    else:
-        frac_corr = float(r_sq) ** 0.5
-    return -frac_corr if c < 0 else frac_corr
+def _unit_float(xs, dxs, qx):
+    sx = _float_scale(dxs)
+    if not isinstance(sx, (int, Fraction)) and not isfinite(sx):
+        raw = _float_scale(xs)
+        if not isinstance(raw, (int, Fraction)) and not isfinite(raw):
+            return None, sx
+        um = fsum(x / raw for x in xs) / len(xs)
+        dxs = [float(x / raw) - um for x in xs]
+        sx = _float_scale(dxs)
+        return [d / sx for d in dxs], Fraction(sx) * Fraction(raw)
+    if sx == 0:
+        return dxs, Fraction(0)
+    return [float(d / sx) for d in dxs], Fraction(sx) / qx
 
 
 def _cov(xs, ys, ddof):
@@ -921,43 +872,48 @@ def _cov(xs, ys, ddof):
         if isinstance(x0, Fraction):
             return Fraction(0)
         return 0.0
-    if is_self:
-        (dxs,), kind = _prepare_series(xs)
-        dys = dxs
-    else:
-        (dxs, dys), kind = _prepare_series(xs, ys)
+    dxs, qx, kx = _center_series(xs)
+    dys, qy, ky = (dxs, qx, kx) if is_self else _center_series(ys)
     denom = n - ddof
-    if kind != "float":
+    if kx == "decimal" or ky == "decimal":
+        dxs = _as_decimal_series(dxs, qx, kx)
+        dys = dxs if is_self else _as_decimal_series(dys, qy, ky)
+        return _decimal_dot(dxs, dys, n) / denom
+    if kx != "float" and ky != "float":
         prods = (
             (d * d for d in dxs)
             if is_self
             else (dx * dy for dx, dy in zip(dxs, dys))
         )
-        if kind == "int":
-            return sum(prods) / (n * n * denom)
-        if kind == "decimal_exact":
-            return _fraction_to_decimal(sum(prods, Fraction(0)) / denom)
-        zero = Decimal(0) if kind == "decimal" else Fraction(0)
-        return sum(prods, zero) / denom
+        return sum(prods) / (qx * qy * denom)
     sx = _float_scale(dxs)
-    if is_self:
-        if sx == 0:
-            return 0.0
-        if isfinite(sx) and (sx < 1e-150 or sx > 1e150):
-            ux = [d / sx for d in dxs]
-            return ((_corrected_dot(ux, ux, n) / denom) * sx) * sx
-        return _corrected_dot(dxs, dxs, n) / denom
-    sy = _float_scale(dys)
-    if not isfinite(sx) or not isfinite(sy):
+    if is_self and sx == 0:
+        return 0.0
+    sy = sx if is_self else _float_scale(dys)
+    try:
+        in_range = (
+            1e-150 <= float(sx) / qx <= 1e150
+            and 1e-150 <= float(sy) / qy <= 1e150
+        )
+    except OverflowError:
+        in_range = False
+    if in_range:
+        if kx != "float":
+            dxs = [float(d / qx) for d in dxs]
+        if ky != "float":
+            dys = [float(d / qy) for d in dys]
+        return _corrected_dot(dxs, dys, n) / denom
+    ux, fsx = _unit_float(xs, dxs, qx)
+    uy, fsy = (ux, fsx) if is_self else _unit_float(ys, dys, qy)
+    if ux is None or uy is None:
         return float("nan")
-    if sx and sy and (sx < 1e-150 or sy < 1e-150 or sx > 1e150 or sy > 1e150):
-        ux = [d / sx for d in dxs]
-        uy = [d / sy for d in dys]
-        scaled = _corrected_dot(ux, uy, n) / denom
-        if sx > sy:
-            return (scaled * sy) * sx
-        return (scaled * sx) * sy
-    return _corrected_dot(dxs, dys, n) / denom
+    dot = _corrected_dot(ux, uy, n) / denom
+    if not dot:
+        return 0.0
+    try:
+        return float(Fraction(dot) * fsx * fsy)
+    except OverflowError:
+        return float("inf") if dot > 0 else float("-inf")
 
 
 def _sample_variance(xs):
@@ -977,60 +933,51 @@ def _pearson_correlation(pair):
     n = len(xs)
     if n < 2:
         return None
-    (dxs, dys), kind = _prepare_series(xs, ys)
-    if kind in ("decimal", "decimal_exact"):
-        dec_zero = Fraction(0) if kind == "decimal_exact" else Decimal(0)
-        m2_x = sum((d * d for d in dxs), dec_zero)
-        m2_y = sum((d * d for d in dys), dec_zero)
-        if m2_x == 0 or m2_y == 0:
+    dxs, qx, kx = _center_series(xs)
+    dys, qy, ky = _center_series(ys)
+    if kx == "decimal" or ky == "decimal":
+        ndxs = _norm_decimal(_as_decimal_series(dxs, qx, kx))
+        ndys = _norm_decimal(_as_decimal_series(dys, qy, ky))
+        if ndxs is None or ndys is None:
             return None
-        c = sum((dx * dy for dx, dy in zip(dxs, dys)), dec_zero)
-        if kind == "decimal_exact":
-            if m2_x == m2_y:
-                dec_corr = _fraction_to_decimal(c / m2_x)
-            else:
-                dec_corr = _fraction_to_decimal(c) / (
-                    _fraction_to_decimal(m2_x).sqrt()
-                    * _fraction_to_decimal(m2_y).sqrt()
-                )
-        else:
-            denom = m2_x if m2_x == m2_y else m2_x.sqrt() * m2_y.sqrt()
-            dec_corr = c / denom
+        m2_x = _decimal_dot(ndxs, ndxs, n)
+        m2_y = _decimal_dot(ndys, ndys, n)
+        if m2_x == 0 or m2_y == 0:  # pragma: no cover
+            return None
+        c = _decimal_dot(ndxs, ndys, n)
+        denom = m2_x if m2_x == m2_y else m2_x.sqrt() * m2_y.sqrt()
+        dec_corr = c / denom
         if not dec_corr.is_nan():
-            if dec_corr > 1:
-                return Decimal(1)
-            if dec_corr < -1:
-                return Decimal(-1)
+            return max(Decimal(-1), min(Decimal(1), dec_corr))
         return dec_corr
-    if kind in ("fraction", "int"):
-        exact_zero = Fraction(0) if kind == "fraction" else 0
-        m2_x = sum((d * d for d in dxs), exact_zero)
-        m2_y = sum((d * d for d in dys), exact_zero)
+    if kx != "float" and ky != "float":
+        # Design decision: normalize exact scalar moments by s = max|dx|*max|dy|
+        # so 1 <= (m2_x * m2_y) / s^2 <= n^2, avoiding float overflow on huge
+        # ints and squaring underflow on tiny (< 1e-162) correlations without
+        # ldexp.
+        m2_x = sum(d * d for d in dxs)
+        m2_y = sum(d * d for d in dys)
         if m2_x == 0 or m2_y == 0:
             return None
-        c = sum((dx * dy for dx, dy in zip(dxs, dys)), exact_zero)
-        return _ratio_sqrt_corr(
-            c if kind == "fraction" else Fraction(c),
-            m2_x if kind == "fraction" else Fraction(m2_x),
-            m2_y if kind == "fraction" else Fraction(m2_y),
+        c = sum(dx * dy for dx, dy in zip(dxs, dys))
+        s = Fraction(max(abs(d) for d in dxs)) * Fraction(
+            max(abs(d) for d in dys)
         )
-    sx = _float_scale(dxs)
-    sy = _float_scale(dys)
-    if sx == 0 or sy == 0:
+        corr = (
+            float(Fraction(c) / s)
+            / float(Fraction(m2_x * m2_y) / (s * s)) ** 0.5
+        )
+        return max(-1.0, min(1.0, corr))
+    ux, _ = _unit_float(xs, dxs, qx)
+    uy, _ = _unit_float(ys, dys, qy)
+    m2_x = float("nan") if ux is None else _corrected_dot(ux, ux, n)
+    m2_y = float("nan") if uy is None else _corrected_dot(uy, uy, n)
+    if m2_x == 0.0 or m2_y == 0.0:
         return None
-    ux = [d / sx for d in dxs]
-    uy = [d / sy for d in dys]
-    m2_x = _corrected_dot(ux, ux, n)
-    m2_y = _corrected_dot(uy, uy, n)
-    if m2_x == 0 or m2_y == 0:
-        return None
-    c = _corrected_dot(ux, uy, n)
-    corr = c / (m2_x * m2_y) ** 0.5
-    if corr > 1.0:
-        return 1.0
-    if corr < -1.0:
-        return -1.0
-    return corr
+    if ux is None or uy is None:
+        return float("nan")
+    corr = _corrected_dot(ux, uy, n) / (m2_x * m2_y) ** 0.5
+    return max(-1.0, min(1.0, corr))
 
 
 class ArraySortedReducer(SingleExpressionReducer):
@@ -1119,30 +1066,34 @@ class VarianceReducer(SingleExpressionReducer):
     post_conversion = CallFunc(_sample_variance, This)
 
 
-class PopulationVarianceReducer(SingleExpressionReducer):
+class PopulationVarianceReducer(VarianceReducer):
     """Population variance using 2-pass compensated summation."""
 
-    default = NaiveConversion(None)
-    internals_are_public = False
-    works_with_not_none_only = (True,)
-    bind_operands = (True,)
-    prepare_first_lines = ("%(result)s = [%(value0)s]",)
-    reduce_lines = ("%(result)s.append(%(value0)s)",)
     post_conversion = CallFunc(_population_variance, This)
 
 
-def std_dev_reducer(conv, *args, **kwargs) -> BaseConversion:
+# Design decision: apply _safe_sqrt in post_conversion on VarianceReducer /
+# PopulationVarianceReducer subclasses (rather than .pipe(...) wrappers) so
+# empty-input `default=` is returned untouched without passing through
+# _safe_sqrt, while keeping `(conv, *args, **kwargs)` signature compatibility.
+class StdDevReducer(VarianceReducer):
     """Sample standard deviation."""
-    return VarianceReducer(conv, *args, **kwargs).pipe(
-        If(This.is_not(None), CallFunc(_safe_sqrt, This), None)
-    )
+
+    post_conversion = CallFunc(_safe_sqrt, VarianceReducer.post_conversion)
+
+    def __init__(self, conv, *args, **kwargs):
+        super().__init__(conv, *args, **kwargs)
 
 
-def population_std_dev_reducer(conv, *args, **kwargs) -> BaseConversion:
+class PopulationStdDevReducer(PopulationVarianceReducer):
     """Population standard deviation."""
-    return PopulationVarianceReducer(conv, *args, **kwargs).pipe(
-        If(This.is_not(None), CallFunc(_safe_sqrt, This), None)
+
+    post_conversion = CallFunc(
+        _safe_sqrt, PopulationVarianceReducer.post_conversion
     )
+
+    def __init__(self, conv, *args, **kwargs):
+        super().__init__(conv, *args, **kwargs)
 
 
 class CovarianceReducer(BaseDictReducer):
@@ -1160,18 +1111,9 @@ class CovarianceReducer(BaseDictReducer):
     post_conversion = CallFunc(_sample_covariance, This)
 
 
-class CorrelationReducer(BaseDictReducer):
+class CorrelationReducer(CovarianceReducer):
     """Pearson correlation using 2-pass compensated summation."""
 
-    default = NaiveConversion(None)
-    internals_are_public = False
-    works_with_not_none_only = (True, True)
-    bind_operands = (True, True)
-    prepare_first_lines = ("%(result)s = ([%(value0)s], [%(value1)s])",)
-    reduce_lines = (
-        "%(result)s[0].append(%(value0)s)",
-        "%(result)s[1].append(%(value1)s)",
-    )
     post_conversion = CallFunc(_pearson_correlation, This)
 
 
@@ -1793,11 +1735,11 @@ class ReduceFuncs:
     #: Calculates sample variance, skipping `None`.
     Variance = VarianceReducer
     #: Calculates sample standard deviation, skipping `None`.
-    StdDev = std_dev_reducer
+    StdDev = StdDevReducer
     #: Calculates population variance, skipping `None`.
     PopulationVariance = PopulationVarianceReducer
     #: Calculates population standard deviation, skipping `None`.
-    PopulationStdDev = population_std_dev_reducer
+    PopulationStdDev = PopulationStdDevReducer
     #: Calculates sample covariance between two variables, skipping `None`.
     Covariance = CovarianceReducer
     #: Calculates Pearson correlation between two variables, skipping `None`.
