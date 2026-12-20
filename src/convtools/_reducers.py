@@ -27,6 +27,7 @@ from ._base import (
     GetItem,
     If,
     InlineExpr,
+    InputArg,
     List_,
     NaiveConversion,
     This,
@@ -54,6 +55,11 @@ def _has_runtime_name(code: str) -> bool:
         isinstance(node, ast.Name) and node.id != "__debug__"
         for node in ast.walk(tree)
     )
+
+
+def _is_stable_local(expr: BaseConversion, value: str, row: str) -> bool:
+    """Return True when ``value`` is a positively known stable local."""
+    return value == row or type(expr) is InputArg
 
 
 def _none_check_code(
@@ -235,10 +241,8 @@ class BaseReducer(BaseConversion):
         "post_conversion",
     )
 
-    def _effective_bind_operands(
-        self, uses_public_initial: bool
-    ) -> Tuple[bool, ...]:
-        if uses_public_initial or not self.bind_operands:
+    def _effective_bind_operands(self) -> Tuple[bool, ...]:
+        if not self.bind_operands:
             return ()
         if any(attr in vars(self) for attr in self._BIND_OVERRIDE_ATTRS):
             return ()
@@ -250,6 +254,11 @@ class BaseReducer(BaseConversion):
             if any(attr in cls.__dict__ for attr in self._BIND_OVERRIDE_ATTRS):
                 return ()
         return ()  # pragma: no cover
+
+    def _operands_disable_pipe_inlining(self) -> bool:
+        return type(self).__module__ != BaseReducer.__module__ or any(
+            attr in vars(self) for attr in self._BIND_OVERRIDE_ATTRS
+        )
 
     def _direct_init_code(self, manager: "ReduceManager") -> Optional[str]:
         return None
@@ -301,13 +310,17 @@ class BaseReducer(BaseConversion):
             code.add_line(f"if {where}:", 1)
 
         # Design decision: built-in reducers explicitly declare eagerly
-        # multi-used operands via `bind_operands` (never when `initial=` runs
-        # first or when a subclass/instance overrides first/reduce lines),
-        # binding non-trivial expressions once per row inside guards.
-        # `not_none` operands bind before their `is not None` check; remaining
-        # operands bind only after all `not_none` guards pass, preserving
-        # short-circuiting and lazy First/FirstN/DictFirst/DictFirstN semantics.
-        bind_flags = self._effective_bind_operands(uses_public_initial)
+        # multi-used operands via `bind_operands` (disabled when a subclass or
+        # instance overrides first/reduce rendering), binding non-trivial
+        # expressions once per row inside guards (skipping binding only for
+        # NaiveConversion and positively known stable locals: row, InputArg).
+        # `not_none` operands bind before their `is not None` check (so None
+        # still skips `initial=` on Max/Min); public `initial=` runs next;
+        # remaining operands bind after both `not_none` guards and `initial=`
+        # (preserving `initial`-before-value order on SumOrNone as well as
+        # lazy First/FirstN/DictFirst/DictFirstN semantics).
+        bind_flags = self._effective_bind_operands()
+        disable_pipe_inlining = self._operands_disable_pipe_inlining()
         not_none_indices = []
         other_indices = []
         for i in range(len(self.expressions)):
@@ -316,33 +329,48 @@ class BaseReducer(BaseConversion):
             else:
                 other_indices.append(i)
 
-        for indices, check_not_none in (
-            (not_none_indices, True),
-            (other_indices, False),
-        ):
-            for i in indices:
-                expression = self.expressions[i]
-                with manager.reducer_arg_scope():
-                    value = expression.gen_code_and_update_ctx(row, ctx)
-                if (
-                    i < len(bind_flags)
-                    and bind_flags[i]
-                    and not isinstance(expression, NaiveConversion)
-                    and not value.isidentifier()
-                ):
-                    v_name = self.gen_random_name("v", ctx)
-                    code.add_line(f"{v_name} = {value}", 0)
-                    args[f"value{i}"] = v_name
-                    if check_not_none:
-                        code.add_line(f"if {v_name} is not None:", 1)
-                else:
-                    args[f"value{i}"] = value
-                    if check_not_none:
-                        check = _none_check_code(
-                            expression, value, ctx, negated=True
-                        )
-                        if check is not None:
-                            code.add_line(f"if {check}:", 1)
+        def compile_operands(indices, check_not_none: bool) -> None:
+            if not indices:
+                return
+            if disable_pipe_inlining:
+                ctx[self.PIPE_INLINING_DISABLED] += 1
+            try:
+                for i in indices:
+                    expression = self.expressions[i]
+                    with manager.reducer_arg_scope():
+                        value = expression.gen_code_and_update_ctx(row, ctx)
+                    if (
+                        i < len(bind_flags)
+                        and bind_flags[i]
+                        and not isinstance(expression, NaiveConversion)
+                        and not _is_stable_local(expression, value, row)
+                    ):
+                        v_name = self.gen_random_name("v", ctx)
+                        code.add_line(f"{v_name} = {value}", 0)
+                        args[f"value{i}"] = v_name
+                        if check_not_none:
+                            code.add_line(f"if {v_name} is not None:", 1)
+                    else:
+                        args[f"value{i}"] = value
+                        if check_not_none:
+                            check = _none_check_code(
+                                expression, value, ctx, negated=True
+                            )
+                            if check is not None:
+                                code.add_line(f"if {check}:", 1)
+            finally:
+                if disable_pipe_inlining:
+                    ctx[self.PIPE_INLINING_DISABLED] -= 1
+
+        compile_operands(not_none_indices, True)
+        if init_code is None and uses_public_initial:
+            code.add_line(f"if {slot} is _none:", 1)
+            with manager.reducer_arg_scope():
+                initial = cast(
+                    BaseConversion, self.initial
+                ).gen_code_and_update_ctx(row, ctx)
+            code.add_line(f"{slot} = {initial}", -1)
+        compile_operands(other_indices, False)
 
         if is_init_only:
             for line in self._render_first_lines(args, ctx):
@@ -353,16 +381,7 @@ class BaseReducer(BaseConversion):
                 if raw_reduce is not None
                 else self._render_reduce_lines(args, ctx)
             )
-            if init_code is not None:
-                for line in reduce_lines:
-                    code.add_line(line, 0)
-            elif uses_public_initial:
-                code.add_line(f"if {slot} is _none:", 1)
-                with manager.reducer_arg_scope():
-                    initial = cast(
-                        BaseConversion, self.initial
-                    ).gen_code_and_update_ctx(row, ctx)
-                code.add_line(f"{slot} = {initial}", -1)
+            if init_code is not None or uses_public_initial:
                 for line in reduce_lines:
                     code.add_line(line, 0)
             else:
@@ -853,7 +872,7 @@ class ArraySortedReducer(SingleExpressionReducer):
         bind_value = (
             (not self.key.ignores_input() or not self.reverse.ignores_input())
             and not isinstance(self.expressions[0], NaiveConversion)
-            and not value.isidentifier()
+            and not _is_stable_local(self.expressions[0], value, args["row"])
         )
         if bind_value:
             v_name = self.gen_random_name("v", ctx)
@@ -1064,10 +1083,9 @@ class DictSumOrNoneReducer(BaseDictReducer):
         result = args["result"]
         key = args["value0"]
         value = args["value1"]
-        if (
-            not isinstance(self.expressions[1], NaiveConversion)
-            and not value.isidentifier()
-        ):
+        if not isinstance(
+            self.expressions[1], NaiveConversion
+        ) and not _is_stable_local(self.expressions[1], value, args["row"]):
             v_name = self.gen_random_name("v", ctx)
             return (
                 f"if {result}[{key}] is not None:",
@@ -1685,6 +1703,12 @@ class Reduce(BaseReducer):
 
     def works_with_not_none_only(self, ctx):  # pylint: disable=unused-argument
         return (False,) * len(self.expressions)
+
+    def _operands_disable_pipe_inlining(self) -> bool:
+        return (
+            isinstance(self.to_call_with_2_args, InlineExpr)
+            or super()._operands_disable_pipe_inlining()
+        )
 
     def _render_reduce_lines(self, args, ctx):
         result = EscapedString(args["result"])

@@ -464,6 +464,9 @@ def _collect_and_validate_walk(
     what_name: Optional[str],
     subst_map: Dict[str, str],
     shadowed_outer_names: FrozenSet[str],
+    pure_local_names: FrozenSet[str],
+    builtin_names: Container[str],
+    outer_globals: Optional[Container[str]],
 ) -> Optional[Tuple[List[Tuple[ast.Name, Optional[str]]], int]]:
     """Validate hygiene and collect ``ast.Name`` spans to replace.
 
@@ -503,7 +506,12 @@ def _collect_and_validate_walk(
                 if replacement in shadowed:
                     return None
                 spans.append((node, replacement))
-            elif name in shadowed_outer_names:
+            elif name in shadowed_outer_names or (
+                outer_globals is not None
+                and name not in pure_local_names
+                and name not in builtin_names
+                and name not in outer_globals
+            ):
                 return None
             continue
 
@@ -582,6 +590,7 @@ def try_inline_pipe(
     helper_names: Container[str],
     builtin_names: Container[str],
     shadowed_outer_names: FrozenSet[str],
+    outer_globals: Optional[Container[str]] = None,
 ) -> Optional[str]:
     """Return an inlined expression for ``what.pipe(where)`` or ``None``."""
     if (
@@ -619,6 +628,9 @@ def try_inline_pipe(
             what_name=None,
             subst_map=subst_map,
             shadowed_outer_names=shadowed_outer_names,
+            pure_local_names=pure_local_names,
+            builtin_names=builtin_names,
+            outer_globals=outer_globals,
         )
         if walk_result is not None and walk_result[1] == 1:
             spans = walk_result[0]
@@ -635,6 +647,9 @@ def try_inline_pipe(
             what_name=what_tree.id,
             subst_map=subst_map,
             shadowed_outer_names=shadowed_outer_names,
+            pure_local_names=pure_local_names,
+            builtin_names=builtin_names,
+            outer_globals=outer_globals,
         )
         if walk_result is not None and walk_result[1] >= 1:
             spans = walk_result[0]

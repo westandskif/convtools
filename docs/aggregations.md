@@ -248,13 +248,14 @@ with `float` or `Fraction` raises `TypeError`).
     not evaluated in the loop.
   - Within a single **built-in reducer**, eagerly multi-used operands (such as
     `Max(f(x))`, `Average(f(x), weight=g(x))`, `Mode(f(x))`, `DictMax(k, v)`)
-    are bound once per row inside `where=` and `None` guards (except when a
-    public `initial=` is passed; `FirstN` /
-    `DictFirst` / `DictFirstN` keep value evaluation lazy when full, and
-    custom `c.reduce(c.inline_expr(...), ...)` templates substitute arguments
-    like macros). To share an expensive calculation across separate top-level
-    reducers or group keys, pre-project with
-    `c.iter(...).pipe(c.aggregate(...))`:
+    are bound once per row inside `where=` and `None` guards — including when
+    a public `initial=` is passed (`Max`/`Min` bind before checking `None` and
+    evaluating `initial=`; `SumOrNone` binds after evaluating `initial=` on
+    the first accepted row). `FirstN` / `DictFirst` / `DictFirstN` keep value
+    evaluation lazy when full, and custom `c.reduce(c.inline_expr(...), ...)`
+    templates substitute arguments like macros. To share an expensive
+    calculation across separate top-level reducers or group keys, pre-project
+    with `c.iter(...).pipe(c.aggregate(...))`:
 
   ```python
   c.iter(c.call_func(json.loads, c.this)).pipe(
@@ -266,10 +267,11 @@ with `float` or `Fraction` raises `TypeError`).
   ```
 
 * **Computed group keys**. A key in the output must match the generated
-  expression used for grouping. Nested aggregations and pipes that capture
-  outer variables can generate distinct helper names, even when you reuse
-  the same conversion. Compute such a key in `c.iter` first and use
-  `c.item("key")` in both the grouping and the output.
+  expression used for grouping. Nested aggregations, pipes that capture outer
+  variables, and piped keys mixed across a raw `c.inline_expr(...)` boundary
+  (where pipe inlining is disabled) can generate distinct helper names, even
+  when you reuse the same conversion. Compute such a key in `c.iter` first and
+  use `c.item("key")` in both the grouping and the output.
 * **Labels and `c.cumulative` inside reducers**. User labels (`add_label`,
   `label_input`, `label_output`, `c.label`) share the converter's `_labels`
   dictionary and follow execution order — callers own read/write ordering

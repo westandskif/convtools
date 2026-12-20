@@ -3696,3 +3696,225 @@ def test_piped_grouper_laziness_and_walrus_keys():
     )
     assert res == [10, 10, 10]
     assert seen == [10, 10, 10]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_public_initial_binds_operands_once_per_row(grouped):
+    R = c.ReduceFuncs
+    aggregate = c.group_by(1).aggregate if grouped else c.aggregate
+
+    for reducer_cls, initial, expected in (
+        (R.Max, 0, 4),
+        (R.Min, 10, 4),
+        (R.SumOrNone, 0, 4),
+    ):
+        it = iter([4, 5, 6])
+        res = aggregate(
+            reducer_cls(c.call_func(next, c.this), initial=initial)
+        ).execute([it])
+        assert res == ([expected] if grouped else expected)
+        assert list(it) == [5, 6]
+
+        # Single-element iterator must not raise StopIteration.
+        single = iter([4])
+        res_single = aggregate(
+            reducer_cls(c.call_func(next, c.this), initial=initial)
+        ).execute([single])
+        assert res_single == ([expected] if grouped else expected)
+
+    # Max/Min bind before initial so mutating row in initial preserves operand.
+    assert aggregate(
+        R.Max(c.item("x"), initial=c.this.call_method("pop", "x"))
+    ).execute([{"x": 4}]) == ([4] if grouped else 4)
+    assert aggregate(
+        R.Min(c.item("x"), initial=c.this.call_method("pop", "x"))
+    ).execute([{"x": 4}]) == ([4] if grouped else 4)
+
+    # Max/Min with None rows skip side-effecting initial (explicit default=).
+    init_calls = []
+    assert aggregate(
+        R.Max(
+            c.this,
+            initial=c.call_func(lambda: init_calls.append(1) or 0),
+            default=-1,
+        )
+    ).execute([None, None]) == ([-1] if grouped else -1)
+    assert init_calls == []
+
+    # SumOrNone evaluates initial before row-1 value (exception order).
+    def boom():
+        raise RuntimeError("init failed")
+
+    val_calls = []
+    with pytest.raises(RuntimeError, match="init failed"):
+        aggregate(
+            R.SumOrNone(
+                c.call_func(lambda x: val_calls.append(x) or x, c.this),
+                initial=c.call_func(boom),
+                default=0,
+            )
+        ).execute([1])
+    assert val_calls == []
+
+    # Stable-local InputArg skips binding cleanly.
+    assert aggregate(R.Max(c.input_arg("x"), initial=0)).execute(
+        [1, 2], x=5
+    ) == ([5] if grouped else 5)
+
+
+def test_reducer_stable_local_binding_and_coverage_guards(monkeypatch):
+    import warnings
+
+    from convtools._base import BaseConversion
+    from convtools._reducers import FirstReducer, SumOrNoneReducer
+
+    R = c.ReduceFuncs
+    monkeypatch.setattr(BaseConversion, "ctx_factory", dict)
+
+    # Mutating global `g` during comparison/key/reverse/add must not corrupt
+    # a single-row read even when inlined via `c.escaped_string("g").pipe(...)`.
+    class MutateOnLt:
+        def __init__(self, val, globals_dict, new_val):
+            self.val = val
+            self.globals_dict = globals_dict
+            self.new_val = new_val
+
+        def __gt__(self, other):
+            self.globals_dict["g"] = self.new_val
+            return self.val > (
+                other.val if isinstance(other, MutateOnLt) else other
+            )
+
+        def __lt__(self, other):
+            self.globals_dict["g"] = self.new_val
+            return True
+
+    fn_max = c.aggregate(
+        R.Max(c.escaped_string("g").pipe(c.this), initial=0)
+    ).gen_converter()
+    fn_max.__globals__["g"] = MutateOnLt(2, fn_max.__globals__, 99)
+    res_max = fn_max([1])
+    assert isinstance(res_max, MutateOnLt) and res_max.val == 2
+
+    fn_max_no_init = c.aggregate(
+        R.Max(c.escaped_string("g").pipe(c.this))
+    ).gen_converter()
+    fn_max_no_init.__globals__["g"] = MutateOnLt(
+        2, fn_max_no_init.__globals__, 99
+    )
+    res_no_init = fn_max_no_init([1, 2])
+    assert isinstance(res_no_init, MutateOnLt) and res_no_init.val == 2
+
+    def mutate_in_key(val):
+        fn_arr.__globals__["g"] = 1
+        return None
+
+    fn_arr = c.aggregate(
+        R.ArraySorted(
+            c.escaped_string("g"),
+            key=c.call_func(mutate_in_key, c.this),
+            reverse=c.this == 7,
+        )
+    ).gen_converter()
+    fn_arr.__globals__["g"] = 7
+    assert fn_arr([1, 2]) == [7, 1]
+
+    class MutatingKey:
+        def __init__(self, globals_dict):
+            self.globals_dict = globals_dict
+            self.hashes = 0
+
+        def __hash__(self):
+            self.hashes += 1
+            if self.hashes == 3:
+                self.globals_dict["g"] = 99
+            return 42
+
+        def __eq__(self, other):
+            return isinstance(other, MutatingKey)
+
+    fn_dsum = c.aggregate(
+        R.DictSumOrNone(c.input_arg("k"), c.escaped_string("g"))
+    ).gen_converter()
+    fn_dsum.__globals__["g"] = 3
+    key_obj = MutatingKey(fn_dsum.__globals__)
+    assert fn_dsum([1, 2], k=key_obj) == {key_obj: 6}
+
+    # Subclass overriding prepare_first_lines disables inherited bind_operands,
+    # exercising _none_check_code(..., negated=False) operator_is fallback
+    # without SyntaxWarning.
+    class CustomFirstSumOrNone(SumOrNoneReducer):
+        prepare_first_lines = ("%(result)s = %(value0)s",)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SyntaxWarning)
+        assert (
+            c.aggregate(CustomFirstSumOrNone(c.inline_expr("1"))).execute(
+                [1, 2]
+            )
+            == 2
+        )
+
+    # Dynamic _render_reduce_lines returning () skips emitting a dangling else:.
+    custom_first = FirstReducer(c.this)
+    custom_first._render_reduce_lines = lambda args, ctx: ()
+    assert c.aggregate(custom_first).execute([10, 20]) == 10
+
+
+def test_reduce_and_custom_template_disable_pipe_inlining():
+    from convtools._reducers import SumReducer
+
+    # c.reduce(c.inline_expr(...), ...) protects piped operands from binder
+    # shadowing and Python < 3.12 f-string quote collisions.
+    assert c.aggregate(
+        c.reduce(
+            c.inline_expr("[{1} for int in [str]]"),
+            c.item("x").pipe(int),
+            initial=0,
+        )
+    ).execute([{"x": "03"}]) == [3]
+    assert (
+        c.aggregate(
+            c.reduce(
+                c.inline_expr("f'{{{1}}}'"),
+                c.this.pipe(c.item("x")),
+                initial="",
+            )
+        ).execute([{"x": 42}])
+        == "42"
+    )
+
+    # Custom reducer subclass and instance template overrides also protect
+    # piped operands from binder shadowing.
+    class ShadowingSum(SumReducer):
+        prepare_first_lines = reduce_lines = (
+            "%(result)s = [%(value0)s for int in [str]]",
+        )
+
+    assert c.aggregate(ShadowingSum(c.item("x").pipe(int))).execute(
+        [{"x": "03"}]
+    ) == [3]
+
+    inst_shadow = SumReducer(c.item("x").pipe(int))
+    inst_shadow.prepare_first_lines = inst_shadow.reduce_lines = (
+        "%(result)s = [%(value0)s for int in [str]]",
+    )
+    assert c.aggregate(inst_shadow).execute([{"x": "03"}]) == [3]
+
+    # Dynamic custom reducer templates supplied via __getattr__ are also
+    # isolated from operand pipe inlining.
+    from convtools._reducers import SingleExpressionReducer
+
+    class DynamicShadowing(SingleExpressionReducer):
+        default = c.naive(0)
+        internals_are_public = True
+        works_with_not_none_only = (False,)
+
+        def __getattr__(self, name):
+            if name == "reduce_lines":
+                return ("%(result)s = [%(value0)s for int in [str]]",)
+            raise AttributeError(name)
+
+    assert c.aggregate(
+        DynamicShadowing(c.item("x").pipe(int), initial=0)
+    ).execute([{"x": "03"}]) == [3]

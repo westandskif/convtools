@@ -227,6 +227,37 @@ def test_add_sources():
     assert added
     _, added = code_storage.add_sources("a", "tst")
     assert not added
+    # Opaque non-def sources under distinct names must not alias each other.
+    piece_b, added = code_storage.add_sources("b", "tst")
+    assert added
+    assert piece_b.converter_name == "b"
+    assert "".join(piece_b.code_parts) == "tst"
+
+    # Leading-newline templates preserve exact reconstruction and deduplicate
+    # across distinct converter names without stripping literal occurrences.
+    src_a = "\ndef fn_a(x):\n    return 'def fn_a(x'\n"
+    src_b = "def fn_b(x):\n    return 'x'\n"
+    piece_a, added = code_storage.add_sources("fn_a", src_a)
+    assert added
+    assert "".join(piece_a.code_parts) == src_a
+    piece_b2, added = code_storage.add_sources("fn_b", src_b)
+    assert added
+    assert piece_b2.converter_name == "fn_b"
+    assert "".join(piece_b2.code_parts) == src_b
+
+    src_c = "\ndef fn_c(x):\n    return 'x'\n"
+    piece_c, added = code_storage.add_sources("fn_c", src_c)
+    assert not added
+    assert piece_c is piece_b2
+
+    # Public helper-dedup reproducers (unlabeled and labeled pipes).
+    assert c.tuple(c.this.pipe("def pipe_(x"), c.this.pipe("x")).execute(
+        None
+    ) == ("def pipe_(x", "x")
+    assert c.tuple(
+        c.this.pipe("def pipe_(x", label_output="a"),
+        c.this.pipe("x", label_output="a"),
+    ).execute(None) == ("def pipe_(x", "x")
 
 
 def test_dump_sources_unwritable_debug_dir(monkeypatch):

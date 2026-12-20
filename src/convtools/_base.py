@@ -94,12 +94,6 @@ class ConverterOptionsCtx(BaseCtx):
     options_cls = ConverterOptions
 
 
-CONVERTER_TEMPLATE = """
-def {converter_name}({code_signature}):
-{code}
-"""
-
-
 def ensure_conversion(
     conversion: Any, explicitly_allowed_cls=None  # noqa: ANN401
 ) -> "BaseConversion":
@@ -3730,15 +3724,27 @@ class PipeConversion(BaseConversion):
         if "convtools_getattr" in ctx:
             pure_local_names.add("convtools_getattr")
 
+        managers = ctx.get("current_reduce_manager")
         # Exact type checks so custom subclasses cannot bypass inlining guards.
         what_type = type(self.what)
-        is_bound_local = (
-            what_type is ThisConversion
-            and (
-                what_code != "data_"
-                or "data_" in ctx[self.SIGNATURE_PARAM_NAMES]
-            )
-        ) or what_type is InputArg
+        if (
+            managers
+            and managers[-1].accepts_reducers
+            and managers[-1].loop_input != managers[-1].var_row
+        ):
+            manager = managers[-1]
+            is_bound_local = (
+                what_type is ThisConversion
+                and what_code in (manager.var_row, manager.loop_input)
+            ) or what_type is InputArg
+        else:
+            is_bound_local = (
+                what_type is ThisConversion
+                and (
+                    what_code != "data_"
+                    or "data_" in ctx[self.SIGNATURE_PARAM_NAMES]
+                )
+            ) or what_type is InputArg
 
         return try_inline_pipe(
             what_code=what_code,
@@ -3753,6 +3759,7 @@ class PipeConversion(BaseConversion):
                 NaiveConversion._builtin_dict  # pylint: disable=protected-access
             ),
             shadowed_outer_names=shadowed_outer_names,
+            outer_globals=ctx if managers else None,
         )
 
     def to_code(self, code_input, ctx):
@@ -3794,16 +3801,23 @@ class PipeConversion(BaseConversion):
                 return self.where.gen_code_and_update_ctx(what_code, ctx)
 
         # Design decision (pipe inlining compatibility boundary):
-        # Single-render AST verification may inline unlabeled pipes outside
-        # ReduceManager / raw InlineExpr scopes, omitting the pipe_* frame
-        # (including its extra reference to the intermediate value observable
-        # via weakref/__del__), folding separately compiled immutable literals,
-        # allowing Python's direct boolean compilation in `if` tests, and
-        # assuming Python builtins are not monkeypatched mid-converter. Normal
-        # Python evaluation count/order, exception boundaries, deferred
+        # Single-render AST verification may inline unlabeled pipes (including
+        # inside ReduceManager, outside raw InlineExpr and custom reducer
+        # templates), omitting the pipe_* frame (including its extra reference
+        # to the intermediate value observable via weakref/__del__), folding
+        # separately compiled immutable literals, allowing Python's direct
+        # boolean compilation in `if` tests, and assuming Python builtins are
+        # not monkeypatched mid-converter. Inside ReduceManager, free names
+        # are allowlisted against the helper's scope/globals (preventing
+        # Grouper-local capture) and two-channel reducer pipes restrict Rule 2
+        # for ThisConversion to proven manager locals (`var_row`,
+        # `loop_input`). Normal Python
+        # evaluation count/order, exception boundaries, deferred
         # closure/generator lifetimes, and Namespace/ColumnScope/ReduceManager
         # semantics are strictly preserved, falling back to `def pipe*` when
-        # safety is not positively proven.
+        # safety is not positively proven. Mixing a PipeConversion group key
+        # across a raw c.inline_expr(...) boundary can raise
+        # ConversionException because raw InlineExpr disables pipe inlining.
         var_result = "result_"
         var_input = "input_"
         outer_naive = ctx[self.NAIVE_TO_WARM_UP]
@@ -3820,10 +3834,8 @@ class PipeConversion(BaseConversion):
             with function_ctx:
                 where_code = self.where.gen_code_and_update_ctx(var_input, ctx)
 
-            if (
-                not managers
-                and not ctx[self.PIPE_INLINING_DISABLED]
-                and not (self.where.contents & self.ContentTypes.REDUCER)
+            if not ctx[self.PIPE_INLINING_DISABLED] and not (
+                self.where.contents & self.ContentTypes.REDUCER
             ):
                 inlined = self._try_inline(
                     what_code, where_code, var_input, function_ctx, ctx

@@ -1425,3 +1425,102 @@ def test_piped_dict_and_tuple_comp_sort_and_ast_hygiene():
             c.inline_expr("convtools_getattr({}, 'x', 0)").pass_args(c.this)
         ).execute(1)
     assert events == [1]
+
+
+def test_group_by_pipe_inlining_and_soundness(monkeypatch):
+    from convtools._base import BaseConversion
+
+    R = c.ReduceFuncs
+    rows = [{"g": 4, "a": {"b": 10}, "v": 1}, {"g": 4, "a": {"b": 10}, "v": 2}]
+    key = c.item("g")
+    left = c.this.pipe(key)
+    right = key.pipe(c.this)
+
+    # Full identity-pipe matrix in both group_by and aggregate directions.
+    for by_expr in (key, left, right):
+        for out_expr in (key, left, right):
+            assert c.group_by(by_expr).aggregate(
+                (out_expr, R.Count())
+            ).execute(rows) == [(4, 2)]
+
+    # Compound, chained, default=, non-identity, and nested group_by cases.
+    assert c.group_by(key).aggregate(
+        (c.this.pipe(key + 1), c.this.pipe((key, key)), R.Count())
+    ).execute(rows) == [(5, (4, 4), 2)]
+    assert c.group_by(key).aggregate(
+        (
+            c.this.pipe(c.this.pipe(key + 1)),
+            c.this.pipe(c.this.pipe((key, key))),
+            R.Count(),
+        )
+    ).execute(rows) == [(5, (4, 4), 2)]
+    assert c.group_by(key).aggregate(
+        R.Sum(c.item("v"), where=False, default=left)
+    ).execute(rows) == [4]
+    assert c.group_by(c.call_func(str, key)).aggregate(
+        (key.pipe(str), R.Count())
+    ).execute(rows) == [("4", 2)]
+    assert c.group_by(c.item("a", "b")).aggregate(
+        (c.item("a").pipe(c.item("b")), R.Count())
+    ).execute(rows) == [(10, 2)]
+    assert c.group_by(key).aggregate(
+        (
+            left,
+            R.Array(c.this).pipe(
+                c.group_by(c.item("v")).aggregate((c.this.pipe(c.item("v")),))
+            ),
+        )
+    ).execute(rows) == [(4, [(1,), (2,)])]
+
+    # Per-row pipe helper is eliminated inside aggregate reducers.
+    agg_fn = c.aggregate(R.Sum(c.item("v").pipe(int))).gen_converter()
+    assert agg_fn(rows) == 3
+    assert not any(
+        n.startswith("pipe") for n in _get_generated_sources(agg_fn)
+    )
+
+    # Two-channel reducer pipes passing non-local what_code must not reorder
+    # global reads or NameErrors via Rule 2 (direct or nested).
+    monkeypatch.setattr(BaseConversion, "ctx_factory", dict)
+
+    def make_mutator(globals_dict):
+        def mutate_g():
+            globals_dict["g"] = 123
+            return "done"
+
+        return mutate_g
+
+    for nested in (False, True):
+        inner = (c.call_func(lambda fn: fn(), c.input_arg("mut")), c.this)
+        body = (
+            c.this.pipe(c.this.pipe(inner)) if nested else c.this.pipe(inner)
+        )
+        fn = c.aggregate(
+            c.escaped_string("g").pipe((body, R.Count()))
+        ).gen_converter()
+        mut = make_mutator(fn.__globals__)
+        fn.__globals__["g"] = 42
+        assert fn([1], mut=mut) == (("done", 42), 1)
+        del fn.__globals__["g"]
+        with pytest.raises(NameError):
+            fn([1], mut=mut)
+        assert "g" not in fn.__globals__
+
+    # Pipe helpers inside Grouper must not capture Grouper locals or _none.
+    for leaked in ("data_", "agg_data_0_", "_none"):
+        fn_leak = c.aggregate(
+            (
+                R.Count(),
+                R.Array(c.this.pipe(c.escaped_string(f"(input_, {leaked})"))),
+            )
+        ).gen_converter()
+        with pytest.raises(NameError):
+            fn_leak([1, 2])
+
+    # Mixing an inlinable PipeConversion key across a raw c.inline_expr
+    # boundary fails loud with ConversionException.
+    for piped_key in (c.this.pipe(c.item("g")), c.item("g").pipe(str)):
+        with pytest.raises(c.ConversionException):
+            c.group_by(piped_key).aggregate(
+                c.inline_expr("{}").pass_args(piped_key)
+            ).gen_converter()

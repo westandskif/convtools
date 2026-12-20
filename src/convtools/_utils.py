@@ -334,15 +334,24 @@ class CodeStorage:
     __slots__ = ["key_to_code_piece", "converter_names", "__weakref__"]
 
     def __init__(self):
-        self.key_to_code_piece: "Dict[str, CodePiece]" = {}
+        self.key_to_code_piece: (
+            "Dict[Tuple[Optional[str], str], CodePiece]"
+        ) = {}
         self.converter_names = set()
         finalize(self, drop_dumped_code, self.key_to_code_piece)
 
     def add_sources(self, converter_name, code_str):
         def_name = f"def {converter_name}("
-        code_parts = (def_name, code_str.replace(def_name, ""))
+        stripped = code_str.lstrip("\r\n")
+        if stripped.startswith(def_name):
+            prefix_len = len(code_str) - len(stripped) + len(def_name)
+            code_parts = (code_str[:prefix_len], code_str[prefix_len:])
+            key: Tuple[Optional[str], str] = (None, code_parts[1])
+        else:
+            code_parts = ("", code_str)
+            key = (converter_name, code_str)
 
-        code_piece = self.key_to_code_piece.get(code_parts[1])
+        code_piece = self.key_to_code_piece.get(key)
         if code_piece is not None:
             return code_piece, False
 
@@ -356,7 +365,7 @@ class CodeStorage:
         abs_path = os.path.join(
             debug_dir.get(), f"_{id(self)}_{converter_name}.py"
         )
-        code_piece = self.key_to_code_piece[code_parts[1]] = CodePiece(
+        code_piece = self.key_to_code_piece[key] = CodePiece(
             converter_name, code_parts, abs_path, False
         )
         return code_piece, True

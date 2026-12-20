@@ -3,9 +3,10 @@
 **Changed**
 
 - Removed heuristic weight-based pipe inlining, identity shortcuts, and
-  operator and method pushdown. Unlabeled pipes outside aggregations and raw
-  `c.inline_expr(...)` templates now use AST-verified single-render inlining
-  when safe and fall back to calling a helper otherwise.
+  operator and method pushdown. Unlabeled pipes (outside raw
+  `c.inline_expr(...)` and custom reducer templates) now use AST-verified
+  single-render inlining when safe and fall back to calling a helper
+  otherwise.
 - `aggregate` and `group_by` now execute reducers in strict declaration order
   with independent accumulators (no cross-reducer sharing or deduplication).
   Ungrouped `c.aggregate` breaks early when every reducer is `First`, and
