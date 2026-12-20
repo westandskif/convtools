@@ -407,7 +407,22 @@ class Table:
             # Per row: skip empty records, one len, one tuple() (tuple already
             # paid today). Width is taken from the first yielded record so a
             # differently shaped preamble can be skip_rows'd first.
+            # Design decision: split preamble/width setup from the hot loop
+            # only for exact int skip_rows so skipped < skip_rows is guaranteed
+            # monotonic (stateful int subclasses stay in the general loop).
             reader = csv.reader(buffer, dialect=dialect)
+            _len = len
+            _tuple = tuple
+            exact_int = type(skip_rows) is int
+
+            def raise_width_error(width, expected_width):
+                if file_to_close is not None:
+                    file_to_close.close()
+                raise ValueError(
+                    f"row on line {reader.line_num} has {width} columns,"
+                    f" expected {expected_width}"
+                )
+
             expected_width = None
             skipped = 0
             for record in reader:
@@ -416,17 +431,24 @@ class Table:
                 if skipped < skip_rows:
                     skipped += 1
                     continue
-                width = len(record)
+                width = _len(record)
                 if expected_width is None:
                     expected_width = width
                 elif width != expected_width:
-                    if file_to_close is not None:
-                        file_to_close.close()
-                    raise ValueError(
-                        f"row on line {reader.line_num} has {width} columns,"
-                        f" expected {expected_width}"
-                    )
-                yield tuple(record)
+                    raise_width_error(width, expected_width)
+                yield _tuple(record)
+                if exact_int:
+                    break
+            else:
+                return
+
+            for record in reader:
+                if not record:
+                    continue
+                width = _len(record)
+                if width != expected_width:
+                    raise_width_error(width, expected_width)
+                yield _tuple(record)
 
         try:
             return cls.from_rows(
@@ -1585,12 +1607,18 @@ class Table:
             f = filepath_or_buffer
 
         try:
+            # Design decision: hoist JSONEncoder(ensure_ascii=False).encode and
+            # f.write to serialize each full row before a single write() per
+            # row; serialization errors raise without writing a partial JSON
+            # prefix to f (trading away per-token streaming and single-row
+            # buffering vs json.dump/iterencode).
+            encode = json.JSONEncoder(ensure_ascii=False).encode
+            write = f.write
             for chunk in self.into_list_of_iterables(
                 dict, include_header=False
             ):
                 for row in chunk:
-                    json.dump(row, f, ensure_ascii=False)
-                    f.write("\n")
+                    write(encode(row) + "\n")
         finally:
             if f_to_close is not None:
                 f_to_close.close()

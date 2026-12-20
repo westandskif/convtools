@@ -2762,3 +2762,234 @@ def test_table_failed_join_pivot_preserves_pending_rename():
             values={"cnt": c.ReduceFuncs.Count()},
         )
     assert list(t3.into_iter_rows(dict)) == [{"x": 1, "b": 2}]
+
+
+def test_into_jsonl_parity_custom_writer_and_empty(tmp_path):
+    import json
+
+    rows = [
+        {
+            "text": '日本語 🎉 "quote" \\slash\n\t',
+            "nums": [1, -2.5, True, False, None],
+            "nested": {"k": ["v", {"deep": 0}]},
+        },
+        {"text": "", "nums": [], "nested": {}},
+    ]
+
+    ref = io.StringIO()
+    for row in rows:
+        json.dump(row, ref, ensure_ascii=False)
+        ref.write("\n")
+    expected = ref.getvalue()
+
+    buf = io.StringIO()
+    Table.from_rows(rows).into_jsonl(buf)
+    assert buf.getvalue() == expected
+    assert buf.closed is False
+
+    path = tmp_path / "out.jsonl"
+    Table.from_rows(rows).into_jsonl(str(path))
+    assert path.read_text(encoding="utf-8") == expected
+
+    class RecordingWriter:
+        def __init__(self):
+            self.writes = []
+
+        def write(self, data):
+            self.writes.append(data)
+            return len(data)
+
+    writer = RecordingWriter()
+    Table.from_rows(rows).into_jsonl(writer)
+    assert len(writer.writes) == len(rows)
+    assert all(chunk.endswith("\n") for chunk in writer.writes)
+    assert "".join(writer.writes) == expected
+
+    empty_writer = RecordingWriter()
+    Table.from_rows([]).into_jsonl(empty_writer)
+    assert empty_writer.writes == []
+
+    empty_path = tmp_path / "empty.jsonl"
+    Table.from_rows([]).into_jsonl(str(empty_path))
+    assert empty_path.read_text(encoding="utf-8") == ""
+
+
+def test_into_jsonl_serialization_error_no_partial_line_and_closes_file(
+    monkeypatch, tmp_path
+):
+    rows = [{"a": 1, "b": "ok"}, {"a": 2, "b": object()}]
+
+    buf = io.StringIO()
+    with pytest.raises(TypeError):
+        Table.from_rows(rows).into_jsonl(buf)
+    assert buf.closed is False
+    assert buf.getvalue() == '{"a": 1, "b": "ok"}\n'
+
+    path = tmp_path / "err.jsonl"
+    closed = _patch_open_tracking(monkeypatch)
+    with pytest.raises(TypeError):
+        Table.from_rows(rows).into_jsonl(str(path))
+    assert closed
+    assert path.read_text(encoding="utf-8") == '{"a": 1, "b": "ok"}\n'
+
+    cycle = {}
+    cycle["self"] = cycle
+    cycle_buf = io.StringIO()
+    with pytest.raises(ValueError, match="Circular reference"):
+        Table.from_rows([{"a": 1}, {"a": cycle}]).into_jsonl(cycle_buf)
+    assert cycle_buf.getvalue() == '{"a": 1}\n'
+
+
+def test_from_csv_preamble_split_edge_cases():
+    csv_text = (
+        "\n"
+        "meta-single-col\n"
+        "\n"
+        "p1,p2,p3,p4\n"
+        "\n"
+        "a,b\n"
+        "\n"
+        "1,2\n"
+        "\n"
+        "3,4\n"
+    )
+    assert list(
+        Table.from_csv(
+            io.StringIO(csv_text), header=True, skip_rows=2
+        ).into_iter_rows(dict)
+    ) == [{"a": "1", "b": "2"}, {"a": "3", "b": "4"}]
+
+    # Negative exact int skips 0 rows, matching HEAD behavior
+    assert list(
+        Table.from_csv(
+            io.StringIO("\na,b\n1,2\n"), header=True, skip_rows=-3
+        ).into_iter_rows(dict)
+    ) == [{"a": "1", "b": "2"}]
+
+    # Blank-only and skip_rows >= non-empty rows yield empty tables
+    for content, skip in [
+        ("", 0),
+        ("\n\n\n", 0),
+        ("\n\n\n", 2),
+        ("a,b\n1,2\n", 2),
+        ("a,b\n1,2\n", 5),
+    ]:
+        assert (
+            list(
+                Table.from_csv(
+                    io.StringIO(content), skip_rows=skip
+                ).into_iter_rows(tuple)
+            )
+            == []
+        )
+
+    # Single-row CSV (header=False) and header-only CSV (header=True)
+    assert list(
+        Table.from_csv(
+            io.StringIO("x\n1,2\n"), header=False, skip_rows=1
+        ).into_iter_rows(tuple)
+    ) == [("1", "2")]
+    assert (
+        list(
+            Table.from_csv(
+                io.StringIO("x\na,b\n"), header=True, skip_rows=1
+            ).into_iter_rows(dict)
+        )
+        == []
+    )
+
+
+def test_from_csv_ragged_body_lazy_line_num_and_file_closure(
+    monkeypatch, tmp_path
+):
+    # Line 1: a,b
+    # Line 2-3: "x\ny",2  (valid first data row so Table.from_csv succeeds)
+    # Line 4: blank
+    # Line 5: 3,4,5      (ragged row hit lazily inside the tight body loop)
+    csv_text = 'a,b\n"x\ny",2\n\n3,4,5\n'
+    path = tmp_path / "lazy_ragged.csv"
+    path.write_bytes(csv_text.encode("utf-8"))
+
+    closed = _patch_open_tracking(monkeypatch)
+    table = Table.from_csv(str(path), header=True)
+    assert not closed
+    it = iter(table.into_iter_rows(tuple))
+    assert next(it) == ("x\ny", "2")
+    with pytest.raises(
+        ValueError, match="row on line 5 has 3 columns, expected 2"
+    ):
+        next(it)
+    # Assert closure while table and iterator are still alive (not via __del__)
+    assert closed
+    assert it is not None and table is not None
+
+    buf = io.StringIO(csv_text)
+    buf_table = Table.from_csv(buf, header=True)
+    buf_it = iter(buf_table.into_iter_rows(tuple))
+    assert next(buf_it) == ("x\ny", "2")
+    with pytest.raises(
+        ValueError, match="row on line 5 has 3 columns, expected 2"
+    ):
+        next(buf_it)
+    assert buf.closed is False
+
+
+def test_from_csv_non_exact_int_skip_rows_fallback(monkeypatch, tmp_path):
+    class StatefulSkip(int):
+        def __new__(cls, responses):
+            obj = super().__new__(cls, 0)
+            obj._responses = iter(responses)
+            return obj
+
+        def __gt__(self, other):
+            return next(self._responses, False)
+
+    # Row 1 ("meta"): skip (True)
+    # Row 2 ("a,b"): keep (False) -> header
+    # Row 3 ("1,2"): keep (False) -> data
+    # Row 4 ("skip,me,midstream"): skip (True) -> would fail width if not skipped
+    # Row 5 ("3,4"): keep (False) -> data
+    csv_text = "meta\na,b\n1,2\nskip,me,midstream\n3,4\n"
+    skip = StatefulSkip([True, False, False, True, False])
+    assert list(
+        Table.from_csv(
+            io.StringIO(csv_text), header=True, skip_rows=skip
+        ).into_iter_rows(dict)
+    ) == [{"a": "1", "b": "2"}, {"a": "3", "b": "4"}]
+
+    # Fallback loop also enforces lazy ragged-row closure
+    ragged_path = tmp_path / "fallback_ragged.csv"
+    ragged_path.write_text("meta\na,b\n1,2\n3,4,5\n", encoding="utf-8")
+    closed = _patch_open_tracking(monkeypatch)
+    table = Table.from_csv(
+        str(ragged_path),
+        header=True,
+        skip_rows=StatefulSkip([True, False, False, False]),
+    )
+    assert not closed
+    it = iter(table.into_iter_rows(tuple))
+    assert next(it) == ("1", "2")
+    with pytest.raises(
+        ValueError, match="row on line 4 has 3 columns, expected 2"
+    ):
+        next(it)
+    assert closed
+    assert it is not None and table is not None
+
+    # bool and float go through the fallback loop with identical semantics
+    assert list(
+        Table.from_csv(
+            io.StringIO("skip\na,b\n1,2\n"), header=True, skip_rows=True
+        ).into_iter_rows(dict)
+    ) == [{"a": "1", "b": "2"}]
+    assert list(
+        Table.from_csv(
+            io.StringIO("s1\ns2\na,b\n1,2\n"), header=True, skip_rows=1.5
+        ).into_iter_rows(dict)
+    ) == [{"a": "1", "b": "2"}]
+
+    # Non-comparable skip_rows still raises TypeError and closes opened file
+    closed = _patch_open_tracking(monkeypatch)
+    with pytest.raises(TypeError):
+        Table.from_csv(str(ragged_path), header=True, skip_rows="1")
+    assert closed
