@@ -55,12 +55,11 @@
 - generators and lambdas returned by `group_by` now retain their group's
   key and reducer values when evaluated after iteration advances
 - replaced online Welford accumulators in `Variance`, `PopulationVariance`,
-  `StdDev`, `PopulationStdDev`, `Covariance`, and `Correlation` with 2-pass
-  list collection + native-domain compensated summation (exact sums for pure
-  `int` and `Fraction`, 2-pass compensated `Decimal` in the active `decimal`
-  context, `math.fsum` float64 for `float` and mixed `int`/`Fraction` +
-  `float`, and correlation clamping to `[-1, 1]`, at O(N) memory per group),
-  and preserved empty-input `default=` untouched on `StdDev` and
+  `StdDev`, `PopulationStdDev`, `Covariance`, and `Correlation` with corrected
+  2-pass list collection using Python's native arithmetic (exact centering for
+  pure `int`, active-context `Decimal`, `Fraction`, and float64 for `float`,
+  with correlation clamping to `[-1, 1]`, at O(N) memory per group), and
+  preserved empty-input `default=` untouched on `StdDev` and
   `PopulationStdDev`
 - `Table` now preserves `cumulative` and label state across internal row
   chunks instead of resetting at chunk boundaries

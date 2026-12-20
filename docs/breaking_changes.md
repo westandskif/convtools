@@ -56,10 +56,9 @@ internal accumulators are private) will raise `ValueError` instead of emitting
   scope (matching reducer values, `where=`, and `initial=`) rather than
   resetting to the outer row.
 - `Variance`, `PopulationVariance`, `StdDev`, `PopulationStdDev`, `Covariance`,
-  and `Correlation` now collect non-`None` values into lists for 2-pass
-  compensated summation (matching NumPy / Python `statistics` accuracy and
-  permutation invariance, using O(N) memory per group like `Median` /
-  `Percentile` instead of O(1) online Welford).
+  and `Correlation` now collect non-`None` values into lists for corrected
+  2-pass calculation (using O(N) memory per group like `Median` / `Percentile`
+  instead of O(1) online Welford).
 - Bare outer reducers inside comprehension bodies (`iter`, `list_comp`,
   `set_comp`, `tuple_comp`, `dict_comp`, `filter`) now raise
   `ConversionException` at compile time.

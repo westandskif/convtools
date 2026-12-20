@@ -217,10 +217,10 @@ default); for fewer than two reduced values, `Variance`, `StdDev`,
 `PopulationStdDev` return `0` for one reduced value. `Variance`,
 `PopulationVariance`, `StdDev`, `PopulationStdDev`, `Covariance`, and
 `Correlation` collect non-`None` values per group (O(N) memory per group, like
-`Median` and `Percentile`) and center each series in its native Python domain:
-exact sums for pure `int` and `Fraction`, 2-pass compensated `Decimal`
-arithmetic in the active `decimal` context, and 2-pass `math.fsum` float64 for
-`float` (including `float` mixed with `int` or `Fraction`; mixing `Decimal`
+`Median` and `Percentile`) and compute corrected 2-pass statistics using
+Python's native arithmetic: exact sums for pure `int` and `Fraction`, active
+`decimal` context arithmetic for `Decimal`, and float64 for `float`
+(including `float` mixed with `int` or `Fraction`; mixing finite `Decimal`
 with `float` or `Fraction` raises `TypeError`).
 
 
