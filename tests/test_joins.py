@@ -1452,22 +1452,12 @@ def test_hash_join_single_lookup_get_semantics_and_codegen():
         assert len(result) == 2
         assert [list(g) for g in saved] == [[(1, "a")], [(1, "b")]]
 
-    # DictArray build loop guards remain enforced
+    # DictArray build loop cumulative guard remains enforced
     with pytest.raises(c.ConversionException):
         c.join(
             c.item(0),
             c.item(1),
             c.LEFT == c.RIGHT.pipe(c.cumulative(c.this, c.this + c.PREV)),
-        ).gen_converter()
-
-    with pytest.raises(c.ConversionException):
-        c.join(
-            c.item(0),
-            c.item(1),
-            c.and_(
-                c.RIGHT.pipe(c.this > 0, label_input="r_lbl"),
-                c.LEFT == (c.RIGHT + c.label("r_lbl")),
-            ),
         ).gen_converter()
 
     # Baseline parity with group_by / iter_unique

@@ -1,12 +1,11 @@
 """Built-in reducers and the Reduce primitive."""
 
 import ast
-import sys
 import warnings
 from collections import deque
 from decimal import Decimal
 from fractions import Fraction
-from math import ceil, isinf
+from math import ceil, fsum, isfinite, ldexp
 from operator import is_, itemgetter
 from typing import (
     TYPE_CHECKING,
@@ -185,14 +184,17 @@ class BaseReducer(BaseConversion):
 
     def _compile_default(
         self,
+        code_input: str,
         reduce_manager: "ReduceManager",
         ctx,
     ) -> str:
+        # Design decision: whatever is piped becomes the input for everything
+        # piped to, including reducer default= (both post-loop code_input and
+        # active per-row loop_input for reducer-containing defaults like
+        # Average).
         default_conv = cast(BaseConversion, self.default)
-        with reduce_manager.reset_loop_input(), reduce_manager.label_scope():
-            return default_conv.gen_code_and_update_ctx(
-                reduce_manager.var_row, ctx
-            )
+        with reduce_manager.reducer_arg_scope():
+            return default_conv.gen_code_and_update_ctx(code_input, ctx)
 
     def _gen_result_code(self, new_code_input, default_code, ctx) -> str:
         post_conversion = self.get_option("post_conversion", ctx, None)
@@ -216,17 +218,44 @@ class BaseReducer(BaseConversion):
             line % args for line in self.get_option("reduce_lines", ctx)
         )
 
+    bind_operands: Tuple[bool, ...] = ()
+
+    _BIND_OVERRIDE_ATTRS = (
+        "prepare_first_lines",
+        "reduce_lines",
+        "_render_first_lines",
+        "_render_reduce_lines",
+    )
+
     _DIRECT_INIT_OVERRIDE_ATTRS = (
         "prepare_first_lines",
         "reduce_lines",
+        "_render_first_lines",
+        "_render_reduce_lines",
         "post_conversion",
     )
+
+    def _effective_bind_operands(
+        self, uses_public_initial: bool
+    ) -> Tuple[bool, ...]:
+        if uses_public_initial or not self.bind_operands:
+            return ()
+        if any(attr in vars(self) for attr in self._BIND_OVERRIDE_ATTRS):
+            return ()
+        # Skip inherited bind_operands if a subclass overrides first/reduce
+        # rendering without re-declaring bind_operands itself.
+        for cls in type(self).__mro__:
+            if "bind_operands" in cls.__dict__:
+                return self.bind_operands
+            if any(attr in cls.__dict__ for attr in self._BIND_OVERRIDE_ATTRS):
+                return ()
+        return ()  # pragma: no cover
 
     def _direct_init_code(self, manager: "ReduceManager") -> Optional[str]:
         return None
 
     def _gen_direct_result_code(
-        self, slot: str, manager: "ReduceManager", ctx
+        self, slot: str, code_input: str, manager: "ReduceManager", ctx
     ) -> str:
         raise NotImplementedError
 
@@ -241,60 +270,120 @@ class BaseReducer(BaseConversion):
             )
             else self._direct_init_code(manager)
         )
+        uses_public_initial = self.internals_are_public and not isinstance(
+            self.initial, _None
+        )
+        raw_reduce = (
+            None
+            if (
+                "_render_reduce_lines" in vars(self)
+                or type(self)._render_reduce_lines
+                is not BaseReducer._render_reduce_lines
+            )
+            else tuple(self.get_option("reduce_lines", ctx))
+        )
+        is_init_only = (
+            init_code is None
+            and not uses_public_initial
+            and raw_reduce is not None
+            and not raw_reduce
+        )
         slot = manager.next_slot(
             init_code if init_code is not None else "_none"
         )
         code = Code()
         args = {"result": slot, "row": row}
+        if is_init_only:
+            code.add_line(f"if {slot} is _none:", 1)
         if not isinstance(self.where, _None):
-            with manager.label_scope():
+            with manager.reducer_arg_scope():
                 where = self.where.gen_code_and_update_ctx(row, ctx)
             code.add_line(f"if {where}:", 1)
 
-        # Design decision: non-piped operands are inlined inside where=/None/
-        # `is _none` guards — so First skips them after matching, while
-        # multi-use reducers (e.g. Max) can evaluate them more than once per
-        # row. Piped inputs take the opposite trade-off: bound eagerly once per
-        # row at indent 0 before guards (see ReduceManager.emit_reducer_code).
-        for i, expression in enumerate(self.expressions):
-            with manager.label_scope():
-                value = expression.gen_code_and_update_ctx(row, ctx)
-            args[f"value{i}"] = value
+        # Design decision: built-in reducers explicitly declare eagerly
+        # multi-used operands via `bind_operands` (never when `initial=` runs
+        # first or when a subclass/instance overrides first/reduce lines),
+        # binding non-trivial expressions once per row inside guards.
+        # `not_none` operands bind before their `is not None` check; remaining
+        # operands bind only after all `not_none` guards pass, preserving
+        # short-circuiting and lazy First/FirstN/DictFirst/DictFirstN semantics.
+        bind_flags = self._effective_bind_operands(uses_public_initial)
+        not_none_indices = []
+        other_indices = []
+        for i in range(len(self.expressions)):
             if i < len(not_none) and not_none[i]:
-                check = _none_check_code(expression, value, ctx, negated=True)
-                if check is not None:
-                    code.add_line(f"if {check}:", 1)
+                not_none_indices.append(i)
+            else:
+                other_indices.append(i)
 
-        reduce_lines = self._render_reduce_lines(args, ctx)
-        if init_code is not None:
-            for line in reduce_lines:
-                code.add_line(line, 0)
-        elif self.internals_are_public and not isinstance(self.initial, _None):
-            code.add_line(f"if {slot} is _none:", 1)
-            with manager.label_scope():
-                initial = self.initial.gen_code_and_update_ctx(row, ctx)
-            code.add_line(f"{slot} = {initial}", -1)
-            for line in reduce_lines:
+        for indices, check_not_none in (
+            (not_none_indices, True),
+            (other_indices, False),
+        ):
+            for i in indices:
+                expression = self.expressions[i]
+                with manager.reducer_arg_scope():
+                    value = expression.gen_code_and_update_ctx(row, ctx)
+                if (
+                    i < len(bind_flags)
+                    and bind_flags[i]
+                    and not isinstance(expression, NaiveConversion)
+                    and not value.isidentifier()
+                ):
+                    v_name = self.gen_random_name("v", ctx)
+                    code.add_line(f"{v_name} = {value}", 0)
+                    args[f"value{i}"] = v_name
+                    if check_not_none:
+                        code.add_line(f"if {v_name} is not None:", 1)
+                else:
+                    args[f"value{i}"] = value
+                    if check_not_none:
+                        check = _none_check_code(
+                            expression, value, ctx, negated=True
+                        )
+                        if check is not None:
+                            code.add_line(f"if {check}:", 1)
+
+        if is_init_only:
+            for line in self._render_first_lines(args, ctx):
                 code.add_line(line, 0)
         else:
-            first_lines = self._render_first_lines(args, ctx)
-            if first_lines == reduce_lines:
+            reduce_lines = (
+                tuple(line % args for line in raw_reduce)
+                if raw_reduce is not None
+                else self._render_reduce_lines(args, ctx)
+            )
+            if init_code is not None:
+                for line in reduce_lines:
+                    code.add_line(line, 0)
+            elif uses_public_initial:
+                code.add_line(f"if {slot} is _none:", 1)
+                with manager.reducer_arg_scope():
+                    initial = cast(
+                        BaseConversion, self.initial
+                    ).gen_code_and_update_ctx(row, ctx)
+                code.add_line(f"{slot} = {initial}", -1)
                 for line in reduce_lines:
                     code.add_line(line, 0)
             else:
-                code.add_line(f"if {slot} is _none:", 1)
-                for line in first_lines:
-                    code.add_line(line, 0)
-                code.incr_indent_level(-1)
-                if reduce_lines:
-                    code.add_line("else:", 1)
+                first_lines = self._render_first_lines(args, ctx)
+                if first_lines == reduce_lines:
                     for line in reduce_lines:
                         code.add_line(line, 0)
-        manager.emit_reducer_code(code)
+                else:
+                    code.add_line(f"if {slot} is _none:", 1)
+                    for line in first_lines:
+                        code.add_line(line, 0)
+                    code.incr_indent_level(-1)
+                    if reduce_lines:
+                        code.add_line("else:", 1)
+                        for line in reduce_lines:
+                            code.add_line(line, 0)
+        manager.emit_reducer_code(code, init_only=is_init_only)
 
         if init_code is not None:
-            return self._gen_direct_result_code(slot, manager, ctx)
-        default_code = self._compile_default(manager, ctx)
+            return self._gen_direct_result_code(slot, code_input, manager, ctx)
+        default_code = self._compile_default(code_input, manager, ctx)
         return self._gen_result_code(slot, default_code, ctx)
 
 
@@ -360,6 +449,9 @@ class BaseDictReducer(BaseReducer):
 class SumReducer(SingleExpressionReducer):
     """Take a sum, None is considered as 0."""
 
+    # Design decision: always accumulate with `+` (never in-place `+=`, even
+    # with callable `initial=list`), accepting O(n^2) list concatenation rather
+    # than mutating factory-returned accumulators or tracking ownership.
     default = NaiveConversion(0)
     internals_are_public = True
     works_with_not_none_only = (False,)
@@ -373,6 +465,7 @@ class SumOrNoneReducer(SingleExpressionReducer):
     default = NaiveConversion(None)
     internals_are_public = True
     works_with_not_none_only = (False,)
+    bind_operands = (True,)
     prepare_first_lines = ("%(result)s = %(value0)s",)
     reduce_lines: Any = None
 
@@ -400,6 +493,7 @@ class _ComparisonReducer(SingleExpressionReducer):
     default = NaiveConversion(None)
     internals_are_public = True
     works_with_not_none_only = (True,)
+    bind_operands = (True,)
     prepare_first_lines = ("%(result)s = %(value0)s",)
 
     @property
@@ -453,7 +547,7 @@ class CountReducer(OptionalExpressionReducer):
         return None
 
     def _gen_direct_result_code(
-        self, slot: str, manager: "ReduceManager", ctx
+        self, slot: str, code_input: str, manager: "ReduceManager", ctx
     ) -> str:
         return slot
 
@@ -462,6 +556,7 @@ class CountDistinctReducer(SingleExpressionReducer):
     default = NaiveConversion(0)
     internals_are_public = False
     works_with_not_none_only = (True,)
+    bind_operands = (True,)
     prepare_first_lines = ("%(result)s = {%(value0)s}",)
     reduce_lines = ("%(result)s.add(%(value0)s)",)
     post_conversion = CallFunc(len, This)
@@ -547,6 +642,7 @@ class _RowComparisonReducer(SingleExpressionReducer):
     post_conversion = GetItem(1)
 
     works_with_not_none_only = (True,)
+    bind_operands = (True,)
     prepare_first_lines = ("%(result)s = (%(value0)s, %(row)s)",)
 
     @property
@@ -594,10 +690,10 @@ class ArrayReducer(SingleExpressionReducer):
         return None
 
     def _gen_direct_result_code(
-        self, slot: str, manager: "ReduceManager", ctx
+        self, slot: str, code_input: str, manager: "ReduceManager", ctx
     ) -> str:
-        default_code = self._compile_default(manager, ctx)
-        return f"({slot} if {slot} else {default_code})"
+        default_code = self._compile_default(code_input, manager, ctx)
+        return f"({slot} if {slot} else ({default_code}))"
 
 
 def _safe_sqrt(x):
@@ -622,122 +718,331 @@ def _interpolate(left, right, fraction):
     return left + (right - left) * fraction
 
 
-_FLOAT_MIN = sys.float_info.min
+# Design decision: Variance, StdDev, Covariance, and Correlation collect
+# non-None values into lists and compute 2-pass statistics (matching NumPy /
+# Python's statistics module, using C math.fsum for floats, exact sums for
+# int/Fraction, and shifted/unshifted 2-pass for Decimal). This trades O(1)
+# streaming memory for O(N) memory per group (matching Median / Percentile) in
+# exchange for permutation invariance, no first-element outlier poisoning, and
+# faster C-level list.append loops.
 
 
-class WelfordAccumulator:
-    """Online accumulator for mean and variance using shifted Welford.
-
-    Shifts observations by the first value to avoid catastrophic cancellation
-    on large offsets. Mixing exact ``int`` values beyond ``2**53`` with
-    ``float`` in the same series can lose precision when the integer origin is
-    rounded on float subtraction.
-    """
-
-    __slots__ = ["count", "origin", "mean", "m2"]
-
-    def __init__(self, value):
-        self.count = 1
-        self.origin = value
-        self.mean = 0
-        self.m2 = 0
-
-    def update(self, value):
-        self.count += 1
-        dx = (value - self.origin) - self.mean
-        dx_n = dx / self.count
-        self.mean += dx_n
-        self.m2 += dx * (dx - dx_n)
-
-    def get_variance(self):  # sample variance, None for n<2
-        return self.m2 / (self.count - 1) if self.count > 1 else None
-
-    def get_population_variance(self):
-        return self.m2 / self.count if self.count else None
+def _fsum_or_inf(vals):
+    try:
+        return fsum(vals)
+    except OverflowError:
+        return float("inf")
 
 
-class WelfordCovarianceAccumulator:
-    """Online accumulator for covariance/correlation using shifted Welford.
+def _decimal_exact_safe(xs):
+    exps = []
+    for x in xs:
+        if isinstance(x, Decimal):
+            if x.is_nan() or x.is_infinite():
+                return False
+            if x:
+                exps.append(x.adjusted())
+    return not exps or (max(exps) - min(exps)) <= 1000
 
-    Shifts observations by the first ``(x, y)`` pair to avoid catastrophic
-    cancellation on large offsets. Mixing exact ``int`` values beyond ``2**53``
-    with ``float`` in the same series can lose precision when an integer origin
-    is rounded on float subtraction.
-    """
 
-    __slots__ = [
-        "count",
-        "origin_x",
-        "origin_y",
-        "mean_x",
-        "mean_y",
-        "m2_x",
-        "m2_y",
-        "c",
-    ]
+def _fraction_to_decimal(val: Fraction) -> Decimal:
+    return Decimal(val.numerator) / Decimal(val.denominator)
 
-    def __init__(self, x, y):
-        self.count = 1
-        self.origin_x = x
-        self.origin_y = y
-        self.mean_x = 0
-        self.mean_y = 0
-        self.m2_x = 0
-        self.m2_y = 0
-        self.c = 0  # co-moment
 
-    def update(self, x, y):
-        self.count += 1
-        dx = (x - self.origin_x) - self.mean_x
-        dx_n = dx / self.count
-        self.mean_x += dx_n
-
-        dy = (y - self.origin_y) - self.mean_y
-        dy_n = dy / self.count
-        self.mean_y += dy_n
-        dy_w = dy - dy_n
-
-        self.m2_x += dx * (dx - dx_n)
-        self.m2_y += dy * dy_w
-        self.c += dx * dy_w
-
-    def get_covariance(self):  # sample covariance, None for n<2
-        return self.c / (self.count - 1) if self.count > 1 else None
-
-    def get_correlation(self):
-        if self.count < 2:
-            return None
-        m2_x = self.m2_x
-        m2_y = self.m2_y
-        if m2_x == 0 or m2_y == 0:
-            return None  # undefined when one variable is constant
-        if isinstance(m2_x, Decimal):
-            dec_denom = m2_x if m2_x == m2_y else m2_x.sqrt() * m2_y.sqrt()
-            dec_corr = self.c / dec_denom
-            if not dec_corr.is_nan():
-                if dec_corr > 1:
-                    return Decimal(1)
-                if dec_corr < -1:
-                    return Decimal(-1)
-            return dec_corr
-        if isinstance(m2_x, Fraction) and isinstance(m2_y, Fraction):
-            frac_corr = float((self.c * self.c) / (m2_x * m2_y)) ** 0.5
-            return -frac_corr if self.c < 0 else frac_corr
-        if m2_x == m2_y:
-            corr = self.c / m2_x
+def _centered_deviations(xs, promote=None):
+    n = len(xs)
+    has_float = False
+    has_decimal = promote is Decimal
+    has_fraction = promote is Fraction
+    has_big_int = False
+    all_int = promote is None
+    for x in xs:
+        t = type(x)
+        if t is float:
+            has_float = True
+            all_int = False
+        elif t is int:
+            if x.bit_length() > 53:
+                has_big_int = True
+        elif isinstance(x, Decimal):
+            has_decimal = True
+            all_int = False
+        elif isinstance(x, Fraction):
+            has_fraction = True
+            all_int = False
         else:
-            prod = m2_x * m2_y
-            if prod >= _FLOAT_MIN and not isinf(prod):
-                corr = self.c / prod**0.5
+            all_int = False
+
+    if all_int:
+        total = sum(xs)
+        return [x * n - total for x in xs], "int"
+
+    if has_decimal:
+        if _decimal_exact_safe(xs):
+            mean_f = sum((Fraction(x) for x in xs), Fraction(0)) / n
+            return [Fraction(x) - mean_f for x in xs], "decimal_exact"
+        mean = sum(xs, Decimal(0)) / n
+        return [x - mean for x in xs], "decimal"
+
+    if has_fraction and not has_float:
+        mean = sum(xs, Fraction(0)) / n
+        return [x - mean for x in xs], "fraction"
+
+    if (has_big_int or has_fraction) and all(
+        isinstance(x, (int, Fraction)) or isfinite(x) for x in xs
+    ):
+        mean_f = sum((Fraction(x) for x in xs), Fraction(0)) / n
+        return [float(Fraction(x) - mean_f) for x in xs], "float"
+
+    try:
+        mean = fsum(xs) / n
+    except OverflowError:
+        scale = _float_scale(xs)
+        mean = (fsum(x / scale for x in xs) / n) * scale
+    return [x - mean for x in xs], "float"
+
+
+def _detect_pair_promote(xs, ys):
+    if any(isinstance(v, Decimal) for v in xs) or any(
+        isinstance(v, Decimal) for v in ys
+    ):
+        return Decimal
+    has_flt = any(type(v) is float for v in xs) or any(
+        type(v) is float for v in ys
+    )
+    if not has_flt and (
+        any(isinstance(v, Fraction) for v in xs)
+        or any(isinstance(v, Fraction) for v in ys)
+    ):
+        return Fraction
+    return None
+
+
+def _float_scale(ds):
+    scale = 0
+    for d in ds:
+        if not isfinite(d):
+            return d
+        ad = abs(d)
+        if ad > scale:
+            scale = ad
+    return scale
+
+
+def _corrected_m2(ds, n):
+    # Chan-Golub-LeVeque corrected two-pass M2: cancels mean-rounding bias
+    # (e.g. [1e15, 1e15 + 0.125]) without distorting opposite-sign outliers.
+    m2 = _fsum_or_inf(d * d for d in ds)
+    try:
+        s = fsum(ds)
+    except OverflowError:
+        return m2
+    if s and isfinite(m2):
+        m2 -= (s * s) / n
+        if m2 < 0.0:
+            m2 = 0.0
+    return m2
+
+
+def _corrected_cov_sum(dxs, dys, n):
+    try:
+        c = fsum(dx * dy for dx, dy in zip(dxs, dys))
+    except OverflowError:
+        return sum(dx * dy for dx, dy in zip(dxs, dys))
+    try:
+        sx = fsum(dxs)
+        sy = fsum(dys)
+    except OverflowError:
+        return c
+    if sx and sy and isfinite(c):
+        c -= (sx * sy) / n
+    return c
+
+
+def _ratio_sqrt_corr(c, m2_x, m2_y):
+    # Design decision: rescale exact Fraction r^2 into [0.25, 4.0) before
+    # sqrt + ldexp so representable tiny correlations (< 1e-162) do not
+    # underflow when squaring c.
+    r_sq = (c * c) / (m2_x * m2_y)
+    if not r_sq:
+        return 0.0
+    p, q = r_sq.numerator, r_sq.denominator
+    shift = (q.bit_length() - p.bit_length()) // 2
+    if shift > 0:
+        frac_corr = ldexp(float(Fraction(p << (2 * shift), q)) ** 0.5, -shift)
+    else:
+        frac_corr = float(r_sq) ** 0.5
+    return -frac_corr if c < 0 else frac_corr
+
+
+def _variance(xs, ddof):
+    n = len(xs)
+    if n <= ddof:
+        return None
+    if n == 1:
+        x0 = xs[0]
+        if isinstance(x0, Decimal):
+            return Decimal(0)
+        if isinstance(x0, Fraction):
+            return Fraction(0)
+        return 0.0
+    dxs, kind = _centered_deviations(xs)
+    denom = n - ddof
+    if kind == "decimal_exact":
+        return _fraction_to_decimal(
+            sum((d * d for d in dxs), Fraction(0)) / denom
+        )
+    if kind == "decimal":
+        return sum((d * d for d in dxs), Decimal(0)) / denom
+    if kind == "fraction":
+        return sum((d * d for d in dxs), Fraction(0)) / denom
+    if kind == "int":
+        return sum(d * d for d in dxs) / (n * n * denom)
+    sx = _float_scale(dxs)
+    if sx == 0:
+        return 0.0
+    if isfinite(sx) and (sx < 1e-150 or sx > 1e150):
+        ux = [d / sx for d in dxs]
+        return ((_corrected_m2(ux, n) / denom) * sx) * sx
+    return _corrected_m2(dxs, n) / denom
+
+
+def _sample_variance(xs):
+    return _variance(xs, 1)
+
+
+def _population_variance(xs):
+    return _variance(xs, 0)
+
+
+def _sample_covariance(pair):
+    xs, ys = pair
+    n = len(xs)
+    if n < 2:
+        return None
+    promote = _detect_pair_promote(xs, ys)
+    dxs, kind_x = _centered_deviations(xs, promote)
+    dys, kind_y = _centered_deviations(ys, promote)
+    denom = n - 1
+    if kind_x == "decimal_exact" and kind_y == "decimal_exact":
+        return _fraction_to_decimal(
+            sum((dx * dy for dx, dy in zip(dxs, dys)), Fraction(0)) / denom
+        )
+    if kind_x in ("decimal", "decimal_exact") or kind_y in (
+        "decimal",
+        "decimal_exact",
+    ):
+        if kind_x == "decimal_exact":
+            dxs = [_fraction_to_decimal(d) for d in dxs]
+        if kind_y == "decimal_exact":
+            dys = [_fraction_to_decimal(d) for d in dys]
+        return sum((dx * dy for dx, dy in zip(dxs, dys)), Decimal(0)) / denom
+    if kind_x == "fraction" and kind_y == "fraction":
+        return sum((dx * dy for dx, dy in zip(dxs, dys)), Fraction(0)) / denom
+    if kind_x == "int" and kind_y == "int":
+        return sum(dx * dy for dx, dy in zip(dxs, dys)) / (n * n * denom)
+    if kind_x == "int":
+        dxs = [d / n for d in dxs]
+    if kind_y == "int":
+        dys = [d / n for d in dys]
+    sx = _float_scale(dxs)
+    sy = _float_scale(dys)
+    if (
+        sx
+        and sy
+        and isfinite(sx)
+        and isfinite(sy)
+        and (sx < 1e-150 or sy < 1e-150 or sx > 1e150 or sy > 1e150)
+    ):
+        ux = [d / sx for d in dxs]
+        uy = [d / sy for d in dys]
+        scaled = _corrected_cov_sum(ux, uy, n) / denom
+        if sx > sy:
+            return (scaled * sy) * sx
+        return (scaled * sx) * sy
+    return _corrected_cov_sum(dxs, dys, n) / denom
+
+
+def _pearson_correlation(pair):
+    xs, ys = pair
+    n = len(xs)
+    if n < 2:
+        return None
+    promote = _detect_pair_promote(xs, ys)
+    dxs, kind_x = _centered_deviations(xs, promote)
+    dys, kind_y = _centered_deviations(ys, promote)
+    if kind_x in ("decimal", "decimal_exact") or kind_y in (
+        "decimal",
+        "decimal_exact",
+    ):
+        if kind_x == "decimal_exact" and kind_y == "decimal_exact":
+            m2_xf = sum((d * d for d in dxs), Fraction(0))
+            m2_yf = sum((d * d for d in dys), Fraction(0))
+            if m2_xf == 0 or m2_yf == 0:
+                return None
+            cf = sum((dx * dy for dx, dy in zip(dxs, dys)), Fraction(0))
+            if m2_xf == m2_yf:
+                dec_corr = _fraction_to_decimal(cf / m2_xf)
             else:
-                if m2_x < m2_y:
-                    m2_x, m2_y = m2_y, m2_x
-                corr = (self.c / m2_x**0.5) / m2_y**0.5
-        if corr > 1.0:
-            return 1.0
-        if corr < -1.0:
-            return -1.0
-        return corr
+                dec_corr = _fraction_to_decimal(cf) / (
+                    _fraction_to_decimal(m2_xf).sqrt()
+                    * _fraction_to_decimal(m2_yf).sqrt()
+                )
+        else:
+            if kind_x == "decimal_exact":
+                dxs = [_fraction_to_decimal(d) for d in dxs]
+            if kind_y == "decimal_exact":
+                dys = [_fraction_to_decimal(d) for d in dys]
+            m2_x = sum((d * d for d in dxs), Decimal(0))
+            m2_y = sum((d * d for d in dys), Decimal(0))
+            if m2_x == 0 or m2_y == 0:
+                return None
+            c = sum((dx * dy for dx, dy in zip(dxs, dys)), Decimal(0))
+            denom = m2_x if m2_x == m2_y else m2_x.sqrt() * m2_y.sqrt()
+            dec_corr = c / denom
+        if not dec_corr.is_nan():
+            if dec_corr > 1:
+                return Decimal(1)
+            if dec_corr < -1:
+                return Decimal(-1)
+        return dec_corr
+    if (kind_x == "fraction" and kind_y == "fraction") or (
+        kind_x == "int" and kind_y == "int"
+    ):
+        zero = Fraction(0) if kind_x == "fraction" else 0
+        m2_x = sum((d * d for d in dxs), zero)
+        m2_y = sum((d * d for d in dys), zero)
+        if m2_x == 0 or m2_y == 0:
+            return None
+        c = sum((dx * dy for dx, dy in zip(dxs, dys)), zero)
+        return _ratio_sqrt_corr(
+            c if kind_x == "fraction" else Fraction(c),
+            m2_x if kind_x == "fraction" else Fraction(m2_x),
+            m2_y if kind_x == "fraction" else Fraction(m2_y),
+        )
+    if kind_x == "int":
+        dxs = [d / n for d in dxs]
+    if kind_y == "int":
+        dys = [d / n for d in dys]
+    sx = _float_scale(dxs)
+    sy = _float_scale(dys)
+    if sx == 0 or sy == 0:
+        return None
+    if not isfinite(sx) or not isfinite(sy):
+        return float("nan")
+    ux = [d / sx for d in dxs]
+    uy = [d / sy for d in dys]
+    m2_x = _corrected_m2(ux, n)
+    m2_y = _corrected_m2(uy, n)
+    if m2_x == 0 or m2_y == 0:
+        return None
+    c = _corrected_cov_sum(ux, uy, n)
+    corr = c / (m2_x * m2_y) ** 0.5
+    if corr > 1.0:
+        return 1.0
+    if corr < -1.0:
+        return -1.0
+    return corr
 
 
 class ArraySortedReducer(SingleExpressionReducer):
@@ -769,9 +1074,26 @@ class ArraySortedReducer(SingleExpressionReducer):
         if self._has_default_sort_args:
             return (f"{result} = [{value}]",)
         reduce_manager = ctx["current_reduce_manager"][-1]
-        with reduce_manager.label_scope():
+        bind_value = (
+            (not self.key.ignores_input() or not self.reverse.ignores_input())
+            and not isinstance(self.expressions[0], NaiveConversion)
+            and not value.isidentifier()
+        )
+        if bind_value:
+            v_name = self.gen_random_name("v", ctx)
+            with reduce_manager.reducer_arg_scope():
+                key_code = self.key.gen_code_and_update_ctx(v_name, ctx)
+            with reduce_manager.reducer_arg_scope():
+                reverse_code = self.reverse.gen_code_and_update_ctx(
+                    v_name, ctx
+                )
+            return (
+                f"{v_name} = {value}",
+                f"{result} = ([{v_name}], {key_code}, {reverse_code})",
+            )
+        with reduce_manager.reducer_arg_scope():
             key_code = self.key.gen_code_and_update_ctx(value, ctx)
-        with reduce_manager.label_scope():
+        with reduce_manager.reducer_arg_scope():
             reverse_code = self.reverse.gen_code_and_update_ctx(value, ctx)
         return (f"{result} = ([{value}], {key_code}, {reverse_code})",)
 
@@ -798,25 +1120,27 @@ class ArrayDistinctReducer(SingleExpressionReducer):
 
 
 class VarianceReducer(SingleExpressionReducer):
-    """Sample variance using Welford's algorithm."""
+    """Sample variance using 2-pass compensated summation."""
 
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (True,)
-    prepare_first_lines = ("%(result)s = WelfordAccumulator(%(value0)s)",)
-    reduce_lines = ("%(result)s.update(%(value0)s)",)
-    post_conversion = This.call_method("get_variance")
+    bind_operands = (True,)
+    prepare_first_lines = ("%(result)s = [%(value0)s]",)
+    reduce_lines = ("%(result)s.append(%(value0)s)",)
+    post_conversion = CallFunc(_sample_variance, This)
 
 
 class PopulationVarianceReducer(SingleExpressionReducer):
-    """Population variance using Welford's algorithm."""
+    """Population variance using 2-pass compensated summation."""
 
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (True,)
-    prepare_first_lines = ("%(result)s = WelfordAccumulator(%(value0)s)",)
-    reduce_lines = ("%(result)s.update(%(value0)s)",)
-    post_conversion = This.call_method("get_population_variance")
+    bind_operands = (True,)
+    prepare_first_lines = ("%(result)s = [%(value0)s]",)
+    reduce_lines = ("%(result)s.append(%(value0)s)",)
+    post_conversion = CallFunc(_population_variance, This)
 
 
 def std_dev_reducer(conv, *args, **kwargs) -> BaseConversion:
@@ -834,29 +1158,33 @@ def population_std_dev_reducer(conv, *args, **kwargs) -> BaseConversion:
 
 
 class CovarianceReducer(BaseDictReducer):
-    """Sample covariance using Welford's algorithm."""
+    """Sample covariance using 2-pass compensated summation."""
 
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (True, True)
-    prepare_first_lines = (
-        "%(result)s = WelfordCovarianceAccumulator(%(value0)s, %(value1)s)",
+    bind_operands = (True, True)
+    prepare_first_lines = ("%(result)s = ([%(value0)s], [%(value1)s])",)
+    reduce_lines = (
+        "%(result)s[0].append(%(value0)s)",
+        "%(result)s[1].append(%(value1)s)",
     )
-    reduce_lines = ("%(result)s.update(%(value0)s, %(value1)s)",)
-    post_conversion = This.call_method("get_covariance")
+    post_conversion = CallFunc(_sample_covariance, This)
 
 
 class CorrelationReducer(BaseDictReducer):
-    """Pearson correlation using Welford's algorithm."""
+    """Pearson correlation using 2-pass compensated summation."""
 
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (True, True)
-    prepare_first_lines = (
-        "%(result)s = WelfordCovarianceAccumulator(%(value0)s, %(value1)s)",
+    bind_operands = (True, True)
+    prepare_first_lines = ("%(result)s = ([%(value0)s], [%(value1)s])",)
+    reduce_lines = (
+        "%(result)s[0].append(%(value0)s)",
+        "%(result)s[1].append(%(value1)s)",
     )
-    reduce_lines = ("%(result)s.update(%(value0)s, %(value1)s)",)
-    post_conversion = This.call_method("get_correlation")
+    post_conversion = CallFunc(_pearson_correlation, This)
 
 
 class DictReducer(BaseDictReducer):
@@ -929,6 +1257,7 @@ class DictSumReducer(BaseDictReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
+    bind_operands = (True, False)
     prepare_first_lines = (
         "%(result)s = defaultdict(int, { %(value0)s: %(value1)s or 0 })",
     )
@@ -951,6 +1280,7 @@ class DictSumOrNoneReducer(BaseDictReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
+    bind_operands = (True, False)
     prepare_first_lines = (
         "%(result)s = defaultdict(int, { %(value0)s: %(value1)s })",
     )
@@ -963,6 +1293,19 @@ class DictSumOrNoneReducer(BaseDictReducer):
         result = args["result"]
         key = args["value0"]
         value = args["value1"]
+        if (
+            not isinstance(self.expressions[1], NaiveConversion)
+            and not value.isidentifier()
+        ):
+            v_name = self.gen_random_name("v", ctx)
+            return (
+                f"if {result}[{key}] is not None:",
+                f"    {v_name} = {value}",
+                f"    if {v_name} is None:",
+                f"        {result}[{key}] = None",
+                "    else:",
+                f"        {result}[{key}] = {result}[{key}] + {v_name}",
+            )
         check = _none_check_code(
             self.expressions[1], value, ctx, negated=False
         )
@@ -984,6 +1327,7 @@ class _DictComparisonReducer(BaseDictReducer):
     prepare_first_lines = ("%(result)s = { %(value0)s: %(value1)s }",)
 
     works_with_not_none_only = (False, True)
+    bind_operands = (True, True)
 
     def reduce_lines(self, ctx):  # pylint: disable=unused-argument
         return (
@@ -1049,6 +1393,7 @@ class DictCountReducer(BaseDictReducer):
             raise ValueError("invalid dict reducer input: two values expected")
 
     works_with_not_none_only = (False, True)
+    bind_operands = (True, False)
 
 
 class DictCountDistinctReducer(BaseDictReducer):
@@ -1072,6 +1417,7 @@ class DictCountDistinctReducer(BaseDictReducer):
     ).pass_args(This)
 
     works_with_not_none_only = (False, True)
+    bind_operands = (True, True)
 
 
 class DictFirstReducer(BaseDictReducer):
@@ -1084,6 +1430,7 @@ class DictFirstReducer(BaseDictReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
+    bind_operands = (True, False)
     prepare_first_lines = ("%(result)s = { %(value0)s: %(value1)s }",)
     reduce_lines = (
         "if %(value0)s not in %(result)s:",
@@ -1117,6 +1464,7 @@ class DictFirstNReducer(BaseDictReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (False, False)
+    bind_operands = (True, False)
 
     def __init__(self, n: int, key_expr, value_expr, *args, **kwargs):
         if not isinstance(n, int):
@@ -1184,6 +1532,7 @@ class AverageReducer(BaseReducer):
 
     default = NaiveConversion(None)
     internals_are_public = False
+    bind_operands = (True, True)
 
     def __init__(self, value, weight=_none, default=None, where=None):
         default_conv = ensure_conversion(default)
@@ -1251,6 +1600,7 @@ class _FrequencyReducer(SingleExpressionReducer):
     default = NaiveConversion(None)
     internals_are_public = False
     works_with_not_none_only = (True,)
+    bind_operands = (True,)
     prepare_first_lines = ("%(result)s = { %(value0)s: 1 }",)
     reduce_lines = (
         "if %(value0)s not in %(result)s:",
@@ -1319,6 +1669,7 @@ class PercentileReducer(ArraySortedReducer):
 
     interpolation_to_method: ClassVar[Dict[str, Callable]] = {}
     works_with_not_none_only = (True,)
+    bind_operands = (True,)
 
     def __init__(
         self, percentile: float, conv, *args, interpolation="linear", **kwargs
@@ -1487,10 +1838,8 @@ class ReduceFuncs:
     DictArray = DictArrayReducer
     #: Builds a dict whose values are distinct lists per key, preserving order.
     DictArrayDistinct = DictArrayDistinctReducer
-    #: Builds a dict whose values are sums per key, treating `None` as
-    #: `0`. Summing lists/tuples per key uses `result[k] = result[k] +
-    #: value` and is O(n^2); `DictSum` does not support `initial=` (use
-    #: `DictArray` to collect lists per key).
+    #: Builds a dict whose values are sums per key, treating falsy values as
+    #: `0` (new keys after row 1 start from `0`).
     DictSum = DictSumReducer
     #: Builds a dict whose values are sums per key; any `None` makes that
     #: key's result `None`.

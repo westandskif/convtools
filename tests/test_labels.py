@@ -91,56 +91,23 @@ def test_label_names_with_quotes_and_escapes(name):
     )
 
 
-@pytest.mark.parametrize(
-    "reducer",
-    [
-        c.ReduceFuncs.Array(c.label("x"), where=c.this.add_label("x") > 0),
-        c.ReduceFuncs.DictLast(c.this.add_label("x"), c.label("x")),
-    ],
-)
-def test_single_reducer_label_scope(reducer):
-    with pytest.raises(
-        c.ConversionException, match="within that same argument"
-    ):
-        c.aggregate(reducer).gen_converter()
-
-
-def test_reducer_label_scope():
+def test_reducer_labels_follow_execution_order():
     R = c.ReduceFuncs
-    scope_msg = "can only be read within that same argument"
 
-    with pytest.raises(c.ConversionException, match=scope_msg) as exc_info:
-        c.aggregate(
-            {
-                "s": R.Sum(c.item("a").pipe(c.this, label_output="lbl")),
-                "m": R.Max(c.label("lbl")),
-            }
-        ).gen_converter()
-    assert "lbl" in str(exc_info.value)
-
-    with pytest.raises(c.ConversionException, match=scope_msg):
-        c.aggregate(
-            {
-                "s": R.Sum(c.item("a").pipe(c.this, label_input="lbl")),
-                "m": R.Max(c.label("lbl")),
-            }
-        ).gen_converter()
-
-    with pytest.raises(c.ConversionException, match=scope_msg):
-        c.aggregate(
-            {
-                "s": R.Sum(c.item("a").pipe(c.this, label_output="lbl")),
-                "m": R.Max(c.label("lbl") * 2),
-            }
-        ).gen_converter()
-
-    with pytest.raises(c.ConversionException, match=scope_msg):
-        c.aggregate(
-            {
-                "s": R.Sum(c.item("a").pipe(c.this, label_output="lbl")),
-                "m": R.Max(c.item("b"), where=c.label("lbl") > 0),
-            }
-        ).gen_converter()
+    # Labels are a shared runtime dict; users can pass values from where= to
+    # value or across sibling reducers in declaration order.
+    assert c.aggregate(
+        R.Array(c.label("x"), where=c.this.add_label("x") > 0)
+    ).execute([-1, 2, 0, 3]) == [2, 3]
+    assert c.aggregate(
+        R.DictLast(c.this.add_label("x"), c.label("x") * 10)
+    ).execute([1, 2]) == {1: 10, 2: 20}
+    assert c.aggregate(
+        {
+            "s": R.Sum(c.item("a").pipe(c.this, label_output="lbl")),
+            "m": R.Max(c.label("lbl")),
+        }
+    ).execute([{"a": 1}, {"a": 5}, {"a": 2}]) == {"s": 8, "m": 5}
 
     cumulative_msg = "cannot be used inside reducers"
     with pytest.raises(c.ConversionException, match=cumulative_msg):
@@ -162,58 +129,6 @@ def test_reducer_label_scope():
                 "b": R.Max(c.label("lbl")),
             }
         ).gen_converter()
-
-    with pytest.raises(c.ConversionException, match=scope_msg):
-        c.aggregate(
-            {
-                "a": R.Array(c.this.pipe(c.this, label_output="x")),
-                "b": R.Sum(c.this, initial=c.label("x")),
-            }
-        ).gen_converter()
-
-    leaking_convs = [
-        # group_by output reads a reducer-written label
-        c.group_by(c.item("k")).aggregate(
-            {
-                "k": c.item("k"),
-                "sum": R.Sum(c.item("v").add_label("x")),
-                "leaked": c.label("x"),
-            }
-        ),
-        # output read compiled before the writing reducer
-        c.aggregate(
-            {"leaked": c.label("x"), "sum": R.Sum(c.this.add_label("x"))}
-        ),
-        c.aggregate(R.Sum(c.this.add_label("x"), default=c.label("x"))),
-        # reads from a different argument of the same reducer
-        c.aggregate(R.Dict(c.this.add_label("x"), c.label("x"))),
-        c.aggregate(R.Sum(c.label("x"), where=c.this.add_label("x") > 1)),
-        # name-only: the output re-labels x before reading it
-        c.aggregate(
-            (
-                R.Sum(c.this.add_label("x")),
-                c.naive(99).add_label("x").pipe(c.label("x")),
-            )
-        ),
-        # user arguments compiled by option callables
-        c.aggregate(
-            {
-                "a": R.ArraySorted(
-                    c.this, key=c.naive(abs).pipe(c.this, label_output="x")
-                ),
-                "leaked": c.label("x"),
-            }
-        ),
-        c.aggregate(
-            R.ArraySorted(
-                c.this.add_label("x"), key=c.naive(abs).pipe(c.label("x"))
-            )
-        ),
-    ]
-    for conv in leaking_convs:
-        with pytest.raises(c.ConversionException, match=scope_msg) as exc_info:
-            conv.gen_converter()
-        assert "'x'" in str(exc_info.value)
 
     assert (
         c.aggregate(

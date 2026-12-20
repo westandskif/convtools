@@ -1169,7 +1169,9 @@ def test_aggregate_reducers_reuse():
     ]
     result = converter(data)
     assert result == [[0, -1, 0], [0, 7, 0], [0, 0, 77], 77]
-    assert calls == [77, 77, 77, 77]
+    # Array and Max do not share across sibling reducers, while Max evaluates
+    # its operand once per row.
+    assert calls == [77, 77]
 
     converter = c.aggregate(
         [
@@ -1946,3 +1948,171 @@ def test_grouped_and_ungrouped_reducers_agree(value):
     )
     assert c.aggregate(spec).execute(range(6)) == expected
     assert c.group_by(1).aggregate(spec).execute(range(6)) == [expected]
+
+
+def test_two_pass_stats_cancellation_overflow_types_and_fraction_corr():
+    import sys
+    from decimal import Decimal, InvalidOperation
+    from fractions import Fraction
+    from math import isclose, isnan
+
+    cov_f = c.aggregate(
+        c.ReduceFuncs.Covariance(c.item(0), c.item(1))
+    ).gen_converter()
+    corr_f = c.aggregate(
+        c.ReduceFuncs.Correlation(c.item(0), c.item(1))
+    ).gen_converter()
+    var_f = c.aggregate(c.ReduceFuncs.Variance(c.this)).gen_converter()
+    pvar_f = c.aggregate(
+        c.ReduceFuncs.PopulationVariance(c.this)
+    ).gen_converter()
+
+    # Opposite-sign float cancellation (matches NumPy / statistics.covariance)
+    # and permutation invariance across row orders.
+    cancel_pairs = [(1e16, 0.0), (-1e16, 0.0), (1.0, 1.0)]
+    assert isclose(cov_f(cancel_pairs), 2.0 / 9.0, rel_tol=1e-12)
+    assert cov_f(list(reversed(cancel_pairs))) == cov_f(cancel_pairs)
+
+    # Extreme finite float scale (both column orders, no overflow / NaN)
+    assert isclose(
+        cov_f([(1e308, 0.0), (0.0, 0.0), (-1e308, 1e-308)]),
+        -0.5,
+        rel_tol=1e-12,
+    )
+    assert isclose(
+        cov_f([(0.0, 1e308), (0.0, 0.0), (1e-308, -1e308)]),
+        -0.5,
+        rel_tol=1e-12,
+    )
+    assert isclose(
+        cov_f([(1e308, 0.0), (-1e308, 1e-308)]),
+        -1.0,
+        rel_tol=1e-12,
+    )
+    assert isclose(
+        corr_f([(0.0, 0.0), (1e308, 1.5e308)]),
+        1.0,
+        rel_tol=1e-12,
+    )
+    assert var_f([1e308, 1e308]) == 0.0
+    assert var_f([sys.float_info.max] * 3) == 0.0
+    # Large-scale orthogonal covariance stays exact (0.0) and permutation-invariant
+    for big in (1e154, 1e200):
+        ortho = [(big, big), (-big, -big), (big, -big), (-big, big)]
+        assert cov_f(ortho) == 0.0
+        assert cov_f([ortho[0], ortho[2], ortho[1], ortho[3]]) == 0.0
+    assert isclose(
+        cov_f(
+            list(zip([1.0, 3.0, 1e17, -1e17, 0.0], [0.0, 0.0, 0.0, 0.0, 1.0]))
+        ),
+        -0.28,
+        rel_tol=1e-12,
+    )
+
+    # Huge integer cancellation and offsets
+    assert cov_f(list(zip([0, 10**100, -(10**100), 1], [0, 0, 0, 1]))) == 0.25
+    assert isclose(
+        cov_f(list(zip([1, 10**100, -(10**100), 1], [0, 0, 0, 1]))),
+        1.0 / 6.0,
+        rel_tol=1e-12,
+    )
+    assert var_f([10**400, 10**400 + 1, 10**400 + 2]) == 1.0
+    assert corr_f([(0, 0), (10**400, 2 * 10**400)]) == 1.0
+
+    # Mixed int + Decimal beyond default 28-digit Decimal precision, 61-digit
+    # Decimal offsets, Decimal opposite-sign cancellation, huge exponents,
+    # Decimal NaN/Inf, int+Fraction, int+float, bool, float Inf.
+    n = 10**30 + 1
+    assert var_f([n, Decimal(n + 1), Decimal(n + 2)]) == Decimal(1)
+    assert var_f([Decimal(n), Decimal(n + 1), Decimal(n + 2)]) == Decimal(1)
+    b = 10**60 + 10**30
+    assert var_f([Decimal(b + i) for i in range(3)]) == Decimal(1)
+    assert var_f([Decimal("1e30"), Decimal("-1e30"), Decimal(1)]) == Decimal(
+        "1E+60"
+    )
+    assert cov_f([(1, Decimal(1)), (2, Decimal(2))]) == Decimal("0.5")
+    assert corr_f([(1, Decimal(1)), (2, Decimal(2))]) == Decimal(1)
+    assert cov_f([(1, Fraction(1)), (2, Fraction(2))]) == Fraction(1, 2)
+    assert corr_f([(1, Fraction(1)), (2, Fraction(2))]) == 1.0
+    assert var_f([Decimal("NaN"), Decimal(2)]).is_nan()
+    assert var_f([Decimal(2), Decimal("NaN")]).is_nan()
+    assert var_f([Decimal(10**500), Decimal(10**500 + 1)]) == Decimal("0.5")
+    with pytest.raises(InvalidOperation):
+        var_f([Decimal(1), Decimal("Inf")])
+    assert var_f(
+        [10**30, Fraction(10**30 * 2 + 1, 2), Fraction(10**30 + 1)]
+    ) == Fraction(1, 4)
+    assert isclose(var_f([1, 2, 3.5]), 19.0 / 12.0, rel_tol=1e-14)
+    assert var_f([True, False]) == 0.5
+    # Decimal covariance is exact and permutation-invariant even under huge
+    # opposite-sign cancellation.
+    dec_cancel = [
+        (Decimal("1e30"), Decimal(0)),
+        (Decimal("-1e30"), Decimal(0)),
+        (Decimal(1), Decimal(1)),
+    ]
+    assert cov_f(dec_cancel) == Decimal(1) / Decimal(3)
+    assert cov_f([dec_cancel[0], dec_cancel[2], dec_cancel[1]]) == Decimal(
+        1
+    ) / Decimal(3)
+    assert corr_f(dec_cancel) == corr_f(
+        [dec_cancel[0], dec_cancel[2], dec_cancel[1]]
+    )
+    assert pvar_f([Decimal("5")]) == Decimal(0)
+    assert pvar_f([Decimal("Infinity")]) == Decimal(0)
+    assert pvar_f([Fraction(1, 2)]) == Fraction(0)
+    assert pvar_f([float("inf")]) == 0.0
+
+    # Mixed int/Fraction > 2**53 with float preserves full precision
+    m = 2**53
+    assert isclose(var_f([m, m + 2, float(m)]), 4.0 / 3.0, rel_tol=1e-14)
+    assert isclose(var_f([m, float(m), m + 1]), 1.0 / 3.0, rel_tol=1e-14)
+    assert isclose(
+        var_f([Fraction(m), Fraction(m + 1), float(m)]),
+        1.0 / 3.0,
+        rel_tol=1e-14,
+    )
+    assert isclose(
+        corr_f(
+            [
+                (Fraction(m), Fraction(m)),
+                (Fraction(m + 1), Fraction(m + 1)),
+                (float(m), float(m)),
+            ]
+        ),
+        1.0,
+        rel_tol=1e-14,
+    )
+    assert isclose(
+        corr_f([(m, 0), (m + 2, 2), (float(m), 0)]), 1.0, rel_tol=1e-14
+    )
+    assert isnan(var_f([1.0, float("inf")]))
+    assert var_f([1e200, -1e200]) == float("inf")
+    assert cov_f([(1e200, 1e200), (-1e200, -1e200)]) == float("inf")
+    assert corr_f([(0.0, 1.0), (0.0, float("nan"))]) is None
+    assert isnan(corr_f([(1.0, 0.0), (2.0, float("nan"))]))
+
+    # Representable tiny Fraction correlation (< 1e-162) via ldexp rescaling,
+    # plus zero and negative tiny correlation.
+    tiny_pairs = [
+        (Fraction(1), Fraction(1) + Fraction(1, 10**200)),
+        (Fraction(-1), Fraction(1)),
+        (Fraction(0), Fraction(-2)),
+    ]
+    assert isclose(corr_f(tiny_pairs), 2.886751345948129e-201, rel_tol=1e-12)
+    assert isclose(
+        corr_f([(x, -y) for x, y in tiny_pairs]),
+        -2.886751345948129e-201,
+        rel_tol=1e-12,
+    )
+    assert (
+        corr_f(
+            [
+                (Fraction(1), Fraction(0)),
+                (Fraction(-1), Fraction(0)),
+                (Fraction(0), Fraction(1)),
+                (Fraction(0), Fraction(-1)),
+            ]
+        )
+        == 0.0
+    )

@@ -636,10 +636,51 @@ def test_nested_group_by():
     ]
 
 
-def test_first_consumes_the_input():
-    rows = iter([1, 2, 3])
-    assert c.aggregate(c.ReduceFuncs.First(c.this)).execute(rows) == 1
-    assert list(rows) == []
+def test_first_breaks_early_on_ungrouped_aggregate():
+    def gen():
+        yield 1
+        raise RuntimeError("should not advance past first match")
+
+    assert c.aggregate(c.ReduceFuncs.First(c.this)).execute(gen()) == 1
+
+    rows = iter([0, 2, 3, 4])
+    assert (
+        c.aggregate(c.ReduceFuncs.First(c.this, where=c.this > 0)).execute(
+            rows
+        )
+        == 2
+    )
+    assert list(rows) == [3, 4]
+
+    # Multiple First reducers break once every slot is filled.
+    rows2 = iter([1, 2, -3, 4, 5])
+    assert c.aggregate(
+        {
+            "pos": c.ReduceFuncs.First(c.this, where=c.this > 0),
+            "neg": c.ReduceFuncs.First(c.this, where=c.this < 0),
+        }
+    ).execute(rows2) == {"pos": 1, "neg": -3}
+    assert list(rows2) == [4, 5]
+
+    # None is a valid matched value (distinct from _none sentinel).
+    rows3 = iter([None, 1, 2])
+    assert c.aggregate(c.ReduceFuncs.First(c.this)).execute(rows3) is None
+    assert list(rows3) == [1, 2]
+
+    # Instance-level _render_reduce_lines override on First is not treated as
+    # init-only.
+    custom_first = c.ReduceFuncs.First(c.this)
+    custom_first._render_reduce_lines = lambda args, ctx: (
+        f"{args['result']} = {args['result']} + {args['value0']}",
+    )
+    assert c.aggregate(custom_first).execute([1, 2, 3]) == 6
+
+    # Mixing First with non-init-only reducers still scans full input.
+    rows4 = iter([1, 2, 3])
+    assert c.aggregate(
+        (c.ReduceFuncs.First(c.this), c.ReduceFuncs.Sum(c.this))
+    ).execute(rows4) == (1, 6)
+    assert list(rows4) == []
 
 
 def test_aggregate_no_init_loops():
@@ -1803,7 +1844,7 @@ def test_strict_user_declaration_execution_order():
     ]
 
 
-def test_first_checks_where_on_every_row():
+def test_first_skips_where_after_match():
     R = c.ReduceFuncs
     where_calls = []
     val_calls = []
@@ -1831,7 +1872,7 @@ def test_first_checks_where_on_every_row():
         "s": 10,
         "m": 4,
     }
-    assert where_calls == [0, 1, 2, 3, 4]
+    assert where_calls == [0, 1]
     assert val_calls == [1]
 
     where_calls.clear()
@@ -1839,7 +1880,7 @@ def test_first_checks_where_on_every_row():
     assert c.group_by(c.item("g")).aggregate(first_spec).execute(rows) == [
         {"first": 1, "s": 10, "m": 4}
     ]
-    assert where_calls == [0, 1, 2, 3, 4]
+    assert where_calls == [0, 1]
     assert val_calls == [1]
 
 
@@ -1866,14 +1907,92 @@ def test_limited_reducers_skip_values_when_full():
 
 
 @pytest.mark.parametrize("grouped", [False, True])
-def test_reducer_operands_are_evaluated_at_each_use(grouped):
+def test_builtin_reducer_operands_evaluated_once_per_row(grouped):
     R = c.ReduceFuncs
     aggregate = c.group_by(1).aggregate if grouped else c.aggregate
+
     calls = []
     value = c.call_func(lambda x: calls.append(x) or x, c.this)
     result = aggregate(R.Max(value)).execute([None, 2, 3])
     assert result == ([3] if grouped else 3)
-    assert calls == [None, 2, 2, 3, 3, 3]
+    assert calls == [None, 2, 3]
+
+    # Standalone weighted Average evaluates v and w once per row, and skips w
+    # when v is None.
+    v_calls = []
+    w_calls = []
+    avg_res = aggregate(
+        R.Average(
+            c.call_func(lambda x: v_calls.append(x) or x, c.item("v")),
+            weight=c.call_func(lambda x: w_calls.append(x) or x, c.item("w")),
+        )
+    ).execute(
+        [
+            {"v": None, "w": 99},
+            {"v": 2, "w": 3},
+            {"v": 4, "w": 1},
+        ]
+    )
+    assert avg_res == ([2.5] if grouped else 2.5)
+    assert v_calls == [None, 2, 4]
+    assert w_calls == [3, 1]
+
+    # DictMax skips key when value is None and evaluates each once otherwise.
+    k_calls = []
+    dv_calls = []
+    dmax_res = aggregate(
+        R.DictMax(
+            c.call_func(lambda x: k_calls.append(x) or x, c.item("k")),
+            c.call_func(lambda x: dv_calls.append(x) or x, c.item("v")),
+        )
+    ).execute(
+        [{"k": "skip", "v": None}, {"k": "a", "v": 1}, {"k": "a", "v": 5}]
+    )
+    assert dmax_res == ([{"a": 5}] if grouped else {"a": 5})
+    assert k_calls == ["a", "a"]
+    assert dv_calls == [None, 1, 5]
+
+    # SumOrNone with explicit initial= keeps initial before value on row 1.
+    assert (
+        c.aggregate(
+            R.SumOrNone(
+                c.item("x"),
+                initial=c.this.call_method("setdefault", "x", 10),
+            )
+        ).execute([{}])
+        == 20
+    )
+
+    # Custom subclass and instance overrides of built-in reducers skip
+    # inherited eager bind_operands so custom guards stay lazy.
+    from convtools._reducers import SumOrNoneReducer
+
+    class Guarded(SumOrNoneReducer):
+        reduce_lines = (
+            "if %(result)s < 5:",
+            "    %(result)s += %(value0)s",
+        )
+
+    assert c.aggregate(Guarded(c.item("v"))).execute([{"v": 6}, {}]) == 6
+    inst_guarded = SumOrNoneReducer(c.item("v"))
+    inst_guarded.reduce_lines = (
+        "if %(result)s < 5:",
+        "    %(result)s += %(value0)s",
+    )
+    assert c.aggregate(inst_guarded).execute([{"v": 6}, {}]) == 6
+
+    # DictSumOrNone evaluates live values once and skips poisoned keys.
+    assert c.aggregate(
+        R.DictSumOrNone("k", c.call_func(next, c.this))
+    ).execute([iter([1]), iter([2, 9])]) == {"k": 3}
+    assert c.aggregate(R.DictSumOrNone("k", c.item("v"))).execute(
+        [{"v": None}, {}]
+    ) == {"k": None}
+
+    # ArraySorted with input-dependent reverse/key evaluates row 1 value once.
+    assert c.aggregate(
+        R.ArraySorted(c.call_func(next, c.this), reverse=c.this < 0)
+    ).execute([iter([1, -1]), iter([2])]) == [1, 2]
 
 
 def test_mode_keyword_and_tuple_keys():
@@ -1947,8 +2066,8 @@ def test_average_typed_zeros_defaults_and_piped_label_isolation():
         == 6.5
     )
 
-    # Piped Average evaluates default= against the outer row and enforces
-    # cross-phase label isolation (including piped reducers inside default=).
+    # Piped Average evaluates default= in the active piped scope (both
+    # post-loop group keys and per-row reducer defaults).
     data = [{"fallback": 30, "inner": {"fallback": 42, "v": None, "w": None}}]
     for make_avg in (
         lambda default: R.Average(c.item("v"), default=default),
@@ -1961,7 +2080,7 @@ def test_average_typed_zeros_defaults_and_piped_label_isolation():
         ).execute(
             data
         ) == [
-            30
+            42
         ]
         assert c.group_by(
             c.item("fallback"), c.item("inner", "fallback")
@@ -1970,36 +2089,26 @@ def test_average_typed_zeros_defaults_and_piped_label_isolation():
         ).execute(
             data
         ) == [
-            30
+            42
         ]
 
-    for bad_spec in (
+    # Piped Average with reducer default reduces the piped input.
+    assert (
         c.aggregate(
-            R.Average(
-                c.this,
-                where=c.this > 10,
-                default=c.call_func(
-                    max,
-                    R.Count().add_label("fb"),
-                    c.label("fb").pipe(R.Sum(c.this)),
-                ),
+            c.item("a").pipe(
+                R.Average(
+                    c.this,
+                    where=c.naive(False),
+                    default=R.Sum(c.this),
+                )
             )
-        ),
-        c.aggregate(
-            R.Average(
-                c.this,
-                where=c.this > 10,
-                default=c.call_func(
-                    max,
-                    R.Sum(c.this.add_label("fb")),
-                    c.label("fb"),
-                ),
-            )
-        ),
-        R.Average(c.this),
-    ):
-        with pytest.raises(ConversionException):
-            bad_spec.gen_converter()
+        ).execute([{"a": 10}, {"a": 20}])
+        == 30
+    )
+
+    # Bare reducer outside aggregate still fails to compile.
+    with pytest.raises(ConversionException):
+        R.Average(c.this).gen_converter()
 
     # Reused Average across distinct pipes and ColumnScopes stays isolated.
     reused_avg = R.Average(c.item(0))
@@ -2392,9 +2501,16 @@ def test_piped_reducer_once_per_row_and_demand_checked_binding():
         == 3
     )
 
-    # Consumed pipe is eager once per row (even for First / where=False).
-    with pytest.raises(KeyError):
+    # Consumed pipe is eager once per row (even for First when mixed with
+    # other reducers, or where=False). Standalone ungrouped First breaks early.
+    assert (
         c.aggregate(c.item("x").pipe(R.First(c.this))).execute([{"x": 1}, {}])
+        == 1
+    )
+    with pytest.raises(KeyError):
+        c.aggregate((c.item("x").pipe(R.First(c.this)), R.Count())).execute(
+            [{"x": 1}, {}]
+        )
     with pytest.raises(KeyError):
         c.aggregate(c.item("x").pipe(R.Sum(c.this, where=False))).execute([{}])
 
@@ -2430,24 +2546,33 @@ def test_piped_reducer_once_per_row_and_demand_checked_binding():
         [], x=7
     ) == (0, 7)
 
-    # Piped Average with piped fallback default resets loop input cleanly
-    # (both when primary consumes outer pipe and when primary ignores it).
+    # Piped Average with piped fallback default compiles default in the active
+    # piped scope (both when primary consumes the outer pipe and when it does
+    # not).
     assert (
         c.aggregate(
             c.item("inner").pipe(
-                R.Average(c.this, default=c.item("fb").pipe(R.Sum(c.this)))
+                R.Average(
+                    c.item("v"), default=c.item("fb").pipe(R.Sum(c.this))
+                )
             )
-        ).execute([{"inner": None, "fb": 4}, {"inner": None, "fb": 6}])
+        ).execute(
+            [
+                {"inner": {"v": None, "fb": 4}},
+                {"inner": {"v": None, "fb": 6}},
+            ]
+        )
         == 10
     )
     assert (
         c.aggregate(
             c.item("missing").pipe(
                 R.Average(
-                    c.input_arg("v"), default=c.item("fb").pipe(R.Sum(c.this))
+                    c.input_arg("v"),
+                    default=c.input_arg("fb").pipe(R.Sum(c.this)),
                 )
             )
-        ).execute([{"fb": 4}, {"fb": 6}], v=None)
+        ).execute([{}, {}], v=None, fb=5)
         == 10
     )
 
@@ -2745,14 +2870,14 @@ def test_unweighted_average_and_dict_key_first_and_zero_reducer_paths():
         c.aggregate(R.Average(c.this, weight=1)).execute([AddDivOnly(2)])
 
     # Dict / DictLast keep key-first evaluation order on rows 2+, and
-    # DictSumOrNone keeps non-piped key evaluation count with constant None.
+    # DictSumOrNone evaluates its key once per row (even with constant None).
     arg = c.call_func(next, c.this)
     for reducer_cls in (R.Dict, R.DictLast):
         assert c.aggregate(reducer_cls(arg, arg)).execute(
             [iter([1, 2]), iter([3, 4])]
         ) == {1: 2, 3: 4}
     assert c.aggregate(R.DictSumOrNone(arg, None)).execute(
-        [iter([1]), iter([1, 2])]
+        [iter([1]), iter([1]), iter([2])]
     ) == {1: None, 2: None}
 
     # Last without redundant is-_none branch still respects where= and defaults.
@@ -3192,12 +3317,8 @@ def test_count_reducer_zero_init_slot():
     assert c.aggregate(R.Count(c.naive(1))).execute([1, 2, 3]) == 3
     assert c.aggregate(R.Count(c.naive(1))).execute([]) == 0
 
-    # Reducer-feeding pipe and label-scope isolation
+    # Reducer-feeding pipe
     assert c.aggregate(c.item("v").pipe(R.Count(c.this))).execute(rows) == 2
-    with pytest.raises(c.ConversionException, match="same argument"):
-        c.aggregate(
-            (R.Count(c.this.add_label("x")), c.label("x"))
-        ).gen_converter()
 
     # Custom/typed defaults, explicit initial, subclasses, and instance
     # overrides stay off the direct-init shortcut and preserve exact values.
@@ -3361,10 +3482,11 @@ def test_array_reducer_ungrouped_empty_list_init():
     inst_arr.prepare_first_lines = ("%(result)s = ['inst', %(value0)s]",)
     assert c.aggregate(inst_arr).execute([1, 2]) == ["inst", 1, 2]
 
-    with pytest.raises(c.ConversionException, match="same argument"):
-        c.aggregate(
-            (R.Array(c.this.add_label("x")), c.label("x"))
-        ).gen_converter()
+    inst_arr_render = R.Array(c.this)
+    inst_arr_render._render_reduce_lines = lambda args, ctx: (
+        f"{args['result']}.append({args['value0']} * 2)",
+    )
+    assert c.aggregate(inst_arr_render).execute([1, 2, 3]) == [1, 4, 6]
 
     with pytest.raises(
         c.ConversionException, match="cannot be used inside reducers"
@@ -3372,6 +3494,19 @@ def test_array_reducer_ungrouped_empty_list_init():
         c.aggregate(
             R.Array(c.cumulative(c.this, c.this + c.PREV))
         ).gen_converter()
+
+    # Piped Array direct-init default receives active piped scope.
+    assert (
+        c.aggregate(
+            c.input_arg("x").pipe(
+                R.Array(c.this, where=False, default=c.this + 1)
+            )
+        ).execute([1], x=9)
+        == 10
+    )
+    assert c.group_by(c.item("a")).aggregate(
+        c.item("a").pipe(R.Array(c.this, where=False, default=c.this))
+    ).execute([{"a": 7}]) == [7]
 
     assert "is _none" not in get_code_str(c.aggregate(R.Array(c.this)))
 
@@ -3477,3 +3612,87 @@ def test_frequency_reducers_prebuilt_itemgetter_and_topk1():
         c.aggregate(R.Mode(c.this)).gen_converter(
             signature="data_, operator_itemgetter_1"
         )
+
+
+def test_piped_grouper_laziness_and_walrus_keys():
+    import types
+
+    # Piped Grouper preserves lazy per-group labels, short-circuiting,
+    # filter/as_type/to_iter idempotence, and identity-clone forwarding.
+    g_label = c.group_by(c.this).aggregate(c.this.add_label("k"))
+    assert list(
+        c.this.pipe(g_label).iter((c.this, c.label("k"))).execute([1, 2])
+    ) == [(1, 1), (2, 2)]
+    assert list(
+        c.item("xs")
+        .pipe(g_label)
+        .iter((c.this, c.label("k")))
+        .execute({"xs": [1, 2]})
+    ) == [(1, 1), (2, 2)]
+    assert list(
+        c.this.pipe(g_label)
+        .pipe(c.this.asc())
+        .iter((c.this, c.label("k")))
+        .execute([1, 2])
+    ) == [(1, 1), (2, 2)]
+
+    g_div = c.group_by(c.this).aggregate(c.naive(1) / c.this)
+    assert list(
+        c.this.pipe(g_div).take_while(c.this > 0.6).execute([1, 2, 0])
+    ) == [1.0]
+    assert c.this.pipe(g_label).as_type(set).execute([1, 2]) == {1, 2}
+    assert c.this.pipe(g_label).as_type(list).execute([1, 2]) == [1, 2]
+    assert c.this.pipe(g_label).filter(c.this > 1).execute([1, 2]) == [2]
+    it = c.this.pipe(g_label).to_iter().to_iter().execute([1, 2])
+    assert isinstance(it, types.GeneratorType) and list(it) == [1, 2]
+    it_clone = (
+        c.this.pipe(g_label)
+        .pipe(c.this.asc())
+        .to_iter()
+        .to_iter()
+        .execute([1, 2])
+    )
+    assert isinstance(it_clone, types.GeneratorType) and list(it_clone) == [
+        1,
+        2,
+    ]
+
+    # Labeled pipe output (label_output or g.add_label) stays a materialized
+    # list rather than binding a one-shot generator.
+    assert c.this.pipe(g_label, label_output="all").iter(
+        (c.this, c.label("all"))
+    ).as_type(list).execute([1, 2]) == [(1, [1, 2]), (2, [1, 2])]
+    assert g_label.add_label("all").iter((c.this, c.label("all"))).as_type(
+        list
+    ).execute([1, 2]) == [(1, [1, 2]), (2, [1, 2])]
+
+    # Walrus group_by key matches itself when target is unread elsewhere,
+    # and rejects dependent reads (including inside nested lambdas).
+    if sys.version_info >= (3, 8):
+        walrus_key = c.inline_expr("(x := {})").pass_args(c.this)
+        assert c.group_by(walrus_key).aggregate(walrus_key).execute(
+            [1, 2, 1]
+        ) == [1, 2]
+        with pytest.raises(c.ConversionException):
+            c.group_by(walrus_key).aggregate(
+                (walrus_key, c.inline_expr("x"))
+            ).gen_converter()
+        with pytest.raises(c.ConversionException):
+            c.group_by(walrus_key).aggregate(
+                c.inline_expr("(lambda: ({}, x))()").pass_args(walrus_key)
+            ).gen_converter()
+
+    # Window First / FrameFirstRow short-circuit on the first matching frame row.
+    seen = []
+
+    def track(x):
+        seen.append(x)
+        return x
+
+    res = (
+        c.this.window(c.ReduceFuncs.First(c.call_func(track, c.this)))
+        .over()
+        .execute([10, 20, 30])
+    )
+    assert res == [10, 10, 10]
+    assert seen == [10, 10, 10]

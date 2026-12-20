@@ -23,7 +23,7 @@ def _check_not_in_reducer(ctx):
     # Pre-compute cumulative values before aggregating via
     # c.iter(...).pipe(c.aggregate(...)).
     if any(
-        manager.scope_label_writes is not None
+        manager.reducer_arg_depth > 0
         for manager in ctx.get("current_reduce_manager", ())
     ):
         raise ConversionException(

@@ -118,9 +118,9 @@ PRECEDING` and `1 FOLLOWING .. 0 FOLLOWING`.
 
 Each frame is aggregated independently, so a full-frame reducer (e.g. `Sum`)
 over the default `UNBOUNDED PRECEDING .. CURRENT ROW` frame is quadratic in
-partition size. Bounded frames cost O(rows × frame width). Both `First`
-and `FrameFirstRow` scan the full frame even though they return its first
-matching value or row.
+partition size. Bounded frames cost O(rows × frame width). Early-terminating
+reducers (`First`, `FrameFirstRow`) stop at the first matching row of each
+frame.
 
 For available reducers, see [`c.ReduceFuncs`](./aggregations.md#creducefuncs).
 

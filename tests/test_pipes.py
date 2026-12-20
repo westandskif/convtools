@@ -1383,3 +1383,42 @@ def test_pipe_inlining_debug_and_nfkc_boundaries():
     ).gen_converter(signature="data_, x")
     with pytest.raises(NameError):
         fn_shadow_outer(10, 5)
+
+
+def test_piped_dict_and_tuple_comp_sort_and_ast_hygiene():
+    from convtools._ast import code_reads_name
+
+    # DictComp / TupleComp sort semantics preserved through pipes & labels.
+    assert c.this.pipe(c.dict_comp(c.item(0), c.item(1))).sort().execute(
+        [("b", 2), ("a", 1)]
+    ) == {"a": 1, "b": 2}
+    assert c.item("d").pipe(c.dict_comp(c.item(0), c.item(1))).sort().execute(
+        {"d": [("b", 2), ("a", 1)]}
+    ) == {"a": 1, "b": 2}
+    assert c.dict_comp(c.item(0), c.item(1)).add_label("d").sort().execute(
+        [("b", 2), ("a", 1)]
+    ) == {"a": 1, "b": 2}
+    assert c.this.pipe(c.tuple_comp(c.this)).sort().execute([3, 1, 2]) == (
+        1,
+        2,
+        3,
+    )
+    assert c.item("t").pipe(c.tuple_comp(c.this)).sort().execute(
+        {"t": [3, 1, 2]}
+    ) == (1, 2, 3)
+
+    # NFKC non-ASCII identifiers must not bypass code_reads_name.
+    assert code_reads_name("bool(\uff44\uff41\uff54\uff41_)", "data_", "eval")
+
+    # convtools_getattr is only trusted as pure when bound in ctx.
+    events = []
+
+    def track(x):
+        events.append(x)
+        return x
+
+    with pytest.raises(NameError, match="convtools_getattr"):
+        c.call_func(track, c.this).pipe(
+            c.inline_expr("convtools_getattr({}, 'x', 0)").pass_args(c.this)
+        ).execute(1)
+    assert events == [1]

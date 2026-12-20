@@ -15,6 +15,8 @@ from typing import (
     Union,
 )
 
+_HAS_STR_ISASCII = sys.version_info >= (3, 7)
+
 STRING_TEMPLATES = tuple(
     getattr(ast, name)
     for name in ("JoinedStr", "TemplateStr")
@@ -178,7 +180,7 @@ def free_names(tree: ast.AST) -> FrozenSet[str]:
     stack: List[Tuple[ast.AST, FrozenSet[str]]] = [(tree, frozenset())]
     while stack:
         node, shadowed = stack.pop()
-        if isinstance(node, ast.Name):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             if node.id not in shadowed:
                 free.add(node.id)
         else:
@@ -189,7 +191,7 @@ def free_names(tree: ast.AST) -> FrozenSet[str]:
 
 def code_reads_name(code: str, name: str, mode: str) -> bool:
     """Return True if ``code`` reads ``name`` as a free variable."""
-    if name not in code:
+    if _HAS_STR_ISASCII and code.isascii() and name not in code:
         return False
     try:
         tree = ast.parse(code, mode=mode)
@@ -314,9 +316,6 @@ def _is_pure_operand(
     return _is_naive_lookup(node, naive_keys)
 
 
-_INTERNAL_PURE_CALLABLES = frozenset({"convtools_getattr"})
-
-
 def _is_pure_callable(
     node: ast.AST,
     pure_local_names: FrozenSet[str],
@@ -330,7 +329,6 @@ def _is_pure_callable(
             name in pure_local_names
             or name in helper_names
             or name in builtin_names
-            or name in _INTERNAL_PURE_CALLABLES
         )
     return _is_naive_lookup(node, naive_keys)
 

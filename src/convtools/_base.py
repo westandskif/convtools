@@ -533,8 +533,6 @@ class BaseConversion(Generic[CT]):
             "operator_attrgetter",
             "operator_index",
             "operator_is",
-            "WelfordAccumulator",
-            "WelfordCovarianceAccumulator",
             "ReversedOrdering",
             "itertools_islice",
             "itertools_chain",
@@ -799,6 +797,9 @@ class BaseConversion(Generic[CT]):
             )
         )(*args, **kwargs)
 
+    def _to_lazy_iter(self) -> "BaseConversion":
+        return self
+
     def to_iter(self):
         return GeneratorComp(This, _none, self)
 
@@ -813,7 +814,9 @@ class BaseConversion(Generic[CT]):
           where (object): condition inside the comprehension
 
         """
-        return GeneratorComp(element_conv, where=where, self_conv=self)
+        return GeneratorComp(
+            element_conv, where=where, self_conv=self._to_lazy_iter()
+        )
 
     def iter_unique(self, element_conv=None, by_=None) -> "BaseConversion":
         """Iterate unique elements of self conversion.
@@ -829,7 +832,9 @@ class BaseConversion(Generic[CT]):
 
         element_conv = This if element_conv is None else element_conv
         return _unique.IterUnique(
-            self, element_conv, element_conv if by_ is None else by_
+            self._to_lazy_iter(),
+            element_conv,
+            element_conv if by_ is None else by_,
         )
 
     def filter(self, condition_conv, cast=None) -> "BaseConversion":
@@ -868,7 +873,7 @@ class BaseConversion(Generic[CT]):
         """
         from convtools import _mutations
 
-        return _mutations.IterMutConversion(self, *mutations)
+        return _mutations.IterMutConversion(self._to_lazy_iter(), *mutations)
 
     def iter_windows(self, width, step=1):
         """Iterate elements of self conversion with a window of defined length.
@@ -876,7 +881,7 @@ class BaseConversion(Generic[CT]):
         Returns:
           Generator[Tuple, None, None]
         """
-        return CallFunc(iter_windows, self, width, step)
+        return CallFunc(iter_windows, self._to_lazy_iter(), width, step)
 
     def flatten(self) -> "Call":
         """Pass self to `itertools.chain.from_iterable` to flatten it.
@@ -884,13 +889,13 @@ class BaseConversion(Generic[CT]):
         Returns:
           iterable of elements.
         """
-        return CallFunc(chain.from_iterable, self)
+        return CallFunc(chain.from_iterable, self._to_lazy_iter())
 
     def take_while(self, condition) -> "BaseConversion":
-        return self.pipe(TakeWhile(condition))
+        return self._to_lazy_iter().pipe(TakeWhile(condition))
 
     def drop_while(self, condition) -> "BaseConversion":
-        return self.pipe(DropWhile(condition))
+        return self._to_lazy_iter().pipe(DropWhile(condition))
 
     def item(self, *args, **kwargs) -> "GetItem":
         return GetItem(*args, self_conv=self, **kwargs)
@@ -926,8 +931,11 @@ class BaseConversion(Generic[CT]):
         """
         return self.attr(method_name).apply(args, kwargs)
 
-    def as_type(self, callable_) -> "Call":
-        return ensure_conversion(callable_).call(self)
+    def as_type(self, callable_) -> "BaseConversion":
+        lazy = self._to_lazy_iter()
+        if lazy is not self and NaiveConversion.get_value(callable_) is list:
+            return self
+        return ensure_conversion(callable_).call(lazy)
 
     def or_(self, *args, **kwargs) -> "Or":
         resulting_args = []
@@ -1125,9 +1133,14 @@ class BaseConversion(Generic[CT]):
 
         >>> c.this.sort(key=c.input_arg("f").call(c.this))
         """
-        return self.pipe(
+        if self.base_type_to_cast is dict:
+            return self.call_method("items").sort(key, reverse).as_type(dict)
+        result = self.pipe(
             convtools_ordering.SortConversion(key=key, reverse=reverse)
         )
+        if self.base_type_to_cast is tuple:
+            return result.as_type(tuple)
+        return result
 
     def add_label(
         self, label_name: Union[str, Mapping[str, Any]]
@@ -1817,9 +1830,6 @@ class LabelConversion(BaseConversion):
         self.label_name = label_name
 
     def gen_code_and_update_ctx(self, code_input, ctx):
-        managers = ctx.get("current_reduce_manager")
-        if managers:
-            managers[-1].note_label_read(self.label_name)
         return f"{self.labels_code_name}[{repr(self.label_name)}]"
 
 
@@ -2902,9 +2912,6 @@ class TupleComp(BaseComp):
             return self
         return self.to_iter().as_type(callable_)
 
-    def sort(self, key=None, reverse=False) -> "BaseConversion":
-        return super().sort(key=key, reverse=reverse).as_type(tuple)
-
 
 class DictComp(BaseMethodConversion):
     """Dict comprehension."""
@@ -2963,9 +2970,6 @@ class DictComp(BaseMethodConversion):
             f"{{{key_code}: {value_code} "
             f"for {param_code} in {code_iterable} if {condition_code}}}"
         )
-
-    def sort(self, key=None, reverse=False) -> "BaseConversion":
-        return self.call_method("items").sort(key, reverse).as_type(dict)
 
 
 class BaseCollectionConversion(BaseConversion):
@@ -3610,7 +3614,7 @@ class PipeConversion(BaseConversion):
 
         self.base_type_to_cast = (
             self.what.base_type_to_cast
-            if self.where is This
+            if type(self.where) is ThisConversion
             else self.where.base_type_to_cast
         )
 
@@ -3623,10 +3627,46 @@ class PipeConversion(BaseConversion):
             )
             self.contents |= 4  # self.ContentTypes.NEW_LABEL
 
+    def _to_lazy_iter(self) -> "BaseConversion":
+        # Design decision: forward lazy Grouper iteration only when the pipe
+        # output is unlabeled (label_output, or label_input on ThisConversion
+        # identity pipes like g.add_label(...), must bind a materialized list
+        # rather than a one-shot generator).
+        if self.label_output is not None:
+            return self
+        if type(self.where) is ThisConversion:
+            if self.label_input is not None:
+                return self
+            new_what = self.what._to_lazy_iter()
+            if new_what is not self.what:
+                return PipeConversion(new_what, self.where)
+            return self
+        new_where = self.where._to_lazy_iter()
+        if new_where is not self.where:
+            return PipeConversion(
+                self.what, new_where, label_input=self.label_input
+            )
+        return self
+
+    def to_iter(self):
+        lazy = self._to_lazy_iter()
+        if lazy is not self:
+            return lazy
+        if self.label_output is None:
+            if type(self.where) is ThisConversion:
+                if (
+                    self.label_input is None
+                    and self.what.to_iter() is self.what
+                ):
+                    return self
+            elif self.where.to_iter() is self.where:
+                return self
+        return super().to_iter()
+
     def has_hint(self, hint: int) -> int:
         if self.output_hints:
             return self.output_hints & hint
-        if self.where is This:
+        if type(self.where) is ThisConversion and not self.where.output_hints:
             return self.what.has_hint(hint)
         return self.where.has_hint(hint)
 
@@ -3687,6 +3727,8 @@ class PipeConversion(BaseConversion):
         naive_to_opt = function_ctx.naive_to_optimize
         if naive_to_opt:
             pure_local_names.update(naive_to_opt)
+        if "convtools_getattr" in ctx:
+            pure_local_names.add("convtools_getattr")
 
         # Exact type checks so custom subclasses cannot bypass inlining guards.
         what_type = type(self.what)
@@ -3740,7 +3782,7 @@ class PipeConversion(BaseConversion):
                 return self.where.gen_code_and_update_ctx(code_input, ctx)
             manager = managers[-1]
             loop_input = manager.loop_input
-            with manager.label_scope():
+            with manager.reducer_arg_scope():
                 what_code = self.what.gen_code_and_update_ctx(code_input, ctx)
                 loop_what = (
                     what_code
@@ -3826,8 +3868,6 @@ class PipeConversion(BaseConversion):
                     code.add_line(f"{var_result} = {where_code}", 0)
                     where_code = var_result
                 for label_name, label_c in labels.items():
-                    if managers:
-                        managers[-1].note_label_write(label_name)
                     code.add_line(
                         f"{LabelConversion.labels_code_name}[{label_name!r}] = "
                         f"{label_c.gen_code_and_update_ctx(source, ctx)}",

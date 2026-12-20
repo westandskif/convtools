@@ -6,15 +6,19 @@
   operator and method pushdown. Unlabeled pipes outside aggregations and raw
   `c.inline_expr(...)` templates now use AST-verified single-render inlining
   when safe and fall back to calling a helper otherwise.
-- `aggregate` and `group_by` now scan the full input in declaration order.
-  Each reducer occurrence gets its own accumulator. `First` continues checking
-  `where` after finding a match. Limit unbounded inputs before aggregating.
-- Non-piped reducer operands are evaluated wherever they occur (a single
-  reducer can repeat a call or consume an iterator more than once). Piped
-  inputs consumed by reducers are bound once per row into a loop local in
-  declaration order; unconsumed pipes are not evaluated in the loop. To share
-  a calculation across separate top-level reducers or group keys, use
-  `c.iter(...).pipe(c.aggregate(...))`.
+- `aggregate` and `group_by` now execute reducers in strict declaration order
+  with independent accumulators (no cross-reducer sharing or deduplication).
+  Ungrouped `c.aggregate` breaks early when every reducer is `First`, and
+  `First` skips `where=` and value evaluation once matched.
+- Built-in reducers bind eagerly multi-used operands once per row inside
+  guards, while piped inputs consumed by reducers bind once per row into a
+  loop local in declaration order (unconsumed pipes are not evaluated in the
+  loop). To share a calculation across separate top-level reducers or group
+  keys, use `c.iter(...).pipe(c.aggregate(...))`.
+- Removed compile-time label-scope restrictions on user labels inside
+  reducers (user labels share `_labels` in execution order).
+- Piped reducer `default=` expressions now compile in the active piped scope
+  (matching reducer values, `where=`, and `initial=`).
 - Bare outer reducers inside comprehension bodies (`iter`, `list_comp`,
   `set_comp`, `tuple_comp`, `dict_comp`, `filter`) now raise
   `ConversionException` at compile time (including input-independent reducers
@@ -46,16 +50,17 @@
   `SyntaxError` on Python `<3.12` when formatting locale tokens (`%a`, `%A`,
   `%b`, `%B`, `%p`).
 - Nested pipes in `Table.update_all` can read the row through `c.col`.
-- `Average` evaluates `default=` in the outer aggregation scope. Generated
-  helpers receive the label dictionary and missing-value sentinel when needed.
+- Generated helpers in `Average` receive the label dictionary and
+  missing-value sentinel when needed.
 - generators and lambdas returned by `group_by` now retain their group's
   key and reducer values when evaluated after iteration advances
-- `c.aggregate` with a single `Array` or `DictLast` reducer now raises
-  `ConversionException` at compile time when one argument reads a label
-  written by another argument of that reducer
-- stabilized Welford variance/covariance accumulators against catastrophic
-  cancellation on large offsets and extreme float/Decimal/Fraction scales, and
-  clamped `Correlation` results to `[-1, 1]`
+- replaced online Welford accumulators in `Variance`, `PopulationVariance`,
+  `StdDev`, `PopulationStdDev`, `Covariance`, and `Correlation` with 2-pass
+  list collection + compensated summation (`math.fsum` for floats, exact sums
+  for `int`/`Fraction` and finite `Decimal`, `math.ldexp`
+  rescaling for `Fraction` correlation, and clamping to `[-1, 1]`), matching
+  NumPy / Python `statistics` accuracy and permutation invariance (at O(N)
+  memory per group)
 - `Table` now preserves `cumulative` and label state across internal row
   chunks instead of resetting at chunk boundaries
 - `Table.pivot` now raises `ValueError` on colliding generated or grouping

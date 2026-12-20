@@ -42,14 +42,24 @@ internal accumulators are private) will raise `ValueError` instead of emitting
 
 ## Unreleased
 
-- `aggregate` and `group_by` now scan the full input in declaration order,
-  without cross-reducer expression sharing or `First` early-exit. Non-piped
-  reducer operands may be evaluated more than once per row; pipe an expression
-  into a reducer or pre-project with `c.iter(...).pipe(c.aggregate(...))` when
-  single evaluation matters, and limit unbounded iterables before aggregating.
-- `c.cumulative` and `c.cumulative_reset` now raise `ConversionException` at
-  compile time when used inside reducer arguments; pre-compute running values
-  with `c.iter(...).pipe(c.aggregate(...))`.
+- `aggregate` and `group_by` now run reducers in strict declaration order
+  without cross-reducer expression sharing or accumulator deduplication.
+  Pre-project with `c.iter(...).pipe(c.aggregate(...))` or pipe into multiple
+  reducers to share an expensive calculation across sibling reducers.
+- Removed compile-time label-scope restrictions on user labels (`add_label`,
+  `label_input`, `label_output`, `c.label`) inside reducers; user labels share
+  the converter's `_labels` dict in execution order. `c.cumulative` and
+  `c.cumulative_reset` now raise `ConversionException` at compile time when
+  used inside reducer arguments; pre-compute running values with
+  `c.iter(...).pipe(c.aggregate(...))`.
+- Piped reducer `default=` expressions now compile against the active piped
+  scope (matching reducer values, `where=`, and `initial=`) rather than
+  resetting to the outer row.
+- `Variance`, `PopulationVariance`, `StdDev`, `PopulationStdDev`, `Covariance`,
+  and `Correlation` now collect non-`None` values into lists for 2-pass
+  compensated summation (matching NumPy / Python `statistics` accuracy and
+  permutation invariance, using O(N) memory per group like `Median` /
+  `Percentile` instead of O(1) online Welford).
 - Bare outer reducers inside comprehension bodies (`iter`, `list_comp`,
   `set_comp`, `tuple_comp`, `dict_comp`, `filter`) now raise
   `ConversionException` at compile time.

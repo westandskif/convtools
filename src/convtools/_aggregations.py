@@ -3,7 +3,6 @@
 import ast
 from collections import defaultdict
 from contextlib import contextmanager
-from functools import wraps
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple, Union
 
 from ._ast import DEFERRED_OR_SCOPED_NODES as _DEFERRED_OR_SCOPED_NODES
@@ -15,12 +14,7 @@ from ._ast import scoped_children as _scoped_children
 from ._base import (
     BaseConversion,
     ConversionException,
-    NaiveConversion,
     This,
-)
-from ._reducers import (
-    WelfordAccumulator,
-    WelfordCovarianceAccumulator,
 )
 from ._utils import PY_VERSION, Code, ast_unparse
 
@@ -68,13 +62,23 @@ def _replace_keys(
     tstring_interps)`` where ``tstring_interps`` lists affected Python 3.14+
     ``Interpolation`` nodes innermost-first.
     """
-    by_type: Dict[type, List[Tuple[int, ast.expr, FrozenSet[str]]]] = {}
+    by_type: Dict[
+        type, List[Tuple[int, ast.expr, FrozenSet[str], FrozenSet[str]]]
+    ] = {}
+    all_reads: Optional[FrozenSet[str]] = None
     for i, key_tree in enumerate(key_trees):
         bucket = by_type.setdefault(type(key_tree), [])
         if not any(
-            _ast_equal(existing, key_tree) for _, existing, _ in bucket
+            _ast_equal(existing, key_tree) for _, existing, _, _ in bucket
         ):
-            bucket.append((i, key_tree, _free_names(key_tree)))
+            key_walrus = _lambda_walrus_names(key_tree)
+            if key_walrus and all_reads is None:
+                all_reads = frozenset(
+                    n.id
+                    for n in ast.walk(tree)
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                )
+            bucket.append((i, key_tree, _free_names(key_tree), key_walrus))
 
     root = ast.Expression(body=tree)
     replaced: List[Tuple[ast.expr, str]] = []
@@ -97,9 +101,15 @@ def _replace_keys(
             candidates = by_type.get(type(node))
             if candidates:
                 matched_index: Optional[int] = None
-                for idx, key_tree, key_names in candidates:
-                    if not (key_names & shadowed) and _ast_equal(
-                        node, key_tree
+                for idx, key_tree, key_names, key_walrus in candidates:
+                    if (
+                        not (key_names & shadowed)
+                        and not (
+                            key_walrus
+                            and all_reads is not None
+                            and (key_walrus & all_reads)
+                        )
+                        and _ast_equal(node, key_tree)
                     ):
                         matched_index = idx
                         break
@@ -216,11 +226,15 @@ class ReduceManager:
         self.grouped = grouped
         self.slots: List[Tuple[str, str]] = []
         self.reducer_code = Code()
-        self.label_writes = set()
-        self.label_external_reads = set()
-        self.scope_label_writes = None
-        self.scope_label_reads = None
+        # Design decision: user labels (add_label / c.label) intentionally
+        # share the converter's `_labels` dict without compile-time reducer
+        # scope policing — users own read/write ordering given strict
+        # declaration-order execution. `reducer_arg_depth` tracks reducer
+        # argument nesting solely for the `c.cumulative` / `c.cumulative_reset`
+        # compile-time guard.
+        self.reducer_arg_depth = 0
         self.accepts_reducers = False
+        self.all_init_only = True
         self._pipe_binding: Optional[_LoopPipeBinding] = None
 
     def next_slot(self, init_code: str = "_none") -> str:
@@ -259,16 +273,9 @@ class ReduceManager:
         finally:
             self._pipe_binding = prev
 
-    @contextmanager
-    def reset_loop_input(self):
-        prev = self._pipe_binding
-        self._pipe_binding = None
-        try:
-            yield
-        finally:
-            self._pipe_binding = prev
-
-    def emit_reducer_code(self, reducer_code: Code):
+    def emit_reducer_code(
+        self, reducer_code: Code, *, init_only: bool = False
+    ):
         # Design decision: materialize a consumed reducer-feeding pipe eagerly
         # once per row at indent 0, before reducer guards (where=, None-check,
         # First's `is _none`). Rows skipped by where= or First still evaluate
@@ -279,6 +286,8 @@ class ReduceManager:
         # Callers wanting guard-short-circuited evaluation pass the expression
         # unpiped (e.g. R.First(expr)).
         assert self.reducer_code.indent_level == 0
+        if not init_only:
+            self.all_init_only = False
         binding = self._pipe_binding
         if (
             binding is not None
@@ -297,43 +306,14 @@ class ReduceManager:
                 item.emitted = True
         self.reducer_code.add_code(reducer_code)
 
-    def note_label_read(self, name):
-        if self.scope_label_reads is None:
-            self.label_external_reads.add(name)
-        else:
-            self.scope_label_reads.add(name)
-
-    def note_label_write(self, name):
-        if self.scope_label_writes is not None:
-            self.scope_label_writes.add(name)
-
     @contextmanager
-    def label_scope(self):
-        """Track labels of one reducer argument (where/value/initial/default).
-
-        Labels written inside are visible only within this scope. Nestable so
-        reducer-containing defaults enforce isolation in both directions.
-        """
-        prev_reads = self.scope_label_reads
-        prev_writes = self.scope_label_writes
-        reads = self.scope_label_reads = set()
-        writes = self.scope_label_writes = set()
+    def reducer_arg_scope(self):
+        """Track nesting inside reducer arguments for the cumulative guard."""
+        self.reducer_arg_depth += 1
         try:
             yield
         finally:
-            self.scope_label_reads = prev_reads
-            self.scope_label_writes = prev_writes
-        self.label_writes |= writes
-        self.label_external_reads |= reads - writes
-
-    def check_labels(self):
-        conflict = self.label_external_reads & self.label_writes
-        if conflict:
-            raise ConversionException(
-                "a label written inside a reducer argument can only be read "
-                "within that same argument",
-                sorted(conflict),
-            )
+            self.reducer_arg_depth -= 1
 
     def gen_loop(self, code, groups, signatures):
         if signatures:
@@ -381,6 +361,16 @@ class ReduceManager:
             code.add_line(f"for {self.var_row} in data_:", 1)
             if self.slots:
                 code.add_code(self.reducer_code)
+                # Design decision: break early in a single loop when all
+                # ungrouped reducers are init-only (e.g. First, Window
+                # FrameFirstRow) without re-introducing checksum_/two-loop
+                # codegen.
+                if self.all_init_only:
+                    done = " and ".join(
+                        f"{slot} is not _none" for slot, _ in self.slots
+                    )
+                    code.add_line(f"if {done}:", 1)
+                    code.add_line("break", -1)
             else:
                 code.add_line("pass", 0)
             code.incr_indent_level(-1)
@@ -413,18 +403,6 @@ class GroupBy:
         return Grouper(self.by, reducer)
 
 
-def _delegate_lazy_iter_method(name: str):
-    base_method = getattr(BaseConversion, name)
-
-    @wraps(base_method)
-    def method(self, *args, **kwargs):
-        return base_method(
-            self.to_iter() if self.by else self, *args, **kwargs
-        )
-
-    return method
-
-
 class Grouper(BaseConversion):
     """Fully initialized GroupBy conversion."""
 
@@ -442,6 +420,9 @@ class Grouper(BaseConversion):
         if self.by and not self.as_iter:
             self.base_type_to_cast = list
 
+    def _to_lazy_iter(self) -> "BaseConversion":
+        return self.to_iter() if self.by else self
+
     def to_iter(self):
         if self.by:
             return (
@@ -451,25 +432,8 @@ class Grouper(BaseConversion):
             )
         return super().to_iter()
 
-    def as_type(self, callable_):
-        if self.by and not self.as_iter:
-            if NaiveConversion.get_value(callable_) is list:
-                return self
-            return BaseConversion.as_type(self.to_iter(), callable_)
-        return super().as_type(callable_)
-
-    iter = _delegate_lazy_iter_method("iter")
-    iter_unique = _delegate_lazy_iter_method("iter_unique")
-    iter_mut = _delegate_lazy_iter_method("iter_mut")
-    iter_windows = _delegate_lazy_iter_method("iter_windows")
-    flatten = _delegate_lazy_iter_method("flatten")
-    take_while = _delegate_lazy_iter_method("take_while")
-    drop_while = _delegate_lazy_iter_method("drop_while")
-
     def gen_code_and_update_ctx(self, code_input, ctx) -> str:
         ctx["defaultdict"] = defaultdict
-        ctx["WelfordAccumulator"] = WelfordAccumulator
-        ctx["WelfordCovarianceAccumulator"] = WelfordCovarianceAccumulator
 
         # Design decision: warm naive values as local defaults on Python 3.7+
         # (Python 3.6 enforces a 255-argument syntax limit). Raw InlineExpr
@@ -578,7 +542,6 @@ class Grouper(BaseConversion):
                             f"[{group_expr} for {group_args} in {iter_src}]"
                         )
 
-                reduce_manager.check_labels()
                 code_args = function_ctx.get_def_all_args_code()
                 code = Code()
                 code.add_line(f"def {converter_name}({code_args}):", 1)

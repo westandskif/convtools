@@ -99,7 +99,7 @@ The public reducer inventory is generated from `c.ReduceFuncs`:
 | `DictLastN` | `DictLastN(n, key, value)`: builds a dict whose values are the last `n` encountered values per key. |
 | `DictMax` | Builds a dict whose values are max values per key, skipping `None`. |
 | `DictMin` | Builds a dict whose values are min values per key, skipping `None`. |
-| `DictSum` | Builds a dict whose values are sums per key, treating `None` as `0`. Summing lists/tuples per key uses `result[k] = result[k] + value` and is O(n^2); `DictSum` does not support `initial=` (use `DictArray` to collect lists per key). |
+| `DictSum` | Builds a dict whose values are sums per key, treating falsy values as `0` (new keys after row 1 start from `0`). |
 | `DictSumOrNone` | Builds a dict whose values are sums per key; any `None` makes that key's result `None`. |
 
 Dict reducers aggregate into dictionaries whose values are reduced per key. See [Reducers API](#reducers-api) below for argument counts, defaults, `None` handling, `initial=` support, and edge-case notes.
@@ -115,11 +115,10 @@ Reducers accept the following keyword arguments:
    the row's value. Evaluated against the same input as the reducer's value
    expressions (the piped value when a conversion is piped into the reducer).
  * `default` - a value returned when the reducer hasn't reduced any values.
-   A conversion passed as `default` is evaluated like any other aggregate
-   output expression against the outer aggregation scope (including on piped
-   `Average`): it may reference group-by keys, `c.input_arg(...)`,
-   `c.label(...)` and naive values, but not the input rows (that raises at
-   compile time).
+   A conversion passed as `default` is evaluated in the same active scope as
+   the reducer (including piped inputs): it may reference group-by keys,
+   `c.input_arg(...)`, `c.label(...)`, naive values, and (for `Average`)
+   fallback reducers, but not bare input rows (that raises at compile time).
  * `initial` - an initial accumulator value for reducers that support it.
    Evaluated against the same input as the reducer's value expressions (the
    piped value when a conversion is piped into the reducer). When `default`
@@ -215,38 +214,44 @@ Statistical reducers follow the usual sample/population edge cases after
 `where` and `None` filtering: `Variance` and `StdDev` return `None` for empty
 input or fewer than two reduced values; `PopulationVariance` and
 `PopulationStdDev` return `None` for empty input and `0` for one reduced value.
-Shifted Welford accumulation avoids catastrophic cancellation on large offsets,
-but mixing exact `int` values beyond `2**53` with `float` in the same series
-can lose precision when an integer origin is rounded on float subtraction.
+`Variance`, `PopulationVariance`, `StdDev`, `PopulationStdDev`, `Covariance`,
+and `Correlation` collect non-`None` values per group and use 2-pass
+compensated summation (`math.fsum` for floats, exact sums for `int`/`Fraction`
+and finite `Decimal`), matching NumPy and Python's
+`statistics` module (O(N) memory per group, like `Median` and `Percentile`).
 
 
-## Advanced: execution order, operand evaluation, and label scoping
+## Advanced: execution order, operand evaluation, and labels
 
-* **Input consumption and lazy grouped output**. Both `aggregate` and
-  `group_by` read the full input before producing results. `First` keeps the
-  first matching value and still checks `where=` on later rows; limit an
-  infinite stream before passing it to either operation. Chaining iterator
-  methods (`.to_iter()`, `.iter(...)`, `.take_while(...)`, etc.) onto
-  `group_by(...).aggregate(...)` still consumes the input rows eagerly at call
-  time, then evaluates each group's output expression lazily as the returned
-  iterator advances (`drop_while` consumes through the first retained group,
-  and delayed closures reading `c.label(...)` still observe shared label
-  state).
+* **Input consumption and lazy grouped output**. `group_by` reads the full
+  input before producing results; ungrouped `c.aggregate` also scans the full
+  input except when every reducer is `First`, in which case it breaks as soon
+  as every `First` slot is filled. Inside both `aggregate` and `group_by`,
+  `First` skips `where=` and value evaluation once its slot is filled.
+  Chaining iterator methods (`.to_iter()`, `.iter(...)`, `.take_while(...)`,
+  etc.) onto `group_by(...).aggregate(...)` (directly or through unlabeled
+  pipes) still consumes the input rows eagerly at call time, then evaluates
+  each group's output expression lazily as the returned iterator advances
+  (`drop_while` consumes through the first retained group, and delayed
+  closures reading `c.label(...)` still observe shared label state).
 * **Evaluation order**. Reducers run in declaration order for each row.
-  Each occurrence accumulates independently.
+  Each occurrence accumulates independently (no cross-reducer sharing).
   - A **piped input** consumed by one or more reducers is bound once per row
     into a loop local immediately before the first consuming reducer — so
-    `c.call_func(f, c.this).pipe(c.ReduceFuncs.Max(c.this))` and
     `c.call_func(f, c.this).pipe((c.ReduceFuncs.Min(c.this), c.ReduceFuncs.Max(c.this)))`
-    call `f` once per row (including on rows skipped by `where=` or `First`).
+    calls `f` once per row (including on rows skipped by `where=` or `First`).
     Earlier input-independent sibling reducers run first, and pipes whose
     output no reducer reads (such as `expr.pipe(c.ReduceFuncs.Count())`) are
     not evaluated in the loop.
-  - A **non-piped** reducer operand can be evaluated more than once per row.
-    For example, `Max(f(x))` can call `f` to check for `None`, compare values,
-    and store a new maximum, and repeated calls to `next` can consume different
-    values. Pipe the expression into the reducer, or pre-project with
-    `c.iter(...).pipe(c.aggregate(...))`, when single evaluation matters.
+  - Within a single **built-in reducer**, eagerly multi-used operands (such as
+    `Max(f(x))`, `Average(f(x), weight=g(x))`, `Mode(f(x))`, `DictMax(k, v)`)
+    are bound once per row inside `where=` and `None` guards (except when an
+    explicit `initial=` runs before the operand on row 1; `FirstN` /
+    `DictFirst` / `DictFirstN` keep value evaluation lazy when full, and
+    custom `c.reduce(c.inline_expr(...), ...)` templates substitute arguments
+    like macros). To share an expensive calculation across separate top-level
+    reducers or group keys, pre-project with
+    `c.iter(...).pipe(c.aggregate(...))`:
 
   ```python
   c.iter(c.call_func(json.loads, c.this)).pipe(
@@ -262,15 +267,11 @@ can lose precision when an integer origin is rounded on float subtraction.
   outer variables can generate distinct helper names, even when you reuse
   the same conversion. Compute such a key in `c.iter` first and use
   `c.item("key")` in both the grouping and the output.
-* **Label scoping inside reducers:** A label written inside a reducer argument
-  (`where`, a value expression, `initial`, or `default`; via `add_label`,
-  `label_input`, or `label_output`) is visible only within that same argument.
-  Reading it from another argument of the reducer, a sibling reducer, the
-  aggregate output, or `group_by` keys raises `ConversionException` at compile
-  time. Using `c.cumulative` or `c.cumulative_reset` inside reducer arguments
-  also raises `ConversionException` at compile time; pre-compute running values
-  with `c.iter(...).pipe(c.aggregate(...))` instead. For a last value use
-  `c.ReduceFuncs.Last`; to reuse an expensive row calculation across reducers,
-  pre-project with `c.iter(...).pipe(c.aggregate(...))`. (This check is per
-  aggregate: reads inside a nested aggregate, or after the aggregate via
-  `.pipe(...)`, `.iter(...)`, or an enclosing expression, are not checked.)
+* **Labels and `c.cumulative` inside reducers**. User labels (`add_label`,
+  `label_input`, `label_output`, `c.label`) share the converter's `_labels`
+  dictionary and follow execution order — callers own read/write ordering
+  (for example, writing a label in `where=` and reading it in a reducer
+  value, or reading across sibling reducers in declaration order). Using
+  `c.cumulative` or `c.cumulative_reset` inside reducer arguments raises
+  `ConversionException` at compile time; pre-compute running values with
+  `c.iter(...).pipe(c.aggregate(...))` instead.
