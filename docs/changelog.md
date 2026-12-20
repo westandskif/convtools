@@ -28,7 +28,9 @@
 - Removed `NOT_NONE` hints. For example, `Count(value)` now evaluates
   `value` even when it calls `len`.
 - Nested aggregations compile independently. Reusing one as both a grouping
-  key and an output expression can raise `ConversionException`.
+  key and an output expression can raise `ConversionException`, or silently
+  re-evaluate independently at output time if its inputs only reference other
+  group keys or `c.input_arg(...)` (pre-compute in `c.iter(...)` instead).
 - `c.cumulative` and `c.cumulative_reset` can no longer be used inside
   reducer arguments (raising `ConversionException` at compile time);
   pre-compute cumulative values via `c.iter(...).pipe(c.aggregate(...))`.
@@ -59,7 +61,11 @@
   `StdDev`, `PopulationStdDev`, `Covariance`, and `Correlation` with corrected
   2-pass list collection using Python's native arithmetic (exact centering for
   pure `int`, active-context `Decimal`, `Fraction`, and float64 for `float`,
-  with correlation clamping to `[-1, 1]`, at O(N) memory per group), and
+  exact zero centered deviations on finite constant series when native `sum()`
+  succeeds (giving zero variance/stddev and zero covariance / `None`
+  correlation when paired intermediate arithmetic stays finite), and
+  correlation clamping to `[-1, 1]`, at O(N) memory per group; ill-conditioned
+  non-constant series remain subject to native `sum()` precision), and
   preserved empty-input `default=` untouched on `StdDev` and
   `PopulationStdDev`
 - `Table` now preserves `cumulative` and label state across internal row

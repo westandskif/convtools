@@ -221,7 +221,13 @@ default); for fewer than two reduced values, `Variance`, `StdDev`,
 Python's native arithmetic: exact sums for pure `int` and `Fraction`, active
 `decimal` context arithmetic for `Decimal`, and float64 for `float`
 (including `float` mixed with `int` or `Fraction`; mixing finite `Decimal`
-with `float` or `Fraction` raises `TypeError`).
+with `float` or `Fraction` raises `TypeError`). When native `sum()` succeeds
+on a finite constant `int`, `Fraction`, `float`, or `Decimal` series (subject
+to the sample-size rules above), variance and standard deviation are exact
+zero, and paired `Covariance` / `Correlation` yield exact zero / `None`
+provided intermediate arithmetic on the other series also stays finite;
+ill-conditioned non-constant series remain subject to native Python `sum()`
+and active `decimal` context precision.
 
 
 ## Advanced: execution order, operand evaluation, and labels
@@ -267,11 +273,16 @@ with `float` or `Fraction` raises `TypeError`).
   ```
 
 * **Computed group keys**. A key in the output must match the generated
-  expression used for grouping. Nested aggregations, pipes that capture outer
-  variables, and piped keys mixed across a raw `c.inline_expr(...)` boundary
-  (where pipe inlining is disabled) can generate distinct helper names, even
-  when you reuse the same conversion. Compute such a key in `c.iter` first and
-  use `c.item("key")` in both the grouping and the output.
+  expression used for grouping. Nested aggregations, comprehensions, pipes
+  that capture outer variables, and piped keys mixed across a raw
+  `c.inline_expr(...)` boundary (where pipe inlining is disabled) can generate
+  distinct helper or loop-variable names even when you reuse the same
+  conversion. When a key fails to match, compilation either raises
+  `ConversionException` (if a row reference remains) or silently re-evaluates
+  the expression independently at output time (if its inputs only reference
+  other group keys, `c.input_arg(...)`, or constants — which can re-consume
+  exhausted iterators or repeat side effects). Compute such a key in `c.iter`
+  first and use `c.item("key")` in both the grouping and the output.
 * **Labels and `c.cumulative` inside reducers**. User labels (`add_label`,
   `label_input`, `label_output`, `c.label`) share the converter's `_labels`
   dictionary and follow execution order — callers own read/write ordering

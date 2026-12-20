@@ -2053,3 +2053,128 @@ def test_two_pass_stats_types_edges_and_stddev_default():
     assert std_def([5.0]) is None
     assert pstd_def([]) == -1
     assert pstd_def([5.0]) == 0.0
+
+
+def test_two_pass_stats_constant_series_and_edges():
+    import decimal
+    from decimal import Decimal, InvalidOperation
+    from fractions import Fraction
+    from itertools import repeat
+    from math import isclose, isnan
+
+    R = c.ReduceFuncs
+    all_stats = c.aggregate(
+        (
+            R.Variance(c.this),
+            R.PopulationVariance(c.this),
+            R.StdDev(c.this),
+            R.PopulationStdDev(c.this),
+            R.Covariance(c.this, c.this),
+            R.Correlation(c.this, c.this),
+        )
+    ).gen_converter()
+    var_corr = c.aggregate(
+        (R.Variance(c.this), R.Correlation(c.this, c.this))
+    ).gen_converter()
+    cov_corr = c.aggregate(
+        (
+            R.Covariance(c.item(0), c.item(1)),
+            R.Correlation(c.item(0), c.item(1)),
+        )
+    ).gen_converter()
+
+    # Low-precision constant Decimal must yield exact Decimal(0) and None
+    # correlation across all six reducers, without FloatOperation.
+    with decimal.localcontext() as ctx:
+        ctx.prec = 6
+        ctx.clear_flags()
+        var, pvar, std, pstd, cov, corr = all_stats(
+            repeat(Decimal("1.11111"), 365)
+        )
+        for val in (var, pvar, std, pstd, cov):
+            assert isinstance(val, Decimal) and val == Decimal(0)
+        assert corr is None
+        assert not ctx.flags[decimal.FloatOperation]
+
+        # Constant Decimal paired with varying Decimal in both column orders
+        pairs = [(Decimal("1.11111"), Decimal(i % 7)) for i in range(365)]
+        for ordered in (pairs, [(y, x) for x, y in pairs]):
+            cov_v, corr_v = cov_corr(ordered)
+            assert isinstance(cov_v, Decimal) and cov_v == Decimal(0)
+            assert corr_v is None
+
+    # Large constant float series (reproduces Python 3.10 sum() drift)
+    f_var, f_corr = var_corr(repeat(1.1, 400_000))
+    assert type(f_var) is float and f_var == 0.0
+    assert f_corr is None
+
+    # Overflowing finite constant floats vs opposite-sign extremes
+    hi_var, hi_corr = var_corr([1e308, 1e308])
+    assert type(hi_var) is float and hi_var == 0.0
+    assert hi_corr is None
+    opp_var, opp_corr = var_corr([1e308, -1e308])
+    assert opp_var == float("inf")
+    assert isnan(opp_corr)
+
+    # Mixed compatible constant series preserve promoted types
+    for series, expected_type in (
+        ([1, 1.0], float),
+        ([True, 1.0], float),
+        ([Fraction(1, 2), 0.5], float),
+        ([0.0, -0.0], float),
+        ([1, Decimal(1)], Decimal),
+        ([Decimal(1), 1], Decimal),
+        ([Decimal("1.00"), Decimal("1.0")], Decimal),
+    ):
+        v, r = var_corr(series)
+        assert type(v) is expected_type and v == expected_type(0)
+        assert r is None
+
+    # Constant prefix followed by a differing value must not short-circuit
+    v_f, r_f = var_corr([1.0, 1.0, 2.0])
+    assert isclose(v_f, 1.0 / 3.0, rel_tol=1e-14)
+    assert isclose(r_f, 1.0, rel_tol=1e-14)
+    v_d, r_d = var_corr(
+        [Decimal("1.11111"), Decimal("1.11111"), Decimal("1.11112")]
+    )
+    assert isinstance(v_d, Decimal) and v_d > 0
+    assert isinstance(r_d, Decimal) and r_d == Decimal(1)
+
+    # Float subclass with custom __eq__ must not trigger the constant shortcut
+    class RoundedFloat(float):
+        def __eq__(self, other):
+            return round(self) == round(other)
+
+        def __ne__(self, other):
+            return not self.__eq__(other)
+
+    v_sub, r_sub = var_corr([1.1, RoundedFloat(1.3)])
+    assert isclose(v_sub, 0.02, rel_tol=1e-14)
+    assert isclose(r_sub, 1.0, rel_tol=1e-14)
+
+    # Nonfinite constants and incompatible mixed constants keep existing behavior
+    corr_only = c.aggregate(R.Correlation(c.this, c.this)).gen_converter()
+    v_inf, r_inf = var_corr([float("inf"), float("inf")])
+    assert isnan(v_inf) and isnan(r_inf)
+    v_nan, r_nan = var_corr([float("nan"), float("nan")])
+    assert isnan(v_nan) and isnan(r_nan)
+    v_dnan, r_dnan = var_corr([Decimal("NaN"), Decimal("NaN")])
+    assert isinstance(v_dnan, Decimal) and v_dnan.is_nan()
+    assert isinstance(r_dnan, Decimal) and r_dnan.is_nan()
+    for bad in (
+        [Decimal("Infinity"), Decimal("Infinity")],
+        [Decimal("sNaN"), Decimal("sNaN")],
+    ):
+        with pytest.raises(InvalidOperation):
+            var_corr(bad)
+        with pytest.raises(InvalidOperation):
+            corr_only(bad)
+    for bad in (
+        [Decimal(1), 1.0],
+        [1.0, Decimal(1)],
+        [Decimal(1), Fraction(1)],
+    ):
+        with pytest.raises(TypeError):
+            var_corr(bad)
+        with pytest.raises(TypeError):
+            corr_only(bad)

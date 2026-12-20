@@ -743,11 +743,19 @@ def _interpolate(left, right, fraction):
 # non-None values into lists (O(N) memory per group, matching Median /
 # Percentile, for C-level list.append loops) and compute corrected 2-pass
 # statistics directly via sum(xs) and Python's native operators — no upfront
-# type-scan loop, no math.fsum, no overflow/underflow rescaling beyond
-# NumPy-grade behavior, and no Python stdlib `statistics` parity. Checking
-# `isinstance(total, int)` after sum(xs) keeps pure-int centering exact at
-# zero extra pass cost, while Chan-Golub-LeVeque (`- (sx * sy) / n`) reduces
-# mean-rounding bias on float/Decimal offsets.
+# type-scan loop, no first-element shifting, no math.fsum, no overflow/
+# underflow rescaling beyond NumPy-grade behavior, and no Python stdlib
+# `statistics` parity. Checking `isinstance(total, int)` (and `Fraction`)
+# after sum(xs) keeps exact domains exact at zero extra pass cost; a
+# post-sum exact-type check guarantees zero centered deviations for finite
+# constant float/Decimal series once sum(xs) succeeds (yielding zero variance/
+# stddev, zero covariance, and None correlation when intermediate arithmetic
+# on any paired column also stays finite), while Chan-Golub-LeVeque
+# (`- (sx * sy) / n`) reduces mean-rounding bias on non-constant float/Decimal
+# offsets (ill-conditioned non-constant series remain subject to native Python
+# `sum()` precision).
+
+_STAT_TYPES = (float, Decimal, int, bool, Fraction)
 
 
 def _center(xs):
@@ -755,10 +763,23 @@ def _center(xs):
     total = sum(xs)
     if isinstance(total, int):
         return [x * n - total for x in xs], n, 0
+    if isinstance(total, Fraction):
+        mean = total / n
+        return [x - mean for x in xs], 1, 0
+    x0 = xs[0]
+    if type(total) in (float, Decimal) and (
+        type(x0) in (int, bool, Fraction)
+        or (type(x0) is float and isfinite(x0))
+        or (type(x0) is Decimal and x0.is_finite())
+    ):
+        for x in xs:
+            if type(x) not in _STAT_TYPES or x != x0:
+                break
+        else:
+            return [type(total)(0)] * n, 1, 0
     mean = total / n
     dxs = [x - mean for x in xs]
-    sx = 0 if isinstance(total, Fraction) else sum(dxs)
-    return dxs, 1, sx
+    return dxs, 1, sum(dxs)
 
 
 def _dot(dxs, dys, sx, sy):

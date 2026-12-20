@@ -68,8 +68,9 @@ internal accumulators are private) will raise `ValueError` instead of emitting
 - `Sum` and `SumOrNone` now always use `+` (even with `initial=list`, making
   repeated list concatenation O(n^2)).
 - Nested aggregations compile independently; reusing one as both a `group_by`
-  key and an output expression can raise `ConversionException` (pre-compute in
-  `c.iter(...)` instead).
+  key and an output expression can raise `ConversionException`, or silently
+  re-evaluate independently at output time if its inputs only reference other
+  group keys or `c.input_arg(...)` (pre-compute in `c.iter(...)` instead).
 - `c.input_arg(...)` now NFKC-normalizes parameter names and rejects names
   whose normalized form is a Python keyword, reserved name, or `__debug__`.
 
