@@ -1,92 +1,155 @@
-## Unreleased
+## 1.19.0 (2026-12-20)
+
+This release makes reducer evaluation predictable, improves the accuracy of
+statistical reducers, and speeds up common grouping, joining, window, and
+table operations.
+
+**Upgrading from 1.18.1?** Review the
+[breaking changes](./breaking_changes.md#1190-2026-12-20), especially if your
+aggregations reuse expensive expressions, consume one-shot iterators, or
+compute variance/correlation over large groups.
 
 **Changed**
 
-- Removed heuristic weight-based pipe inlining, identity shortcuts, and
-  operator and method pushdown. Unlabeled pipes (outside raw
-  `c.inline_expr(...)` and custom reducer templates) now use AST-verified
-  single-render inlining when safe and fall back to calling a helper
-  otherwise.
-- `aggregate` and `group_by` now execute reducers in strict declaration order
-  with independent accumulators (no cross-reducer sharing or deduplication).
-  Ungrouped `c.aggregate` breaks early when every reducer is `First`, and
-  `First` skips `where=` and value evaluation once matched.
-- Built-in reducers bind eagerly multi-used operands once per row inside
-  guards, while piped inputs consumed by reducers bind once per row into a
-  loop local in declaration order (unconsumed pipes are not evaluated in the
-  loop). To share a calculation across separate top-level reducers or group
-  keys, use `c.iter(...).pipe(c.aggregate(...))`.
-- Removed compile-time label-scope restrictions on user labels inside
-  reducers (user labels share `_labels` in execution order).
-- Piped reducer `default=` expressions now compile in the active piped scope
-  (matching reducer values, `where=`, and `initial=`).
-- Bare outer reducers inside comprehension bodies (`iter`, `list_comp`,
-  `set_comp`, `tuple_comp`, `dict_comp`, `filter`) now raise
-  `ConversionException` at compile time (including input-independent reducers
-  such as `Count()` that previously compiled, as well as input-dependent ones
-  that previously failed with `NameError` at runtime).
-- Removed `NOT_NONE` hints. For example, `Count(value)` now evaluates
-  `value` even when it calls `len`.
-- Nested aggregations compile independently. Reusing one as both a grouping
-  key and an output expression can raise `ConversionException`, or silently
-  re-evaluate independently at output time if its inputs only reference other
-  group keys or `c.input_arg(...)` (pre-compute in `c.iter(...)` instead).
-- `c.cumulative` and `c.cumulative_reset` can no longer be used inside
-  reducer arguments (raising `ConversionException` at compile time);
-  pre-compute cumulative values via `c.iter(...).pipe(c.aggregate(...))`.
-- `Sum` and `SumOrNone` use `+` even with a factory initializer. Repeated list
-  concatenation with `initial=list` now takes quadratic time.
-- Omitted `Average` weights accumulate `[sum, count]` directly without
-  multiplying by `1`; explicitly passing `weight=` (including `weight=1`)
-  applies `value * weight`. Sorted reducers sort their own values when
-  producing the result.
+- **Predictable reducer execution**: `aggregate` and `group_by` now run
+  reducers in strict declaration order with independent accumulators (no
+  cross-reducer expression sharing or accumulator deduplication). Within a
+  single built-in reducer (such as `Max` or `Average`), each operand used
+  multiple times internally is still evaluated once per row inside guards.
+  Piped inputs consumed by reducers are evaluated once per row before
+  `where=` / `First` guards (unconsumed pipes such as `expr.pipe(Count())`
+  are skipped in the loop). To share an expensive calculation across separate
+  reducers or group keys, pre-compute it with
+  `c.iter(...).pipe(c.aggregate(...))`.
+- **Statistical reducers use two-pass calculation**: `Variance`,
+  `PopulationVariance`, `StdDev`, `PopulationStdDev`, `Covariance`, and
+  `Correlation` now collect non-`None` values into lists instead of using
+  online Welford accumulators. Memory usage now grows linearly (`O(N)`) with
+  group size, like `Median` and `Percentile`. See
+  [Reducers API](./aggregations.md#reducers-api) for supported numeric types
+  and precision notes.
+- **User labels vs. `c.cumulative` inside reducers**: Reverted `1.18.0`'s
+  compile-time restriction on reading user labels (`add_label`,
+  `label_input`, `label_output`, `c.label`) across reducer arguments, sibling
+  reducers, or aggregate outputs — labels now follow execution order and are
+  shared across groups (write a label before reading it). Conversely, using
+  `c.cumulative` or `c.cumulative_reset` inside reducer arguments now raises
+  `ConversionException` at compile time; pre-compute running values with
+  `c.iter(...).pipe(c.aggregate(...))`.
+- **Piped reducer `default=` scope**: `default=` on a piped reducer now
+  evaluates in the piped scope (matching reducer values, `where=`, and
+  `initial=`) rather than resetting to the outer row.
+- **Explicit `Average` weights**: Passing any explicit `weight=` to `Average`
+  (including constants like `weight=1`) now multiplies `value * weight` on
+  non-`None` rows, whereas omitting `weight` accumulates `[sum, count]`
+  directly.
+- **`Sum` and `SumOrNone` with factory initializers**: `Sum` and `SumOrNone`
+  now always use `+` even with a factory `initial=` (such as `initial=list`),
+  making repeated list concatenation `O(n^2)`.
+- **Reducer-free `c.aggregate(...)`**: Calling `c.aggregate(expr)` with no
+  reducers now exhausts an input iterator instead of leaving it unconsumed.
+- **Simplified pipe and expression compilation**: Replaced legacy
+  pipe-inlining heuristics and `NOT_NONE` shortcuts with AST-verified
+  inlining for unlabeled pipes (falling back to a helper when needed):
+
+    - `Count(expr)` and `DictCount(key, expr)` now evaluate `expr` on rows
+      passing `where=`, even for calls like `len(...)` or `int(...)`.
+    - Complex computed `group_by` keys (nested aggregations, comprehensions,
+      pipes capturing outer variables, or piped keys mixed across raw
+      `c.inline_expr(...)`) may fail to match when reused in the output —
+      pre-compute them in `c.iter(...)` first.
+
+- **Stricter compile-time and runtime validation**:
+
+    - Using a reducer directly inside a comprehension or filter body (`iter`,
+      `list_comp`, `set_comp`, `tuple_comp`, `dict_comp`, `filter`) now raises
+      `ConversionException` at compile time.
+    - `c.input_arg(...)` now NFKC-normalizes Unicode parameter names and
+      rejects names whose normalized form is a Python keyword, reserved name,
+      or `__debug__`.
+    - `Table.pivot` now raises `ValueError` on colliding column names or
+      duplicate `rows` entries, and `TypeError` when `prepare_column_names`
+      returns a non-string.
+
+**Performance**
+
+- **Window functions**: Zero-reducer, offset-free windows avoid unnecessary
+  frame iterator creation, offset-free `GROUPS` frames reuse the faster
+  `RANGE` frame path, and `iter_windows(..., step=1)` uses a faster unit-step
+  loop.
+- **Aggregations and `group_by`**: Reduced per-row overhead in `group_by` and
+  `aggregate` loops, especially for single-key grouping, zero-reducer
+  `group_by`, `Count`, ungrouped `Array`, `Mode`, `TopK(1)` (without sorting
+  all distinct values), and `First` skipping `where=` once matched in
+  `group_by`. Chaining iterator operations onto `group_by` through unlabeled
+  `.pipe(...)` calls (as well as `.iter_unique()`) now also streams per-group
+  outputs lazily (grouping still consumes all input rows first).
+- **Joins and lookups**: Hash joins now perform a single dictionary lookup
+  per row and skip unnecessary filter work on misses. Added an exact-`dict`
+  fast path to the C-extension item getters and optimized single-attribute
+  `c.attr(...)` lookups.
+- **Tables**: Sped up the `Table.from_csv` main loop and `Table.into_jsonl`
+  row encoding.
 
 **Bugfix**
 
-- `group_by` key replacement inside Python 3.14 t-string interpolations now
-  keeps `Interpolation.str` valid on Python 3.14.0 as well as nested
-  t-strings and `lambda` / walrus interpolations.
-- `c.input_arg` and generated helper names now normalize Unicode identifiers
-  via NFKC consistently, preventing fullwidth parameter names from shadowing
-  reserved names, generated helpers, or builtins.
+- Improved the numerical accuracy of `Variance`, `PopulationVariance`,
+  `StdDev`, `PopulationStdDev`, `Covariance`, and `Correlation`, particularly
+  for values with large common offsets and constant series; defined
+  `Correlation` results are now clamped to `[-1, 1]`.
+- `StdDev` and `PopulationStdDev` now return a supplied `default=` unchanged
+  on empty input instead of taking its square root.
+- Unweighted `Average(value)` now preserves typed zeros for `Decimal`,
+  `Fraction`, and `timedelta` instead of coercing falsy values to `int` `0`.
+- Generators and lambdas returned by `group_by` now retain their group's key
+  and reducer values when evaluated after iteration advances.
+- `group_by(...).aggregate(...).tap(...)` now receives a concrete `list`
+  instead of a lazy iterator.
+- Fixed `group_by` key replacement inside Python 3.14 t-string interpolations
+  (including nested t-strings and `lambda` / walrus interpolations), and
+  avoided `RecursionError` on deeply nested `group_by` expressions.
+- `ArraySorted(key=...)` no longer crashes when the key expression contains
+  `%` characters.
+- Nested generated helper functions now forward label and reducer state
+  whenever needed, preventing `NameError`s (`_labels` / `_none`) in nested
+  pipes and reducers.
+- Fixed rare cases where distinct generated pipes or helpers could be
+  conflated and return the wrong result.
 - `c.format_dt` with an explicit `signature=` no longer fails with
   `SyntaxError` on Python `<3.12` when formatting locale tokens (`%a`, `%A`,
   `%b`, `%B`, `%p`).
-- Nested pipes in `Table.update_all` can read the row through `c.col`.
-- Generated helpers in `Average` receive the label dictionary and
-  missing-value sentinel when needed.
-- generators and lambdas returned by `group_by` now retain their group's
-  key and reducer values when evaluated after iteration advances
-- replaced online Welford accumulators in `Variance`, `PopulationVariance`,
-  `StdDev`, `PopulationStdDev`, `Covariance`, and `Correlation` with corrected
-  2-pass list collection using Python's native arithmetic (exact centering for
-  pure `int`, active-context `Decimal`, `Fraction`, and float64 for `float`,
-  exact zero centered deviations on finite constant series when native `sum()`
-  succeeds (giving zero variance/stddev and zero covariance / `None`
-  correlation when paired intermediate arithmetic stays finite), and
-  correlation clamping to `[-1, 1]`, at O(N) memory per group; ill-conditioned
-  non-constant series remain subject to native `sum()` precision), and
-  preserved empty-input `default=` untouched on `StdDev` and
-  `PopulationStdDev`
-- `Table` now preserves `cumulative` and label state across internal row
-  chunks instead of resetting at chunk boundaries
-- `Table.pivot` now raises `ValueError` on colliding generated or grouping
-  column names and duplicate `rows` entries, and `TypeError` when
-  `prepare_column_names` returns a non-string
-- `Table.join`, `Table.pivot`, and `into_iter_rows` now handle non-exact row
-  types (`namedtuple`, `OrderedDict`, `deque`) without dropping or mis-mapping
-  columns
-- `c.join` now honors falsy defaults on empty `c.and_(default=...)` /
-  `c.eq(default=...)` conditions and correctly classifies 0- and 1-argument
-  `c.eq(...)` join conditions
-- `sort` now handles input-dependent and reducer-backed `reverse=` expressions
-  (materializing iterator inputs once when needed) and deduplicates computed
-  sorting-key helpers when reused as `group_by` keys
-- window `RANGE` frames now normalize zero offsets to `CURRENT ROW`
-- empty-path `c.item()` and `c.attr()` now preserve chained conversion
-  metadata (content flags)
-- `GeneratorComp.iter` no longer treats plain callable values as functions to
-  invoke during comprehension fusion
+- Generated helper names now normalize Unicode identifiers via NFKC
+  consistently, preventing fullwidth parameter names from shadowing reserved
+  names, helpers, or builtins.
+- `Table.join` and `Table.pivot` now work on non-exact row types
+  (`namedtuple`, `OrderedDict`, `deque`) instead of raising `TypeError`, and
+  no longer discard pending operations (such as `.rename(...)`) if a
+  referenced column is missing.
+- `Table.into_jsonl` now encodes each row before writing so serialization
+  errors never leave a partial JSON line in the output.
+- `Table` now preserves `c.cumulative` and label state across internal row
+  chunks instead of resetting at chunk boundaries.
+- Nested pipes in `Table.update_all` can now read row columns via `c.col`.
+- `c.join` now honors falsy defaults on empty `c.and_(default=...)` and
+  `c.eq(default=...)` conditions, and handles 0- and 1-argument `c.eq(...)`
+  join conditions.
+- `sort` now handles input-dependent and reducer-backed `reverse=`
+  expressions (materializing iterator inputs once when needed), and computed
+  sorting keys can be reused as both `group_by` keys and output expressions.
+- Window `RANGE` frames now normalize zero offsets to `CURRENT ROW`, avoiding
+  offset arithmetic errors on `str`/`date`/`Decimal` keys and precision loss
+  on large integers with `0.0`.
+- Empty-path `c.item()` and `c.attr()` now preserve metadata from preceding
+  chained conversions (such as labels and aggregations).
+- `GeneratorComp.iter` no longer invokes plain callable values during
+  comprehension chaining (wrap callables with `.iter(c.this.pipe(fn))`).
+- C-extension getters now clear handled Python exceptions before releasing
+  temporary objects, avoiding destructor issues under an active exception.
+
+**Documentation**
+
+- Added a configurable-report example and Python 3.10 / 3.14 benchmark to the
+  documentation.
 
 ## 1.18.1 (2026-11-10)
 

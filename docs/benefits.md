@@ -82,25 +82,25 @@ currency. Each has a dedicated handwritten loop. The configurable Python
 baseline selects its key getter and metric functions once and calls the
 selected updates for each row.
 
-Building and compiling the sales and activity functions took **0.236 and
-0.376 ms** on CPython 3.10.19, and **0.251 and 0.394 ms** on CPython 3.14.6.
+Building and compiling the sales and activity functions took **0.210 and
+0.332 ms** on CPython 3.10.19, and **0.223 and 0.345 ms** on CPython 3.14.6.
 The table shows execution time per batch in milliseconds on the same arm64
 machine, with all three functions ready to run.
 
 | CPython | Report | Orders | Compiled | Handwritten | Configurable Python |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 3.10.19 | Sales | 100 | 0.0080 | 0.0066 | 0.0157 |
-| 3.10.19 | Sales | 10,000 | 0.5972 | 0.5279 | 1.1095 |
-| 3.10.19 | Activity | 100 | 0.0178 | 0.0181 | 0.0312 |
-| 3.10.19 | Activity | 10,000 | 0.9152 | 1.5710 | 2.0346 |
-| 3.14.6 | Sales | 100 | 0.0069 | 0.0059 | 0.0142 |
-| 3.14.6 | Sales | 10,000 | 0.4680 | 0.4490 | 0.8946 |
-| 3.14.6 | Activity | 100 | 0.0161 | 0.0163 | 0.0300 |
-| 3.14.6 | Activity | 10,000 | 0.8128 | 1.3826 | 1.8410 |
+| 3.10.19 | Sales | 100 | 0.0074 | 0.0065 | 0.0155 |
+| 3.10.19 | Sales | 10,000 | 0.6109 | 0.5316 | 1.1150 |
+| 3.10.19 | Activity | 100 | 0.0164 | 0.0186 | 0.0313 |
+| 3.10.19 | Activity | 10,000 | 0.9567 | 1.6009 | 2.0319 |
+| 3.14.6 | Sales | 100 | 0.0063 | 0.0058 | 0.0141 |
+| 3.14.6 | Sales | 10,000 | 0.4849 | 0.4584 | 0.8960 |
+| 3.14.6 | Activity | 100 | 0.0141 | 0.0163 | 0.0298 |
+| 3.14.6 | Activity | 10,000 | 0.8094 | 1.3940 | 1.8276 |
 
 Against configurable Python, both reports recovered their extra setup cost in
 **one batch of 10,000 orders** on both interpreters. At 100 orders per batch,
-the estimates ranged from 29 to 35 batches. Against handwritten Python, the
+the estimates ranged from 22 to 29 batches. Against handwritten Python, the
 compiled activity report was faster at 10,000 orders on both versions (and
 recovered its setup cost in one batch). For sales at that size, handwritten
 Python led slightly on both 3.10 and 3.14.

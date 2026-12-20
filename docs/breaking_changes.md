@@ -40,39 +40,184 @@ internal accumulators are private) will raise `ValueError` instead of emitting
 * `Variance`
 
 
-## Unreleased
+## 1.19.0 (2026-12-20)
 
-- `aggregate` and `group_by` now run reducers in strict declaration order
-  without cross-reducer expression sharing or accumulator deduplication.
-  Pre-project with `c.iter(...).pipe(c.aggregate(...))` or pipe into multiple
-  reducers to share an expensive calculation across sibling reducers.
-- Removed compile-time label-scope restrictions on user labels (`add_label`,
-  `label_input`, `label_output`, `c.label`) inside reducers; user labels share
-  the converter's `_labels` dict in execution order. `c.cumulative` and
-  `c.cumulative_reset` now raise `ConversionException` at compile time when
-  used inside reducer arguments; pre-compute running values with
-  `c.iter(...).pipe(c.aggregate(...))`.
-- Piped reducer `default=` expressions now compile against the active piped
-  scope (matching reducer values, `where=`, and `initial=`) rather than
-  resetting to the outer row.
-- `Variance`, `PopulationVariance`, `StdDev`, `PopulationStdDev`, `Covariance`,
-  and `Correlation` now collect non-`None` values into lists for corrected
-  2-pass calculation (using O(N) memory per group like `Median` / `Percentile`
-  instead of O(1) online Welford).
-- Bare outer reducers inside comprehension bodies (`iter`, `list_comp`,
-  `set_comp`, `tuple_comp`, `dict_comp`, `filter`) now raise
-  `ConversionException` at compile time.
-- Removed `NOT_NONE` hints, heuristic weight-based pipe inlining, pipe
-  identity shortcuts, and pipe operator/method pushdown (unlabeled pipes now
-  use AST-verified single-render inlining when safe).
-- `Sum` and `SumOrNone` now always use `+` (even with `initial=list`, making
-  repeated list concatenation O(n^2)).
-- Nested aggregations compile independently; reusing one as both a `group_by`
-  key and an output expression can raise `ConversionException`, or silently
-  re-evaluate independently at output time if its inputs only reference other
-  group keys or `c.input_arg(...)` (pre-compute in `c.iter(...)` instead).
-- `c.input_arg(...)` now NFKC-normalizes parameter names and rejects names
-  whose normalized form is a Python keyword, reserved name, or `__debug__`.
+### Reducer evaluation order and sharing
+
+- **No cross-reducer expression sharing or accumulator deduplication**:
+  `aggregate` and `group_by` now evaluate reducers in strict declaration order
+  with independent accumulators. Reusing the same expression in multiple
+  reducers can repeat function calls, consume a one-shot iterator more than
+  once, or produce distinct mutable result objects.
+
+    *How to adapt:* Pipe a shared value into the reducers that need it, or
+    pre-compute it with `c.iter(...)` if grouping keys also need it:
+
+    ```python
+    R = c.ReduceFuncs
+
+    # Share across sibling reducers:
+    c.aggregate(
+        c.call_func(parse_row, c.this).pipe(
+            {"min": R.Min(c.item("amount")), "max": R.Max(c.item("amount"))}
+        )
+    )
+
+    # Share across group keys and reducers:
+    c.iter(c.call_func(parse_row, c.this)).pipe(
+        c.group_by(c.item("group")).aggregate(
+            {"group": c.item("group"), "total": R.Sum(c.item("amount"))}
+        )
+    )
+    ```
+
+- **Piped reducer inputs evaluate before `where=` and `First` guards**:
+  When a piped expression is consumed by one or more reducers, it is now
+  evaluated once per row before those reducers check `where=` or whether
+  `First` has already matched (an unconsumed pipe such as
+  `expr.pipe(R.Count())` still skips evaluating `expr`). Previously, a
+  failing `where=` could skip evaluating the piped expression.
+
+    *How to adapt:* Move conditional expressions inside the reducer when they
+    must stay guarded by `where=`:
+
+    ```python
+    # Previously returned 0 on [{}]; now raises KeyError because c.item("x")
+    # runs before where= is checked:
+    c.aggregate(c.item("x").pipe(c.ReduceFuncs.Sum(c.this, where=False)))
+
+    # Keep c.item("x") guarded by where=:
+    c.aggregate(c.ReduceFuncs.Sum(c.item("x"), where=False))
+    ```
+
+- **Repeated placeholders in custom inline reducers**: In
+  `c.reduce(c.inline_expr(...), ...)`, repeating a placeholder can now
+  evaluate the corresponding argument more than once per row. Pre-compute
+  expensive or stateful arguments in `c.iter(...).pipe(c.aggregate(...))`.
+
+### Input consumption and grouped results
+
+- **Reducer-free `c.aggregate(...)` exhausts input iterators**: Calling
+  `c.aggregate(expr)` without any reducers now consumes the input iterable
+  instead of leaving an iterator untouched. Use `c.naive(value)` (or avoid
+  wrapping in `c.aggregate`) when you do not want to drain the input.
+
+- **Reusing complex computed `group_by` keys in the output**: Nested
+  aggregations, comprehensions, pipes capturing outer variables, and piped
+  keys mixed across a raw `c.inline_expr(...)` boundary compile independently
+  and may fail to match when repeated in both `group_by(...)` and
+  `aggregate(...)`. When a key fails to match, compilation either raises
+  `ConversionException` or silently re-evaluates the expression at output
+  time (which can return wrong results on one-shot iterators or repeat side
+  effects).
+
+    *How to adapt:* Pre-compute the key in `c.iter(...)` and reference it by
+    item lookup in both `group_by` and `aggregate`:
+
+    ```python
+    c.iter({"k": complex_key_conv, "row": c.this}).pipe(
+        c.group_by(c.item("k")).aggregate(
+            {"key": c.item("k"), "count": c.ReduceFuncs.Count()}
+        )
+    )
+    ```
+
+### Expressions and labels inside reducers
+
+- **`c.cumulative` and `c.cumulative_reset` disallowed inside reducers**:
+  Using `c.cumulative` or `c.cumulative_reset` inside reducer arguments now
+  raises `ConversionException` at compile time.
+
+    *How to adapt:* Pre-compute running values before aggregating:
+
+    ```python
+    c.iter(
+        {"running": c.cumulative(c.item("x"), c.item("x") + c.PREV)}
+    ).pipe(
+        c.aggregate(c.ReduceFuncs.Max(c.item("running")))
+    )
+    ```
+
+- **User-label restriction from `1.18.0` reverted**: Compile-time label-scope
+  restrictions on user labels (`add_label`, `label_input`, `label_output`,
+  `c.label`) inside reducers have been removed. User labels now follow
+  execution order and are shared across reducers and groups (write a label
+  before reading it).
+
+- **Piped reducer `default=` evaluates in the piped scope**: `default=` on a
+  piped reducer now resolves against the active piped scope (matching reducer
+  values, `where=`, and `initial=`) rather than the outer row.
+
+    ```python
+    # On [{"fallback": 30, "inner": {"fallback": 42, "v": None}}]:
+    # Previously returned [30] (outer "fallback"); now returns [42] (inner):
+    c.group_by(c.item("fallback"), c.item("inner", "fallback")).aggregate(
+        c.item("inner").pipe(
+            c.ReduceFuncs.Max(c.item("v"), default=c.item("fallback"))
+        )
+    )
+    ```
+
+- **Bare reducers inside comprehensions and filters raise at compile time**:
+  Placing an outer reducer directly inside `iter`, `list_comp`, `set_comp`,
+  `tuple_comp`, `dict_comp`, or `filter` bodies now raises
+  `ConversionException` at compile time (including input-independent reducers
+  like `Count()`). Move the reducer outside the comprehension, or use a
+  nested `c.aggregate(...)` when reducing each inner collection.
+
+### Numeric reducers and memory usage
+
+- **Statistical reducers now use `O(N)` memory per group**: `Variance`,
+  `PopulationVariance`, `StdDev`, `PopulationStdDev`, `Covariance`, and
+  `Correlation` now store accepted values in lists for two-pass calculation
+  (matching `Median` and `Percentile`) instead of using `O(1)` online Welford
+  accumulators. Check memory limits if you aggregate very large groups.
+
+- **Explicit `Average(..., weight=...)` multiplies `value * weight`**:
+  Passing any explicit `weight=` (including constant weights like `weight=1`
+  or `weight=1.0`) now runs the weighted path and evaluates `value * weight`
+  on non-`None` rows (rows with `None` value or weight are still skipped).
+  This can change result types or raise `TypeError` for incompatible types
+  (for example, `Decimal` values with a `float` weight). Omit `weight` for an
+  unweighted average.
+
+- **`Sum` and `SumOrNone` always use `+`**: Even when passed a factory
+  initializer such as `initial=list`, `Sum` and `SumOrNone` now use `+`
+  rather than in-place `+=`. Repeated list concatenation with `initial=list`
+  now takes `O(n^2)` time, and types that relied on in-place `__iadd__`
+  behavior will now invoke `__add__`.
+
+    *How to adapt (for inputs containing only lists, with no `None` values):*
+
+    ```python
+    c.aggregate(c.ReduceFuncs.Array(c.this, default=list)).flatten().as_type(
+        list
+    )
+    ```
+
+### Stricter evaluation and validation
+
+- **`Count(expr)` and `DictCount(key, expr)` evaluate `expr`**: Removed
+  internal `NOT_NONE` shortcuts that skipped evaluating expressions assumed
+  never to return `None` (such as `len(...)` or `int(...)`). Those
+  expressions now run on every row passing `where=` and can raise exceptions
+  on bad rows. Use `Count()` or `DictCount(key)` when you only want to count
+  rows.
+
+- **`GeneratorComp.iter` no longer invokes plain callable values**: Passing a
+  raw Python callable such as `.iter(str)` on a generator comprehension now
+  yields the callable object itself instead of calling it (matching other
+  conversions). Wrap callables as `.iter(c.this.pipe(str))` or
+  `.iter(c.call_func(str, c.this))`.
+
+- **`Table.pivot` rejects colliding or invalid column names**: `Table.pivot`
+  now raises `ValueError` on duplicate `rows` entries or colliding generated
+  and grouping column names, and `TypeError` if `prepare_column_names`
+  returns a non-string.
+
+- **`c.input_arg(...)` Unicode identifier normalization**: `c.input_arg(...)`
+  now NFKC-normalizes parameter names and rejects names whose normalized form
+  is a Python keyword, reserved name, or `__debug__`.
 
 
 ## 1.18.1 (2026-11-10)
