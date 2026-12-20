@@ -260,6 +260,7 @@ class BaseReducer(BaseConversion):
             attr in vars(self) for attr in self._BIND_OVERRIDE_ATTRS
         )
 
+    # pylint: disable-next=unused-argument
     def _direct_init_code(self, manager: "ReduceManager") -> Optional[str]:
         return None
 

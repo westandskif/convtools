@@ -411,8 +411,8 @@ class Table:
             # only for exact int skip_rows so skipped < skip_rows is guaranteed
             # monotonic (stateful int subclasses stay in the general loop).
             reader = csv.reader(buffer, dialect=dialect)
-            _len = len
-            _tuple = tuple
+            len_ = len
+            tuple_ = tuple
             exact_int = type(skip_rows) is int
 
             def raise_width_error(width, expected_width):
@@ -431,12 +431,12 @@ class Table:
                 if skipped < skip_rows:
                     skipped += 1
                     continue
-                width = _len(record)
+                width = len_(record)
                 if expected_width is None:
                     expected_width = width
                 elif width != expected_width:
                     raise_width_error(width, expected_width)
-                yield _tuple(record)
+                yield tuple_(record)
                 if exact_int:
                     break
             else:
@@ -445,10 +445,10 @@ class Table:
             for record in reader:
                 if not record:
                     continue
-                width = _len(record)
+                width = len_(record)
                 if width != expected_width:
                     raise_width_error(width, expected_width)
-                yield _tuple(record)
+                yield tuple_(record)
 
         try:
             return cls.from_rows(

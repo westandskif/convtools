@@ -3622,6 +3622,7 @@ class PipeConversion(BaseConversion):
             self.contents |= 4  # self.ContentTypes.NEW_LABEL
 
     def _to_lazy_iter(self) -> "BaseConversion":
+        # pylint: disable=protected-access
         # Design decision: forward lazy Grouper iteration only when the pipe
         # output is unlabeled (label_output, or label_input on ThisConversion
         # identity pipes like g.add_label(...), must bind a materialized list

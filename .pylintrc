@@ -159,6 +159,7 @@ disable=abstract-method,
         cyclic-import,
         too-many-positional-arguments,
         unnecessary-dunder-call,
+        unidiomatic-typecheck,
 
 
 [REPORTS]
