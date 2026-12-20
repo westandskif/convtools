@@ -184,6 +184,12 @@ def free_names(tree: ast.AST) -> FrozenSet[str]:
             if node.id not in shadowed:
                 free.add(node.id)
         else:
+            if (
+                isinstance(node, ast.AugAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id not in shadowed
+            ):
+                free.add(node.target.id)
             for _, _, child, child_shadowed in scoped_children(node, shadowed):
                 stack.append((child, child_shadowed))
     return frozenset(free)

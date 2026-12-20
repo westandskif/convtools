@@ -2087,10 +2087,39 @@ def test_two_pass_stats_cancellation_overflow_types_and_fraction_corr():
         corr_f([(m, 0), (m + 2, 2), (float(m), 0)]), 1.0, rel_tol=1e-14
     )
     assert isnan(var_f([1.0, float("inf")]))
+    assert isnan(var_f([float("inf"), float("-inf")]))
+    assert isnan(var_f([1e308, 1e308, float("nan")]))
+    assert var_f([1.5e308, -1.5e308, -1.5e308]) == float("inf")
     assert var_f([1e200, -1e200]) == float("inf")
     assert cov_f([(1e200, 1e200), (-1e200, -1e200)]) == float("inf")
+    assert isnan(cov_f([(float("inf"), 2.0), (1.0, 1.0), (2.0, 3.0)]))
     assert corr_f([(0.0, 1.0), (0.0, float("nan"))]) is None
+    assert corr_f([(0.1, 1.0), (0.1, float("nan")), (0.1, 2.0)]) is None
+    assert corr_f([(0.1, 1.0), (0.1, float("inf")), (0.1, 2.0)]) is None
     assert isnan(corr_f([(1.0, 0.0), (2.0, float("nan"))]))
+
+    # Mixed Decimal with float/Fraction/str raises TypeError (no accidental
+    # Fraction coercion), while unsafe Decimal span keeps paired int exact.
+    for bad in (
+        [Decimal("1.5"), 2.5],
+        [Decimal("1.5"), Fraction(5, 2)],
+        [Decimal("1.5"), "2.5"],
+        [Decimal("1.5"), float("nan")],
+    ):
+        with pytest.raises(TypeError):
+            var_f(bad)
+    for bad_pairs in (
+        [(1.0, Decimal(1)), (2.0, Decimal(2))],
+        [(Fraction(1), Decimal(1)), (Fraction(2), Decimal(2))],
+        [(Decimal(1), "1"), (Decimal(2), "2")],
+    ):
+        with pytest.raises(TypeError):
+            cov_f(bad_pairs)
+        with pytest.raises(TypeError):
+            corr_f(bad_pairs)
+    assert corr_f(
+        [(Decimal("1e-1001"), 10**30), (Decimal(1), 10**30 + 1)]
+    ) == Decimal(1)
 
     # Representable tiny Fraction correlation (< 1e-162) via ldexp rescaling,
     # plus zero and negative tiny correlation.

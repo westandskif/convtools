@@ -1407,8 +1407,11 @@ def test_piped_dict_and_tuple_comp_sort_and_ast_hygiene():
         {"t": [3, 1, 2]}
     ) == (1, 2, 3)
 
-    # NFKC non-ASCII identifiers must not bypass code_reads_name.
+    # NFKC non-ASCII identifiers and AugAssign targets must not bypass
+    # code_reads_name.
     assert code_reads_name("bool(\uff44\uff41\uff54\uff41_)", "data_", "eval")
+    assert code_reads_name("x += 1", "x", "exec")
+    assert not code_reads_name("x = 1", "x", "exec")
 
     # convtools_getattr is only trusted as pure when bound in ctx.
     events = []

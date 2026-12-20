@@ -245,8 +245,8 @@ and finite `Decimal`), matching NumPy and Python's
     not evaluated in the loop.
   - Within a single **built-in reducer**, eagerly multi-used operands (such as
     `Max(f(x))`, `Average(f(x), weight=g(x))`, `Mode(f(x))`, `DictMax(k, v)`)
-    are bound once per row inside `where=` and `None` guards (except when an
-    explicit `initial=` runs before the operand on row 1; `FirstN` /
+    are bound once per row inside `where=` and `None` guards (except when a
+    public `initial=` is passed; `FirstN` /
     `DictFirst` / `DictFirstN` keep value evaluation lazy when full, and
     custom `c.reduce(c.inline_expr(...), ...)` templates substitute arguments
     like macros). To share an expensive calculation across separate top-level
